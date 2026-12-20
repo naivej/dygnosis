@@ -117,7 +117,7 @@ static ENTRIES: &[(&str, ExplainEntry)] = &[
     }),
     ("W056", ExplainEntry {
         title: "Duplicate parameter assignment",
-        body: "The same parameter is assigned a value more than once in the parameter section. The last assignment wins.\n\n**Fix**\n\nRemove one of the assignments, or rename if two distinct parameters were intended.",
+        body: "A parameter assignment gives the same value as an earlier assignment. The value may have changed in between.\n\n**Fix**\n\nCompare the two assignments and check how the parameter is used between them. Keep the later assignment if it restores a value you need.",
         kind: ExplainKind::Added,
     }),
     ("W057", ExplainEntry {
@@ -207,7 +207,7 @@ static ENTRIES: &[(&str, ExplainEntry)] = &[
     }),
     ("E058", ExplainEntry {
         title: "Undeclared variable in a block that names symbols",
-        body: "A block or option names a symbol that is not declared at that point in the file. This includes `initval` / `endval`, shock and path stanza targets, `subsamples` heads and copy sources, scoped path references, `irf_shocks`, `estimated_params_remove` rows, and the older name slots listed in the catalog. Dynare refuses with `Unknown symbol: undeclared_zzz` (some sites add a full stop and a `nostrict` hint). A bare undeclared name in a `shock_paths` value is a separate no-message Dynare crash and stays quiet. That path block is incomplete: later checks do not run, and the setup comparison omits the incomplete block. No diagnostic is invented.\n\n**Warrant**\n\nThe editor names the undeclared entry and its block; Dynare's string is generic.\n\n**Fix**\n\nDeclare the variable before its use, or correct the name.",
+        body: "A block or option names a symbol that is not declared at that point in the file. This includes `initval` / `endval`, shock and path stanza targets, `subsamples` heads and copy sources, scoped path references, `irf_shocks`, and `estimated_params_remove` rows. Dynare refuses with `Unknown symbol: undeclared_zzz` (some sites add a full stop and a `nostrict` hint). A bare undeclared name in a `shock_paths` value is a separate no-message Dynare crash and stays quiet. That path block is incomplete: later checks do not run, and the setup comparison omits the incomplete block. No diagnostic is invented.\n\n**Warrant**\n\nThe editor names the undeclared entry and its block; Dynare's string is generic.\n\n**Fix**\n\nDeclare the variable before its use, or correct the name.",
         kind: ExplainKind::Shared,
     }),
     ("W051", ExplainEntry {

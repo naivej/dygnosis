@@ -113,7 +113,7 @@ const ADDED: &[&str] = &[
 
 const SKIP_KEYS: &[&str] = &["E187", "E191", "E194", "W187"];
 const OUT: &[&str] = &[
-    "E040", "W040", "W041", "I041", "W071", "I070", "I071", "W080", "W081", "DYNR",
+    "E040", "W040", "W041", "I041", "W070", "W071", "I070", "I071", "W080", "W081", "DYNR",
 ];
 
 const VACATED: &[&str] = &[
@@ -221,17 +221,36 @@ fn explain_kinds_are_shared_skipped_added() {
 }
 
 #[test]
-fn out_and_vacated_are_unknown() {
-    for code in OUT.iter().chain(VACATED) {
-        assert!(explain(code).is_none(), "{code} should be unknown");
+fn unknown_codes_have_no_guidance_in_either_case() {
+    // Retiring a code must remove its lookup, rendered guidance and advertised key together.
+    let known = known_codes();
+    let advertised = known.join(", ");
+    let retired = (0..=999).map(|number| format!("P{number:03}"));
+    for code in OUT
+        .iter()
+        .chain(VACATED)
+        .map(|s| s.to_string())
+        .chain(retired)
+    {
         assert!(
-            render_markdown(code).is_none(),
-            "{code} should have no markdown"
+            !known.iter().any(|c| c.eq_ignore_ascii_case(&code)),
+            "{code}"
         );
-        assert!(
-            !known_codes().iter().any(|c| c == code),
-            "{code} must not be a catalog key"
-        );
+        for spelling in [&code, &code.to_ascii_lowercase()] {
+            assert!(explain(spelling).is_none(), "{spelling}");
+            assert!(render_markdown(spelling).is_none(), "{spelling}");
+            assert!(
+                dygnosis::explain::render_user_markdown(spelling).is_none(),
+                "{spelling}"
+            );
+            let text = dynare_explain(spelling);
+            assert!(
+                text.starts_with(&format!("No documentation found for code '{spelling}'.")),
+                "{spelling}"
+            );
+            assert!(text.ends_with(&advertised), "{spelling}");
+            assert!(!text.contains("python_dynare_lsp"), "{spelling}");
+        }
     }
 }
 
@@ -272,21 +291,6 @@ fn w042_matches_recorded_rewrite() {
 }
 
 #[test]
-fn p_codes_are_unknown() {
-    for code in ["P000", "P001", "P123", "p001", "p000"] {
-        assert!(explain(code).is_none(), "{code} should be unknown");
-        assert!(
-            render_markdown(code).is_none(),
-            "{code} should have no markdown"
-        );
-        assert!(
-            !known_codes().iter().any(|c| c.eq_ignore_ascii_case(code)),
-            "{code} must not be a catalog key"
-        );
-    }
-}
-
-#[test]
 fn lookup_is_case_insensitive() {
     assert_eq!(explain("w013").unwrap(), explain("W013").unwrap());
     assert!(render_markdown("w013").unwrap().starts_with("### w013: "));
@@ -320,29 +324,22 @@ fn skip_keys_are_not_emitted_on_trend_rbc_gov_inv() {
 }
 
 #[test]
-fn mcp_explain_matches_rendered_markdown() {
-    assert_eq!(
-        dynare_explain("W013"),
-        dygnosis::explain::render_user_markdown("W013").unwrap()
-    );
-    for code in ["E040", "DYNR", "W071", "E010", "P001"] {
-        let text = dynare_explain(code);
-        assert!(
-            text.starts_with(&format!("No documentation found for code '{code}'.")),
-            "{code}: {text}"
-        );
-        assert!(!text.contains("python_dynare_lsp"), "{code}");
-    }
-}
-
-#[test]
 fn user_guidance_omits_internal_warrants_without_losing_fixes() {
-    // Guards MCP and LSP guidance exposing implementation warrants or dropping later fixes.
-    for code in ["E001", "E020", "E025", "W013"] {
-        let text = dygnosis::explain::render_user_markdown(code).unwrap();
-        assert!(!text.contains("**Warrant**"), "{code}");
-        assert!(!text.contains("**Range warrant**"), "{code}");
-        assert!(text.contains("**Fix**"), "{code}");
+    // Guard against sending users to the internal catalog, exposing warrants or dropping fixes.
+    for code in known_codes() {
+        let lower = code.to_ascii_lowercase();
+        assert_eq!(explain(code), explain(&lower), "{code}");
+        for spelling in [code, &lower] {
+            let guidance = dygnosis::explain::render_user_markdown(spelling).unwrap();
+            let original = render_markdown(spelling).unwrap();
+            assert_eq!(dynare_explain(spelling), guidance);
+            for internal in ["**Warrant**", "**Range warrant**", "catalog"] {
+                assert!(!guidance.contains(internal), "{code}: {internal}");
+            }
+            if ["E001", "E020", "E025", "W013"].contains(&code) || original.contains("**Fix**") {
+                assert!(guidance.contains("**Fix**"), "{code}");
+            }
+        }
     }
 }
 
@@ -374,5 +371,27 @@ fn warrant_heading_only_on_warrant_codes() {
             !md.contains("**Warrant**"),
             "{code} skip markdown must not have a Warrant heading"
         );
+    }
+}
+
+#[test]
+fn renaming_a_parameter_does_not_impose_a_conventional_calibration_range() {
+    // Economic names convey no binding restriction on the value of a parameter.
+    for value in ["-1", "0", "1", "99", "1+2"] {
+        let codes = |name: &str| {
+            let source = format!(
+                "var y;\nvarexo e;\nparameters {name};\n{name} = {value};\nmodel;\ny = {name}*y(-1) + e;\nend;\n"
+            );
+            let model = parse(&source);
+            assert_eq!(model.equations.len(), 1, "{source}");
+            analyze(&model)
+                .into_iter()
+                .map(|row| row.code)
+                .collect::<Vec<_>>()
+        };
+        let expected = codes("coefficient");
+        for name in ["alpha", "alppha", "beta", "betta", "delta", "rho", "sigma"] {
+            assert_eq!(codes(name), expected, "{name} = {value}");
+        }
     }
 }
