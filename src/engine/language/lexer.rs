@@ -5,6 +5,8 @@ use crate::engine::language::span::Span;
 /// The pinned NumConstNode value uses strtod. A D exponent is one lexer
 /// token, but strtod reads only its decimal mantissa; keep its written text.
 pub(crate) fn parse_numeric_literal(text: &str) -> Option<f64> {
+    #[cfg(test)]
+    NUMERIC_CONVERSIONS.update(|n| n + 1);
     text.split(['d', 'D']).next()?.parse().ok()
 }
 
@@ -101,11 +103,52 @@ impl Token {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMMENT_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NUMERIC_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TOKENIZED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Raw tokens store offsets and kinds. In a plain file, changing one digit
+/// to another or a letter to another in the same lexer class preserves both.
+/// Exponent markers form a separate class because 1x2 and 1e2 tokenize
+/// differently. Keep punctuation, non-ASCII text and directive scans exact.
+pub(super) fn same_plain_token_boundaries(old: &str, new: &str) -> bool {
+    let exponent = |ch| matches!(ch, b'e' | b'E' | b'd' | b'D');
+    old.len() == new.len()
+        && old
+            .as_bytes()
+            .chunks(4096)
+            .zip(new.as_bytes().chunks(4096))
+            .all(|(a, b)| {
+                !crate::engine::control::cancelled()
+                    && !a.contains(&b'@')
+                    && (a == b
+                        || a.iter().zip(b).all(|(&x, &y)| {
+                            x == y
+                                || (x.is_ascii_digit() && y.is_ascii_digit())
+                                || (x.is_ascii_alphabetic()
+                                    && y.is_ascii_alphabetic()
+                                    && exponent(x) == exponent(y))
+                        }))
+            })
+}
+
 pub fn tokenize(src: &str) -> Vec<Token> {
+    tokenize_raw(src, false).0
+}
+
+/// A written reader can keep closed block-comment spans from this pass.
+/// An unmasked macro token or a long list leaves folding to its fallback.
+pub(super) fn tokenize_raw(src: &str, comments: bool) -> (Vec<Token>, Option<Vec<Span>>) {
+    #[cfg(test)]
+    TOKENIZED_BYTES.set(TOKENIZED_BYTES.get() + src.len());
     let mut lexer = Lexer {
         src,
         pos: 0,
-        in_comment: false,
+        comment_start: None,
+        block_comments: comments.then(Vec::new),
         comment_bol: false,
         comment_checkpoints: None,
         #[cfg(test)]
@@ -120,7 +163,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             break;
         }
     }
-    tokens
+    (tokens, lexer.block_comments)
 }
 
 /// Resume the source lexer at a raw-region boundary. The caller can stop once
@@ -133,7 +176,8 @@ pub(crate) fn tokenize_from<'a>(
     let mut lexer = Lexer {
         src,
         pos: start,
-        in_comment: false,
+        comment_start: None,
+        block_comments: None,
         comment_bol: false,
         comment_checkpoints,
         #[cfg(test)]
@@ -153,6 +197,8 @@ pub(crate) fn tokenize_from<'a>(
 /// Source positions that can end a comment or emit a macro token from one.
 /// Resumed lexers share this index so an unclosed comment tail is not rescanned.
 pub(crate) fn comment_checkpoints(src: &str) -> Vec<usize> {
+    #[cfg(test)]
+    COMMENT_INDEX_BUILDS.update(|count| count + 1);
     let bytes = src.as_bytes();
     let mut checkpoints = Vec::new();
     let mut line_head = true;
@@ -176,7 +222,8 @@ pub(crate) fn comment_checkpoints(src: &str) -> Vec<usize> {
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
-    in_comment: bool,
+    comment_start: Option<usize>,
+    block_comments: Option<Vec<Span>>,
     comment_bol: bool,
     comment_checkpoints: Option<&'a [usize]>,
     #[cfg(test)]
@@ -186,161 +233,106 @@ struct Lexer<'a> {
 impl Lexer<'_> {
     fn next_token(&mut self) -> Token {
         loop {
-            if self.in_comment {
+            if self.comment_start.is_some() {
                 if let Some(token) = self.next_comment_token() {
                     return token;
                 }
                 continue;
             }
             self.skip_trivia();
-            if self.in_comment {
+            if self.comment_start.is_some() {
                 continue;
             }
-            break;
+
+            let start = self.pos;
+            let bytes = &self.src.as_bytes()[start..];
+            let kind = match bytes {
+                [] => TokenKind::Eof,
+                [b'@', b'#', ..] if self.macro_line_start() => {
+                    self.block_comments = None;
+                    self.scan_macro_dir();
+                    TokenKind::MacroDir
+                }
+                [b'@', b'{', ..] => {
+                    self.block_comments = None;
+                    self.scan_macro_interp();
+                    TokenKind::MacroInterp
+                }
+                [b'\'' | b'"', ..] => {
+                    self.scan_string(bytes[0] as char);
+                    TokenKind::String
+                }
+                [b'$', ..] => {
+                    self.scan_latex();
+                    TokenKind::Latex
+                }
+                [b'0'..=b'9', ..] | [b'.', b'0'..=b'9', ..] => {
+                    self.scan_number();
+                    TokenKind::Number
+                }
+                [b'_', b'|', b'_', ..] => {
+                    self.pos += 3;
+                    TokenKind::Perpendicular
+                }
+                [b'A'..=b'Z' | b'a'..=b'z' | b'_', ..] => {
+                    self.pos += 1;
+                    self.scan_ident_tail();
+                    TokenKind::Ident
+                }
+                [128..=255, ..] => {
+                    // Advance by a whole scalar before checking the ASCII suffix.
+                    // A BMP prefix can start a name, an emoji stays trivia.
+                    let ch = self.peek();
+                    self.pos += ch.len_utf8();
+                    if ch == '⟂' {
+                        TokenKind::Perpendicular
+                    } else if (ch as u32) <= 0xFFFF
+                        && self
+                            .src
+                            .as_bytes()
+                            .get(self.pos)
+                            .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'_')
+                    {
+                        self.scan_ident_tail();
+                        TokenKind::Ident
+                    } else {
+                        continue;
+                    }
+                }
+                [op @ (b'=' | b'!' | b'<' | b'>'), b'=', ..] => {
+                    self.pos += 2;
+                    match op {
+                        b'=' => TokenKind::EqEq,
+                        b'!' => TokenKind::Ne,
+                        b'<' => TokenKind::Le,
+                        _ => TokenKind::Ge,
+                    }
+                }
+                [byte, ..] => {
+                    self.pos += 1;
+                    match byte {
+                        b'=' => TokenKind::Eq,
+                        b'<' => TokenKind::Lt,
+                        b'>' => TokenKind::Gt,
+                        b'+' => TokenKind::Plus,
+                        b'-' => TokenKind::Minus,
+                        b'*' => TokenKind::Star,
+                        b'/' => TokenKind::Slash,
+                        b'^' => TokenKind::Caret,
+                        b',' => TokenKind::Comma,
+                        b';' => TokenKind::Semi,
+                        b'(' => TokenKind::LParen,
+                        b')' => TokenKind::RParen,
+                        b'[' => TokenKind::LBrack,
+                        b']' => TokenKind::RBrack,
+                        b'#' => TokenKind::Hash,
+                        b'.' => TokenKind::Dot,
+                        _ => continue,
+                    }
+                }
+            };
+            return Token::new(kind, Span::new(start, self.pos));
         }
-        let start = self.pos;
-        if self.pos >= self.src.len() {
-            return Token::new(TokenKind::Eof, Span::new(start, start));
-        }
-        let ch = self.peek();
-        let kind = match ch {
-            '=' => {
-                self.bump();
-                if self.peek() == '=' {
-                    self.bump();
-                    TokenKind::EqEq
-                } else {
-                    TokenKind::Eq
-                }
-            }
-            '!' if self.peek_nth(1) == Some('=') => {
-                self.bump();
-                self.bump();
-                TokenKind::Ne
-            }
-            '<' => {
-                self.bump();
-                if self.peek() == '=' {
-                    self.bump();
-                    TokenKind::Le
-                } else {
-                    TokenKind::Lt
-                }
-            }
-            '>' => {
-                self.bump();
-                if self.peek() == '=' {
-                    self.bump();
-                    TokenKind::Ge
-                } else {
-                    TokenKind::Gt
-                }
-            }
-            '+' => {
-                self.bump();
-                TokenKind::Plus
-            }
-            '-' => {
-                self.bump();
-                TokenKind::Minus
-            }
-            '*' => {
-                self.bump();
-                TokenKind::Star
-            }
-            '/' => {
-                self.bump();
-                TokenKind::Slash
-            }
-            '^' => {
-                self.bump();
-                TokenKind::Caret
-            }
-            ',' => {
-                self.bump();
-                TokenKind::Comma
-            }
-            ';' => {
-                self.bump();
-                TokenKind::Semi
-            }
-            '(' => {
-                self.bump();
-                TokenKind::LParen
-            }
-            ')' => {
-                self.bump();
-                TokenKind::RParen
-            }
-            '[' => {
-                self.bump();
-                TokenKind::LBrack
-            }
-            ']' => {
-                self.bump();
-                TokenKind::RBrack
-            }
-            '#' => {
-                self.bump();
-                TokenKind::Hash
-            }
-            '@' if self.starts("@#") && self.macro_line_start() => {
-                self.scan_macro_dir();
-                TokenKind::MacroDir
-            }
-            '@' if self.starts("@{") => {
-                self.scan_macro_interp();
-                TokenKind::MacroInterp
-            }
-            '\'' | '"' => {
-                self.scan_string(ch);
-                TokenKind::String
-            }
-            '$' => {
-                self.scan_latex();
-                TokenKind::Latex
-            }
-            '0'..='9' => {
-                self.scan_number();
-                TokenKind::Number
-            }
-            '.' if self.peek_nth(1).is_some_and(|c| c.is_ascii_digit()) => {
-                self.scan_number();
-                TokenKind::Number
-            }
-            '.' => {
-                self.bump();
-                TokenKind::Dot
-            }
-            '_' if self.starts("_|_") => {
-                self.pos += 3;
-                TokenKind::Perpendicular
-            }
-            'A'..='Z' | 'a'..='z' | '_' => {
-                self.scan_ident();
-                TokenKind::Ident
-            }
-            '⟂' => {
-                self.bump();
-                TokenKind::Perpendicular
-            }
-            ch if !ch.is_ascii()
-                && (ch as u32) <= 0xFFFF
-                && self
-                    .peek_nth(1)
-                    .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_') =>
-            {
-                // `€x` is one name. A non-BMP character such as an emoji stays
-                // trivia, so `😀😀y` is still the name `y`.
-                self.scan_ident();
-                TokenKind::Ident
-            }
-            _ => {
-                self.bump();
-                return self.next_token();
-            }
-        };
-        Token::new(kind, Span::new(start, self.pos))
     }
 
     fn next_comment_token(&mut self) -> Option<Token> {
@@ -355,7 +347,7 @@ impl Lexer<'_> {
                 self.comment_bol = self.starts("@#");
             }
             if self.pos >= self.src.len() {
-                self.in_comment = false;
+                self.comment_start = None;
                 return None;
             }
             let ch = self.peek();
@@ -370,18 +362,29 @@ impl Lexer<'_> {
             }
             if self.starts("*/") {
                 self.pos += 2;
-                self.in_comment = false;
+                if let Some(start) = self.comment_start.take()
+                    && let Some(spans) = &mut self.block_comments
+                {
+                    // At most 4 KiB of offsets alongside a cached token stream.
+                    if spans.len() < 512 {
+                        spans.push(Span::new(start, self.pos));
+                    } else {
+                        self.block_comments = None;
+                    }
+                }
                 self.comment_bol = false;
                 return None;
             }
             if self.comment_bol && self.starts("@#") {
                 let start = self.pos;
+                self.block_comments = None;
                 self.scan_macro_dir();
                 self.comment_bol = false;
                 return Some(self.comment_token(TokenKind::MacroDir, start));
             }
             if self.starts("@{") {
                 let start = self.pos;
+                self.block_comments = None;
                 self.scan_macro_interp();
                 self.comment_bol = false;
                 return Some(self.comment_token(TokenKind::MacroInterp, start));
@@ -398,35 +401,23 @@ impl Lexer<'_> {
     }
 
     fn skip_trivia(&mut self) {
+        let bytes = self.src.as_bytes();
         loop {
-            self.skip_ws();
-            if self.starts("//") {
-                self.skip_line();
-                continue;
+            match &bytes[self.pos..] {
+                [b' ' | b'\t' | b'\n' | b'\r', ..] => self.pos += 1,
+                [b'%', ..] | [b'/', b'/', ..] => {
+                    self.pos += self.src[self.pos..]
+                        .find('\n')
+                        .unwrap_or(bytes.len() - self.pos);
+                }
+                [b'/', b'*', ..] => {
+                    self.comment_start = Some(self.pos);
+                    self.pos += 2;
+                    self.comment_bol = false;
+                    return;
+                }
+                _ => return,
             }
-            if self.peek() == '%' {
-                self.skip_line();
-                continue;
-            }
-            if self.starts("/*") {
-                self.pos += 2;
-                self.in_comment = true;
-                self.comment_bol = false;
-                return;
-            }
-            break;
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), ' ' | '\t' | '\n' | '\r') {
-            self.bump();
-        }
-    }
-
-    fn skip_line(&mut self) {
-        while self.pos < self.src.len() && self.peek() != '\n' {
-            self.bump();
         }
     }
 
@@ -492,48 +483,43 @@ impl Lexer<'_> {
     }
 
     fn scan_number(&mut self) {
-        let starts_with_dot = self.peek() == '.';
-        if starts_with_dot {
-            self.bump();
+        let bytes = self.src.as_bytes();
+        let mut cursor = self.pos;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
         }
-        while self.peek().is_ascii_digit() {
-            self.bump();
-        }
-        if !starts_with_dot && self.peek() == '.' {
-            self.bump();
-            while self.peek().is_ascii_digit() {
-                self.bump();
+        if bytes.get(cursor) == Some(&b'.') {
+            cursor += 1;
+            while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+                cursor += 1;
             }
         }
-        if matches!(self.peek(), 'e' | 'E' | 'd' | 'D') {
-            let save = self.pos;
-            self.bump();
-            if matches!(self.peek(), '+' | '-') {
-                self.bump();
+        if matches!(bytes.get(cursor), Some(b'e' | b'E' | b'd' | b'D')) {
+            let mut exponent = cursor + 1;
+            if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
+                exponent += 1;
             }
-            if self.peek().is_ascii_digit() {
-                while self.peek().is_ascii_digit() {
-                    self.bump();
-                }
-            } else {
-                self.pos = save;
+            // Keep an incomplete exponent for the next identifier token.
+            while bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
+                exponent += 1;
+                cursor = exponent;
             }
         }
+        self.pos = cursor;
     }
 
-    fn scan_ident(&mut self) {
-        self.bump();
-        while matches!(self.peek(), 'A'..='Z' | 'a'..='z' | '0'..='9' | '_') {
-            self.bump();
+    fn scan_ident_tail(&mut self) {
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.pos += 1;
         }
     }
 
     fn peek(&self) -> char {
         self.src[self.pos..].chars().next().unwrap_or('\0')
-    }
-
-    fn peek_nth(&self, n: usize) -> Option<char> {
-        self.src[self.pos..].chars().nth(n)
     }
 
     fn starts(&self, s: &str) -> bool {
@@ -550,6 +536,90 @@ impl Lexer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interchangeable_spellings_have_the_same_cold_lexer_output_in_context() {
+        // A new lexer distinction must not silently reuse offsets or kinds from
+        // another spelling. In particular e/E and d/D can join a number.
+        for template in [
+            "1?2",
+            "1?+2",
+            ".5?-2",
+            "x?1",
+            "€?x",
+            "😀?0",
+            "_?|_",
+            "a'?';",
+            "\"?\"",
+            "$x?y$",
+            "/*?*/x",
+            "//?\r\nx",
+            "% ?\rvar x;",
+            "1e?;",
+            "a?;?b",
+        ] {
+            for old in ['1', 'A', 'z', 'e', 'D'] {
+                let text = template.replace('?', &old.to_string());
+                let original = tokenize(&text);
+                for replacement in ' '..='~' {
+                    let edited = template.replace('?', &replacement.to_string());
+                    if !same_plain_token_boundaries(&text, &edited) {
+                        continue;
+                    }
+                    let actual = tokenize(&edited);
+                    let signature = |token: &Token| {
+                        (
+                            token.kind,
+                            token.span,
+                            token.comment_context,
+                            token.lexeme.is_none(),
+                        )
+                    };
+                    assert!(
+                        original
+                            .iter()
+                            .map(signature)
+                            .eq(actual.iter().map(signature)),
+                        "{text:?} to {edited:?}"
+                    );
+                    assert!(
+                        original
+                            .iter()
+                            .all(|token| token.lexeme.is_none() && token.emitted.is_none())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_runs_keep_the_next_unicode_prefix_and_exponent_boundaries() {
+        // Skipping an unrecognized character used to recurse once per scalar.
+        // Long editor pastes must not exhaust the stack or split a UTF-8 name.
+        for padding in ["?", "😀", "λ", "!:", "\0"] {
+            let prefix = padding.repeat(65_536);
+            for (suffix, expected) in [
+                ("€x=1.d-3;", &["€x", "=", "1.d-3", ";"][..]),
+                ("⟂ a=.4E+;", &["⟂", "a", "=", ".4", "E", "+", ";"]),
+                ("x1!=y2<=.2;", &["x1", "!=", "y2", "<=", ".2", ";"]),
+            ] {
+                let source = format!("{prefix} {suffix}");
+                let tokens = tokenize(&source);
+                assert_eq!(tokens[0].span.start as usize, prefix.len() + 1);
+                assert_eq!(
+                    tokens.last().unwrap().span,
+                    Span::new(source.len(), source.len())
+                );
+                assert!(
+                    tokens[..tokens.len() - 1]
+                        .iter()
+                        .map(|t| t.text(&source))
+                        .eq(expected.iter().copied()),
+                    "{padding:?} {suffix:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn indexed_comment_recovery_matches_the_ordinary_lexer() {
@@ -582,7 +652,8 @@ mod tests {
             let mut lexer = Lexer {
                 src: &source,
                 pos: index * body.len(),
-                in_comment: false,
+                comment_start: None,
+                block_comments: None,
                 comment_bol: false,
                 comment_checkpoints: Some(&checkpoints),
                 comment_steps: 0,

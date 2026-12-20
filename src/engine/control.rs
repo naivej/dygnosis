@@ -77,3 +77,19 @@ fn test_checkpoint() {
 pub(crate) fn cancel_after(flag: &Arc<AtomicBool>, checks: usize) {
     STOP_AFTER.with(|stop| *stop.borrow_mut() = Some((checks, Arc::clone(flag))));
 }
+
+/// Set a deterministic upper bound on a loop's work without leaving a
+/// pending stop for the next assertion when the loop finishes early.
+#[cfg(test)]
+pub(crate) fn within_checks<T>(checks: usize, work: impl FnOnce() -> T) -> Result<T, Cancelled> {
+    struct Restore(Option<(usize, Arc<AtomicBool>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOP_AFTER.with(|stop| *stop.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(STOP_AFTER.with(RefCell::take));
+    let flag = Arc::new(AtomicBool::new(false));
+    cancel_after(&flag, checks);
+    run(Some(flag), work)
+}

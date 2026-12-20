@@ -1,7 +1,48 @@
 //! Parse skip for Dynare command statements (option lists are not assignments).
 
 use crate::engine::language::lexer::{Token, TokenKind};
-use crate::engine::language::span::Span;
+use crate::engine::language::span::{Span, SpanCoverage};
+
+const TERMINAL_COMMANDS: &[&str] = &[
+    "stoch_simul",
+    "estimation",
+    "simul",
+    "perfect_foresight_solver",
+    "ramsey_policy",
+    "discretionary_policy",
+    "osr",
+    "sensitivity",
+    "dynare_sensitivity",
+    "send_endogenous_variables_to_workspace",
+];
+
+/// Recovery needs these boundaries only after a potential merged
+/// assignment. The parser and diagnostics see the same execution tokens.
+#[derive(Debug, Clone)]
+pub(crate) struct AssignmentContext {
+    pub(crate) commands: SpanCoverage,
+    pub(crate) terminal: Option<u32>,
+}
+
+impl AssignmentContext {
+    pub(crate) fn new(tokens: &[Token], src: &str) -> Self {
+        let commands = SpanCoverage::new(command_stmt_spans(tokens, src));
+        let terminal = tokens
+            .iter()
+            .take_while(|_| !crate::engine::control::cancelled())
+            .find(|token| {
+                if token.kind != TokenKind::Ident {
+                    return false;
+                }
+                let text = token.text(src);
+                TERMINAL_COMMANDS
+                    .iter()
+                    .any(|name| text.eq_ignore_ascii_case(name))
+            })
+            .map(|token| token.span.start);
+        Self { commands, terminal }
+    }
+}
 
 /// 0.1 command names that are not in `COMMAND_OPTIONS`.
 const PARSE_SKIP_EXTRAS: &[&str] = &["dynasave", "dynatype", "model_diagnostics"];
@@ -173,48 +214,152 @@ pub(crate) fn is_parse_skip_command(name: &str) -> bool {
             .any(|c| name.eq_ignore_ascii_case(c))
 }
 
-fn skip_balanced(tokens: &[Token], mut i: usize, open: TokenKind, close: TokenKind) -> usize {
-    if i >= tokens.len() || tokens[i].kind != open {
-        return i;
-    }
-    let mut depth = 1;
-    i += 1;
-    while i < tokens.len() && depth > 0 {
-        if tokens[i].kind == open {
-            depth += 1;
-        } else if tokens[i].kind == close {
-            depth -= 1;
+/// The parser, recovery checks and companion lookup each choose their
+/// own heads. The scanner supplies the matching semicolon, even if the
+/// head is inside an unfinished outer call. A completed, accepted outer
+/// head owns its contents. The closing parenthesis alone is insufficient.
+fn terminated_heads(
+    tokens: &[Token],
+    mut accepts: impl FnMut(usize, usize) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut stack = Vec::new();
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
         }
-        i += 1;
+        match token.kind {
+            TokenKind::LParen => {
+                depth += 1;
+                if i > 0 && tokens[i - 1].kind == TokenKind::Ident {
+                    stack.push((depth, i - 1, ranges.len()));
+                }
+            }
+            TokenKind::Semi if i > 0 && tokens[i - 1].kind == TokenKind::Ident => {
+                if accepts(i - 1, i) {
+                    ranges.push(i - 1..i + 1);
+                }
+            }
+            TokenKind::RParen => {
+                if let Some(&(level, start, prior)) = stack.last()
+                    && level == depth
+                {
+                    stack.pop();
+                    if tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Semi)
+                        && accepts(start, i + 1)
+                    {
+                        ranges.truncate(prior);
+                        ranges.push(start..i + 2);
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
     }
-    i
+    ranges
 }
 
-/// One span per skip-command token whose next token is `(` or `;` (not `=`),
-/// covering optional balanced `(…)` through the closing `;`.
+/// Non-overlapping token executions, including the terminating semicolon.
+/// Macro iterations can cover identical written spans.
+pub(crate) fn command_statements(tokens: &[Token], src: &str) -> Vec<std::ops::Range<usize>> {
+    terminated_heads(tokens, |start, _| {
+        is_parse_skip_command(tokens[start].text(src))
+    })
+}
+
+/// A new opener replaces an unterminated one. Only an explicit `end;`
+/// closes a block. Callers decide which dialect of header to recognize.
+pub(crate) fn block_ranges(
+    tokens: &[Token],
+    src: &str,
+    mut accepts: impl FnMut(usize, &str, usize) -> bool,
+) -> Vec<Span> {
+    let heads = terminated_heads(tokens, |start, semi| {
+        let name = tokens[start].text(src);
+        (semi == start + 1 && name.eq_ignore_ascii_case("end")) || accepts(start, name, semi)
+    });
+    let mut pending = None;
+    let mut ranges = Vec::new();
+    for head in heads {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        let token = &tokens[head.start];
+        if token.text(src).eq_ignore_ascii_case("end") {
+            if let Some(start) = pending.take() {
+                ranges.push(Span {
+                    start,
+                    end: tokens[head.end - 1].span.end,
+                });
+            }
+        } else {
+            pending = Some(token.span.start);
+        }
+    }
+    ranges
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static COMMAND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(crate) fn command_stmt_spans(tokens: &[Token], src: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        if tok.kind == TokenKind::Ident && is_parse_skip_command(tok.text(src)) {
-            let next_kind = tokens.get(i + 1).map(|t| t.kind);
-            if next_kind == Some(TokenKind::LParen) || next_kind == Some(TokenKind::Semi) {
-                let mut j = i + 1;
-                if next_kind == Some(TokenKind::LParen) {
-                    j = skip_balanced(tokens, j, TokenKind::LParen, TokenKind::RParen);
-                }
-                if tokens.get(j).is_some_and(|t| t.kind == TokenKind::Semi) {
-                    spans.push(Span {
-                        start: tok.span.start,
-                        end: tokens[j].span.end,
-                    });
-                    i = j + 1;
-                    continue;
+    #[cfg(test)]
+    COMMAND_SCANS.update(|n| n + 1);
+    command_statements(tokens, src)
+        .into_iter()
+        .map(|range| Span {
+            start: tokens[range.start].span.start,
+            end: tokens[range.end - 1].span.end,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{control, language::lexer::tokenize};
+
+    #[test]
+    fn unfinished_command_heads_do_not_rescan_the_rest_of_the_line() {
+        // Editing a nest of incomplete option lists used to scan every
+        // suffix again. A completed outer statement owns any inner calls.
+        for depth in [1, 4, 37, 400] {
+            for complete in [false, true] {
+                for interior in [
+                    "check;",
+                    "estimation(datafile=a);",
+                    "stoch_simul(order=1); check;",
+                ] {
+                    let prefix = "estimation(".repeat(depth);
+                    let end = if complete {
+                        format!("{};", ")".repeat(depth))
+                    } else {
+                        String::new()
+                    };
+                    let text = format!("){prefix}{interior}{end} model_diagnostics;");
+                    let tokens = tokenize(&text);
+                    let commands = control::within_checks(4 * tokens.len() + 2, || {
+                        command_stmt_spans(&tokens, &text)
+                    })
+                    .expect("repeated scans through the unfinished calls");
+                    let mut expected = if complete {
+                        vec![format!("{prefix}{interior}{end}")]
+                    } else {
+                        interior
+                            .split_ascii_whitespace()
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    expected.push("model_diagnostics;".to_owned());
+                    let actual: Vec<_> = commands
+                        .iter()
+                        .map(|s| &text[s.start as usize..s.end as usize])
+                        .collect();
+                    assert_eq!(actual, expected, "{text}");
                 }
             }
         }
-        i += 1;
     }
-    spans
 }
