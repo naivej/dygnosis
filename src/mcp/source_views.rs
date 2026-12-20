@@ -124,16 +124,17 @@ fn item_json(
         SourceItemKind::Loop => "loop",
         SourceItemKind::Fragment => "fragment",
     };
+    let source_id = item.source_id.render();
     let availability = file
         .availability
         .get(index)
-        .filter(|row| row.source_id == item.source_id)
+        .filter(|row| row.source_id == source_id)
         .or_else(|| item.parent.and_then(|index| file.availability.get(index)));
     let occurrences: Vec<_> = availability.into_iter().flat_map(|row| &row.occurrences).map(|row|json!({
         "occurrence_id":row.occurrence_id,"include_call":row.include_call,"parent_include_call":row.parent_include_call,
         "loops":row.loops.iter().map(|step|json!({"frame_id":step.frame_id,"variable":step.variable,"value":step.value})).collect::<Vec<_>>(),
         "availability":row.availability,"cause":row.cause.as_deref().map(|value|cause(snapshot,value))})).collect();
-    json!({"source_id":item.source_id,"file":file.file,"source_revision":file.source_revision,
+    json!({"source_id":source_id,"file":file.file,"source_revision":file.source_revision,
         "kind":kind,"name":item.name,"written_kind":item.written_kind,"template":item.template,
         "long_name":item.declaration_metadata.as_ref().and_then(|metadata|metadata.long_name.as_ref()),
         "tex_name":item.declaration_metadata.as_ref().and_then(|metadata|metadata.tex_name.as_ref()),
@@ -141,7 +142,7 @@ fn item_json(
         "expression":item.local_definition.and_then(|span|file.text.get(span.start as usize..span.end as usize)),
         "range":range(snapshot,file,item.span),"selection_range":range(snapshot,file,item.selection),
         "text":matches!(item.kind,SourceItemKind::Equation|SourceItemKind::Fragment).then(||file.text.get(item.span.start as usize..item.span.end as usize)).flatten(),"tags":item.tags,
-        "parent_source_id":item.parent.and_then(|index|file.inventory.items.get(index)).map(|parent|&parent.source_id),
+        "parent_source_id":item.parent.and_then(|index|file.inventory.items.get(index)).map(|parent|parent.source_id.render()),
         "conditions":item.path.iter().map(|step|json!({"opener":range(snapshot,file,step.opener),"branch":range(snapshot,file,step.branch),"loop_body":step.loop_body})).collect::<Vec<_>>(),
         "availability":availability.map(|row|row.availability).unwrap_or_default(),
         "cause":availability.and_then(|row|row.cause.as_deref()).map(|value|cause(snapshot,value)),"occurrences":occurrences})
@@ -311,7 +312,7 @@ pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<Tool
             {
                 continue;
             }
-            if !row_ids.insert((file.file.clone(), item.source_id.clone())) {
+            if !row_ids.insert((file.file.clone(), item.source_id.render())) {
                 continue;
             }
             let mut row = item_json(snapshot, file, usize::MAX, &item);
@@ -359,7 +360,7 @@ pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<Tool
             let mut row = item_json(snapshot, file, index, &declaration.item);
             row["label"] = json!("source candidate");
             row["verified_binding"] = json!(false);
-            if row_ids.insert((file.file.clone(), declaration.item.source_id.clone())) {
+            if row_ids.insert((file.file.clone(), declaration.item.source_id.render())) {
                 rows.push(row);
             }
         }

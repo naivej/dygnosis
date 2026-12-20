@@ -1,9 +1,11 @@
 //! Private pinned Parse constructor identities, evaluation, and display.
 //! Callers own execution order, diagnostic ranges, and collection roots.
 
-use crate::engine::language::expr::{BinOp, ExprId, ExprKind, UnOp};
+use crate::engine::language::expr::{BinOp, ExprId, ExprKind, ExprTable, UnOp};
 use crate::engine::language::intern::Name;
+use indexmap::IndexSet;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) type NodeId = usize;
 
@@ -38,10 +40,10 @@ pub(crate) struct ConstructorContext {
     pub(crate) ident_value: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Node {
-    Number(String),
-    Ident(Name, i32, DataTreeScope),
+    Number(Arc<str>),
+    Ident(Name, i32),
     PathNamespace(PathNamespace),
     Neg(NodeId),
     Binary(u8, NodeId, NodeId),
@@ -88,11 +90,45 @@ struct PathValueReach {
     self_variables: Vec<(Name, i32)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCOPE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Reading another operand in the same data tree must not reload its
+// constants. Switching back to a previous tree must keep its identities.
+#[test]
+fn scope_lookup_work_tracks_changes_of_tree_instead_of_operand_count() {
+    use crate::engine::language::parser::parse;
+    for sections in [1, 3, 7] {
+        let mut short = None;
+        for count in [2, 18, 73] {
+            let rhs = "a+b+".repeat(count);
+            let mut source = "var y; parameters a b;".to_owned();
+            for _ in 0..sections {
+                source.push_str(&format!(
+                    "model; y={rhs}a; end; steady_state_model; y={rhs}b; end;"
+                ));
+            }
+            SCOPE_LOOKUPS.set(0);
+            let parsed = parse(&source);
+            assert_eq!(parsed.equations.len(), sections);
+            let lookups = SCOPE_LOOKUPS.get();
+            assert_eq!(
+                *short.get_or_insert(lookups),
+                lookups,
+                "{sections} blocks, {count} pairs"
+            );
+        }
+    }
+}
+
 pub(crate) struct ConstructorTree {
-    nodes: Vec<Node>,
+    // Insertion order is Dynare's construction order. A node's index is
+    // its identity, including when the parser returns to an earlier tree.
+    nodes: IndexSet<(DataTreeScope, Node)>,
     values: Vec<Option<f64>>,
     path_value_reach: HashMap<NodeId, PathValueReach>,
-    intern: HashMap<(DataTreeScope, Node), NodeId>,
     scopes: HashMap<DataTreeScope, (NodeId, NodeId, NodeId)>,
     scope: DataTreeScope,
     zero: NodeId,
@@ -103,10 +139,9 @@ pub(crate) struct ConstructorTree {
 impl Default for ConstructorTree {
     fn default() -> Self {
         let mut tree = Self {
-            nodes: Vec::new(),
+            nodes: IndexSet::new(),
             values: Vec::new(),
             path_value_reach: HashMap::new(),
-            intern: HashMap::new(),
             scopes: HashMap::new(),
             scope: DataTreeScope::Dynamic,
             zero: 0,
@@ -119,12 +154,17 @@ impl Default for ConstructorTree {
 }
 
 impl ConstructorTree {
+    pub(super) fn reserve(&mut self, additional: usize) {
+        self.nodes.reserve_exact(additional);
+        self.values.reserve_exact(additional);
+    }
+
     /// Dynare follows unary operations to the operand, except that a diff
     /// node denotes an auxiliary of its own.
     pub(crate) fn var_lhs(&self, mut id: NodeId) -> Option<VarLhs> {
         loop {
-            match &self.nodes[id] {
-                Node::Ident(name, timing, _) => {
+            match self.node(id) {
+                Node::Ident(name, timing) => {
                     return Some(VarLhs::Variable(id, (*name, *timing)));
                 }
                 Node::Builtin("diff", args) => {
@@ -149,8 +189,8 @@ impl ConstructorTree {
             if !seen.insert(id) {
                 continue;
             }
-            match &self.nodes[id] {
-                Node::Ident(name, timing, _) => {
+            match self.node(id) {
+                Node::Ident(name, timing) => {
                     refs.insert((*name, *timing));
                 }
                 Node::Neg(arg) | Node::SteadyState(arg) | Node::Expectation(_, arg) => {
@@ -165,9 +205,31 @@ impl ConstructorTree {
         Some(refs.into_iter().collect())
     }
 
+    /// The pin checks the general and dynamic trees before changing a
+    /// symbol's type. Construction is append-only, even when a parent was
+    /// simplified or the statement that supplied a read has been removed.
+    pub(super) fn visit_type_change_reads(
+        &self,
+        mut from: usize,
+        mut read: impl FnMut(Name),
+    ) -> usize {
+        while let Some((scope, node)) = self.nodes.get_index(from) {
+            if from.is_multiple_of(256) && crate::engine::control::cancelled() {
+                break;
+            }
+            if matches!(scope, DataTreeScope::General | DataTreeScope::Dynamic)
+                && let Node::Ident(name, _) = node
+            {
+                read(*name);
+            }
+            from += 1;
+        }
+        from
+    }
+
     pub(crate) fn variable(&self, id: NodeId) -> Option<(Name, i32)> {
-        match self.nodes[id] {
-            Node::Ident(name, timing, _) => Some((name, timing)),
+        match *self.node(id) {
+            Node::Ident(name, timing) => Some((name, timing)),
             _ => None,
         }
     }
@@ -188,8 +250,8 @@ impl ConstructorTree {
             if !seen.insert(id) {
                 continue;
             }
-            match &self.nodes[id] {
-                Node::Ident(name, _, _) => {
+            match self.node(id) {
+                Node::Ident(name, _) => {
                     if let Some(definition) = local(*name) {
                         pending.push(definition);
                     } else {
@@ -217,7 +279,7 @@ impl ConstructorTree {
         endogenous: impl Fn(Name) -> bool,
         dynamic_bound: impl Fn(NodeId) -> bool,
     ) -> ComplementarityMatch {
-        let Node::Binary(op, lhs, rhs) = self.nodes[root] else {
+        let Node::Binary(op, lhs, rhs) = *self.node(root) else {
             return ComplementarityMatch::NotAnInequality;
         };
         let greater = if op == BinOp::Gt as u8 || op == BinOp::Ge as u8 {
@@ -227,8 +289,8 @@ impl ConstructorTree {
         } else {
             return ComplementarityMatch::NotAnInequality;
         };
-        let target = |id| match self.nodes[id] {
-            Node::Ident(name, 0, _) if endogenous(name) => Some(name),
+        let target = |id| match *self.node(id) {
+            Node::Ident(name, 0) if endogenous(name) => Some(name),
             _ => None,
         };
         for (candidate, bound) in [(lhs, rhs), (rhs, lhs)] {
@@ -240,7 +302,7 @@ impl ConstructorTree {
                 };
             }
         }
-        let Node::Binary(inner_op, lower, candidate) = self.nodes[lhs] else {
+        let Node::Binary(inner_op, lower, candidate) = *self.node(lhs) else {
             return ComplementarityMatch::Malformed;
         };
         let same_direction = if greater {
@@ -263,25 +325,25 @@ impl ConstructorTree {
         root: NodeId,
         name: Name,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        let Node::Binary(op, lhs, rhs) = self.nodes[root] else {
+        let Node::Binary(op, lhs, rhs) = *self.node(root) else {
             unreachable!()
         };
         let greater = op == BinOp::Gt as u8 || op == BinOp::Ge as u8;
-        if matches!(self.nodes[lhs], Node::Ident(candidate, 0, _) if candidate == name) {
+        if matches!(*self.node(lhs), Node::Ident(candidate, 0) if candidate == name) {
             return if greater {
                 (Some(rhs), None)
             } else {
                 (None, Some(rhs))
             };
         }
-        if matches!(self.nodes[rhs], Node::Ident(candidate, 0, _) if candidate == name) {
+        if matches!(*self.node(rhs), Node::Ident(candidate, 0) if candidate == name) {
             return if greater {
                 (None, Some(lhs))
             } else {
                 (Some(lhs), None)
             };
         }
-        let Node::Binary(_, lower, _) = self.nodes[lhs] else {
+        let Node::Binary(_, lower, _) = *self.node(lhs) else {
             unreachable!()
         };
         if greater {
@@ -291,6 +353,11 @@ impl ConstructorTree {
         }
     }
     fn select_scope(&mut self, scope: DataTreeScope) {
+        if self.scope == scope && !self.scopes.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        SCOPE_LOOKUPS.update(|n| n + 1);
         self.scope = scope;
         if let Some(&(zero, one, minus_one)) = self.scopes.get(&scope) {
             (self.zero, self.one, self.minus_one) = (zero, one, minus_one);
@@ -312,8 +379,68 @@ impl ConstructorTree {
         self.scopes
             .insert(scope, (self.zero, self.one, self.minus_one));
     }
+
+    /// Follow only surviving constructor edges. Local definitions extend
+    /// the live roots within their original data-tree scope. Preserve the
+    /// work charge for each visit, including shared children.
+    pub(crate) fn surviving_names<E>(
+        &self,
+        roots: impl IntoIterator<Item = ExprId>,
+        normalized: &ExprTable<NodeId>,
+        locals: &HashMap<(DataTreeScope, Name), ExprId>,
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<HashSet<Name>, E> {
+        let mut names = HashSet::new();
+        let mut pending: Vec<_> = roots
+            .into_iter()
+            .filter_map(|id| normalized.get(&id).copied())
+            .collect();
+        // A full-model walk usually visits most nodes. Only initialize
+        // a bit per node when this costs no more than the pending roots.
+        // A narrow query on a large graph pays only for nodes reached.
+        const BITS: usize = usize::BITS as usize;
+        let words = self.nodes.len().div_ceil(BITS);
+        let mut visited = if words <= pending.len() {
+            vec![0usize; words]
+        } else {
+            Vec::new()
+        };
+        let mut sparse = HashSet::new();
+        while let Some(id) = pending.pop() {
+            visit()?;
+            if let Some(word) = visited.get_mut(id / BITS) {
+                let mask = 1usize << (id % BITS);
+                if *word & mask != 0 {
+                    continue;
+                }
+                *word |= mask;
+            } else if !sparse.insert(id) {
+                continue;
+            }
+            let (context, node) = &self.nodes[id];
+            match node {
+                Node::Ident(name, _) => {
+                    names.insert(*name);
+                    if let Some(definition) = locals
+                        .get(&(*context, *name))
+                        .and_then(|expr| normalized.get(expr))
+                    {
+                        pending.push(*definition);
+                    }
+                }
+                Node::Neg(arg) | Node::SteadyState(arg) | Node::Expectation(_, arg) => {
+                    pending.push(*arg)
+                }
+                Node::Binary(_, lhs, rhs) => pending.extend([*lhs, *rhs]),
+                Node::Builtin(_, args) | Node::Call(_, args) => pending.extend(args),
+                Node::Number(_) | Node::Opaque(_) | Node::PathNamespace(_) => {}
+            }
+        }
+        Ok(names)
+    }
+
     pub(crate) fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id]
+        &self.nodes[id].1
     }
     pub(crate) fn value(&self, id: NodeId) -> Option<f64> {
         self.values[id]
@@ -324,25 +451,24 @@ impl ConstructorTree {
 
     /// Children are already complete. Each written allocation does constant
     /// work plus its argument list; neither caller rebuilds an existing tree.
-    pub(crate) fn construct(
+    pub(crate) fn construct<'a>(
         &mut self,
         id: ExprId,
         kind: &ExprKind,
-        children: &HashMap<ExprId, NodeId>,
-        literal: Option<(&str, Option<f64>)>,
+        children: &ExprTable<NodeId>,
+        literal: Option<(Arc<str>, Option<f64>)>,
         context: ConstructorContext,
-        name: impl Fn(Name) -> String,
+        name: impl Fn(Name) -> &'a str,
     ) -> NodeId {
         self.select_scope(context.scope);
         match kind {
             ExprKind::Number => {
                 let (text, value) = literal.expect("numeric constructor spelling");
-                self.intern(Node::Number(text.into()), value)
+                self.intern(Node::Number(text), value)
             }
-            ExprKind::Ident { name, timing, .. } => self.intern(
-                Node::Ident(*name, *timing, context.scope),
-                context.ident_value,
-            ),
+            ExprKind::Ident { name, timing, .. } => {
+                self.intern(Node::Ident(*name, *timing), context.ident_value)
+            }
             ExprKind::PathNamespace { reference, lag } => {
                 let lag = lag
                     .map(|id| self.match_integer(children[&id]))
@@ -385,7 +511,7 @@ impl ConstructorTree {
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, children[lhs], children[rhs]),
             ExprKind::Call { callee, args } => {
                 let args = args.iter().map(|id| children[id]).collect();
-                if let Some(builtin) = builtin(&name(*callee)) {
+                if let Some(builtin) = builtin(name(*callee)) {
                     self.builtin(builtin, args)
                 } else {
                     self.intern(Node::Call(*callee, args), None)
@@ -416,9 +542,9 @@ impl ConstructorTree {
     /// NumConstNode uses stoi, which reads a decimal integer prefix. It thus
     /// accepts written `1.0` and `1e2` as 1. Unary minus must wrap a number.
     pub(crate) fn match_integer(&self, id: NodeId) -> Option<i32> {
-        match &self.nodes[id] {
+        match self.node(id) {
             Node::Number(text) => integer_prefix(text),
-            Node::Neg(arg) => match &self.nodes[*arg] {
+            Node::Neg(arg) => match self.node(*arg) {
                 Node::Number(text) => integer_prefix(text)?.checked_neg(),
                 _ => None,
             },
@@ -463,7 +589,7 @@ impl ConstructorTree {
             if !seen.insert(id) {
                 continue;
             }
-            match &self.nodes[id] {
+            match self.node(id) {
                 Node::PathNamespace(reference) => {
                     let lag = -i64::from(reference.lag);
                     symbol_lags
@@ -510,9 +636,9 @@ impl ConstructorTree {
                 }
                 Part::Node(node) => node,
             };
-            match &self.nodes[node] {
+            match self.node(node) {
                 Node::Number(text) => output.push_str(text),
-                Node::Ident(symbol, timing, _) => {
+                Node::Ident(symbol, timing) => {
                     output.push_str(name(*symbol));
                     if *timing != 0 {
                         output.push_str(&format!("({timing})"));
@@ -601,7 +727,7 @@ impl ConstructorTree {
                     }
                 }
                 Node::SteadyState(arg) | Node::Expectation(_, arg) => {
-                    match self.nodes[node] {
+                    match *self.node(node) {
                         Node::Expectation(shift, _) => {
                             output.push_str(&format!("EXPECTATION({shift})("))
                         }
@@ -617,7 +743,7 @@ impl ConstructorTree {
     }
 
     fn precedence(&self, node: NodeId) -> u8 {
-        match self.nodes[node] {
+        match *self.node(node) {
             Node::Binary(op, _, _) => match op {
                 op if op == BinOp::EqEq as u8 || op == BinOp::Ne as u8 => 1,
                 op if op == BinOp::Lt as u8
@@ -636,16 +762,12 @@ impl ConstructorTree {
     }
 
     fn intern(&mut self, node: Node, value: Option<f64>) -> NodeId {
-        if let Some(&id) = self.intern.get(&(self.scope, node.clone())) {
-            if self.values[id].is_none() {
-                self.values[id] = value;
-            }
-            return id;
+        let (id, inserted) = self.nodes.insert_full((self.scope, node));
+        if inserted {
+            self.values.push(value);
+        } else if self.values[id].is_none() {
+            self.values[id] = value;
         }
-        let id = self.nodes.len();
-        self.nodes.push(node.clone());
-        self.values.push(value);
-        self.intern.insert((self.scope, node), id);
         id
     }
 
@@ -658,18 +780,18 @@ impl ConstructorTree {
         // constants keep their spelling: `0.0` is not DataTree::Zero.
         let text = constant_text(value);
         let rounded = text.parse().ok().unwrap_or(value);
-        self.intern(Node::Number(text), Some(rounded))
+        self.intern(Node::Number(text.into()), Some(rounded))
     }
 
     fn neg(&mut self, arg: NodeId) -> NodeId {
         if arg == self.zero {
             return self.zero;
         }
-        if let Node::Neg(inner) = self.nodes[arg] {
+        if let Node::Neg(inner) = *self.node(arg) {
             return inner;
         }
         // AddUnaryOp skips evaluation for a negative numeric literal.
-        if !matches!(self.nodes[arg], Node::Number(_))
+        if !matches!(*self.node(arg), Node::Number(_))
             && let Some(value) = self.values[arg]
         {
             return self.constant(-value);
@@ -678,7 +800,7 @@ impl ConstructorTree {
     }
 
     fn pair(&self, node: NodeId, op: BinOp) -> Option<(NodeId, NodeId)> {
-        match self.nodes[node] {
+        match *self.node(node) {
             Node::Binary(code, lhs, rhs) if code == op as u8 => Some((lhs, rhs)),
             _ => None,
         }
@@ -693,10 +815,10 @@ impl ConstructorTree {
                 if lhs == self.zero {
                     return rhs;
                 }
-                if let Node::Neg(arg) = self.nodes[rhs] {
+                if let Node::Neg(arg) = *self.node(rhs) {
                     return self.binary(BinOp::Sub, lhs, arg);
                 }
-                if let Node::Neg(arg) = self.nodes[lhs] {
+                if let Node::Neg(arg) = *self.node(lhs) {
                     return self.binary(BinOp::Sub, rhs, arg);
                 }
                 if let Some((x, y)) = self.pair(lhs, BinOp::Sub)
@@ -720,7 +842,7 @@ impl ConstructorTree {
                 if lhs == rhs {
                     return self.zero;
                 }
-                if let Node::Neg(arg) = self.nodes[rhs] {
+                if let Node::Neg(arg) = *self.node(rhs) {
                     return self.binary(BinOp::Add, lhs, arg);
                 }
                 if let Some((x, y)) = self.pair(lhs, BinOp::Add) {

@@ -156,33 +156,45 @@ async fn native_tint_maps_mixed_lines_and_verbatim_bodies() {
 #[tokio::test]
 async fn inactive_named_command_keyword_keeps_catalog_help() {
     // Guards an inactive PAC name losing written declaration help while its keyword keeps the same catalog help.
-    let uri = Url::parse("untitled:inactive-pac-syntax.mod").unwrap();
-    let (service, _socket) = new_service();
-    let server = service.inner();
-    let source = "parameters beta; beta=.9;\n@#if 1\npac_model(model_name=active,discount=beta);\n@#else\npac_model(model_name=dormant,discount=beta);\n@#endif\n";
-    open_source(server, &uri, source.into(), 1).await;
-    let mut descriptions = Vec::new();
-    for line in [2, 4] {
-        let hover = server
-            .hover_at(&TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position::new(line, 2),
-            })
-            .expect("PAC command help");
-        let text = serde_json::to_string(&hover.contents).unwrap();
-        assert!(!text.contains("model information is unavailable"), "{text}");
-        descriptions.push(text);
-    }
-    assert_eq!(descriptions[0], descriptions[1]);
-    for (line, expected) in [(2, "**PAC model**"), (4, "**Written PAC model**")] {
-        let hover = server
-            .hover_at(&TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position::new(line, 22),
-            })
-            .expect("named model help");
-        let text = serde_json::to_string(&hover).unwrap();
-        assert!(text.contains(expected), "{text}");
+    for active in [true, false] {
+        for newline in ["\n", "\r\n"] {
+            let uri = Url::parse("untitled:inactive-pac-syntax.mod").unwrap();
+            let (service, _socket) = new_service();
+            let server = service.inner();
+            let source = "parameters beta; beta=.9;\n@#if 1\npac_model(model_name=active,discount=beta);\n@#else\npac_model(model_name=dormant,discount=beta);\n@#endif\n";
+            let source = source
+                .replace("@#if 1", if active { "@#if 1" } else { "@#if 0" })
+                .replace('\n', newline);
+            open_source(server, &uri, source, 1).await;
+            let mut descriptions = Vec::new();
+            for line in [2, 4] {
+                let hover = server
+                    .hover_at(&TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(line, 2),
+                    })
+                    .expect("PAC command help");
+                let text = serde_json::to_string(&hover.contents).unwrap();
+                assert!(!text.contains("model information is unavailable"), "{text}");
+                descriptions.push(text);
+            }
+            assert_eq!(descriptions[0], descriptions[1]);
+            for line in [2, 4] {
+                let expected = if (line == 2) == active {
+                    "**PAC model**"
+                } else {
+                    "**Written PAC model**"
+                };
+                let hover = server
+                    .hover_at(&TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(line, 22),
+                    })
+                    .expect("named model help");
+                let text = serde_json::to_string(&hover).unwrap();
+                assert!(text.contains(expected), "{text}");
+            }
+        }
     }
 }
 
@@ -421,6 +433,35 @@ fn colors_only_calculate_negotiated_timing_modifiers() {
 }
 
 #[test]
+fn colors_do_not_materialize_unrelated_definitions() {
+    // A one-line color range used to allocate a declaration and a source
+    // path for every symbol. All occurrences still need the same color.
+    use crate::engine::analysis::symbols::OWNED_ORIGINS;
+    let uri = Url::parse("untitled:cheap-roles.mod").unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for (revision, count) in [1, 32, 257].into_iter().enumerate() {
+        let names = (0..count)
+            .map(|i| format!("z{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = format!("var y {names};\nmodel;\ny=y(-1);\nend;\n");
+        server.upsert(uri.clone(), text, revision as i32 + 1);
+        OWNED_ORIGINS.set(0);
+        let range = Range::new(Position::new(2, 0), Position::new(3, 0));
+        let tokens = server.semantic_tokens(&uri, Some(range)).unwrap();
+        let positions = tokens
+            .data
+            .iter()
+            .map(|token| (token.delta_line, token.delta_start, token.length))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, [(2, 0, 1), (0, 2, 1)]);
+        assert_eq!(tokens.data[0].token_type, tokens.data[1].token_type);
+        assert_eq!(OWNED_ORIGINS.get(), 0, "{count} unused symbols");
+    }
+}
+
+#[test]
 fn range_colors_keep_the_same_sites_as_full_colors() {
     // Guards range pruning losing model locals, quoted typed names, native
     // boundaries or names adjacent to macro interpolation.
@@ -508,10 +549,20 @@ async fn equation_tags_have_written_help_without_borrowing_variable_hover() {
     // A literal tag has the same syntax help in active and inactive source.
     // Unknown tags and punctuation cannot borrow equal-name declarations.
     let uri = Url::parse("untitled:label-collision.mod").unwrap();
-    for condition in [0, 1] {
+    for (condition, newline, prefix, tags) in [0, 1].into_iter().flat_map(|condition| {
+        ["\n", "\r\n"].into_iter().flat_map(move |newline| {
+            [
+                ("", "name='y',endogenous='y',other='name'"),
+                ("/* 🚀 λ */ ", "name='y',other='name',endogenous='y'"),
+            ]
+            .into_iter()
+            .map(move |(prefix, tags)| (condition, newline, prefix, tags))
+        })
+    }) {
         let source = format!(
-            "var y name;\n@#if {condition}\nmodel; [name='y',endogenous='y',other='name'] y=name+log(1); end;\n@#endif\n"
-        );
+            "var y name;\n@#if {condition}\nmodel; {prefix}[{tags}] y=name+log(1); end;\n@#endif\n"
+        )
+        .replace('\n', newline);
         let (service, _socket) = new_service();
         let server = service.inner();
         server.upsert(uri.clone(), source.clone(), 1);
@@ -588,6 +639,562 @@ async fn equation_tags_have_written_help_without_borrowing_variable_hover() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn hover_resolves_each_file_spelling_once_and_rechecks_it_before_return() {
+    // Nested providers used to open the same Windows path dozens of times.
+    // Each alias may need a separate proof, including escaped URI characters.
+    use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+    for name in ["model.mod", "é #1 %.mod", "sub folder/λ.mod"] {
+        let uri = Url::from_file_path(std::env::temp_dir().join("dygnosis path checks").join(name))
+            .unwrap();
+        let source = "parameters beta; beta=.9; var y; model; y=beta*y(-1); end;";
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        server.upsert(uri.clone(), source.into(), 1);
+        for needle in ["y=beta", "beta*y"] {
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, source.find(needle).unwrap() as u32),
+            };
+            let expected = server.model_hover_at(&pos).unwrap();
+            PATH_LOOKUPS.with(|count| count.set(0));
+            let actual = server.model_hover_at(&pos).unwrap();
+            assert_eq!(actual, expected);
+            let lookups = PATH_LOOKUPS.with(std::cell::Cell::get);
+            assert!(
+                lookups <= 4,
+                "{uri}, {needle} needed {lookups} independent lookups for one URI and its path"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn option_lists_read_help_without_expanding_choice_records() {
+    // Listing a command's options used to decode the grammar, citations
+    // and value domains of every sibling, even when none was selected.
+    use crate::engine::catalog::syntax::{DETAIL_ROWS, records};
+    let uri = Url::parse("untitled:syntax-options.mod").unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for (i, command) in ["estimation", "stoch_simul", "osr"].into_iter().enumerate() {
+        let expected: Vec<_> = records()
+            .iter()
+            .filter(|row| row.kind == "option" && row.parent.as_deref() == Some(command))
+            .map(|row| (row.name.as_str(), row.summary.as_str()))
+            .collect();
+        assert!(!expected.is_empty());
+        for spelling in [command.to_owned(), command.to_ascii_uppercase()] {
+            let text = format!("{spelling}();");
+            server.upsert(
+                uri.clone(),
+                text,
+                (i * 2 + 1 + usize::from(spelling != command)) as i32,
+            );
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, (spelling.len() + 1) as u32),
+            };
+            DETAIL_ROWS.set(0);
+            let CompletionResponse::Array(items) = server.complete(&pos, None).unwrap() else {
+                panic!("missing options of {spelling}");
+            };
+            let reads = DETAIL_ROWS.get();
+            assert!(
+                items
+                    .iter()
+                    .filter_map(|item| match &item.documentation {
+                        Some(Documentation::String(help)) =>
+                            Some((item.label.as_str(), help.as_str())),
+                        _ => None,
+                    })
+                    .eq(expected.iter().copied()),
+                "{spelling} returned {} items for {} options",
+                items.len(),
+                expected.len()
+            );
+            assert_eq!(reads, 0, "{spelling}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn parameter_hover_and_completion_do_not_load_every_option_value() {
+    // Asking for a calibration on first open used to decode the entire
+    // reference. Keep both written help and the current semantic value.
+    use crate::engine::catalog::syntax::FULL_CATALOG_READS;
+    let uri = Url::parse("untitled:syntax-heads.mod").unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for (i, name) in ["rstar1", "rho_z", "GainY"].into_iter().enumerate() {
+        let value = 81 + i;
+        let text =
+            format!("var y; parameters {name}; {name}={value}; model; y={name}*exp(y(-1)); end;");
+        let pos = |offset| TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(0, offset as u32),
+        };
+        server.upsert(uri.clone(), text.clone(), (i + 1) as i32);
+        FULL_CATALOG_READS.set(0);
+        for offset in [text.find(name).unwrap(), text.rfind(name).unwrap()] {
+            let point = pos(offset + 1);
+            let hover = server.hover_at(&point).unwrap();
+            assert!(
+                serde_json::to_string(&hover.contents)
+                    .unwrap()
+                    .contains(&value.to_string()),
+                "{hover:?}"
+            );
+            let CompletionResponse::Array(items) = server.complete(&point, None).unwrap() else {
+                panic!("expected completions at {offset} in {text}");
+            };
+            assert!(items.iter().any(|item| item.label == name), "{text}");
+        }
+        for (word, help) in [
+            ("parameters", "declares parameters"),
+            ("model", "equations of the model"),
+            ("exp", "exponential"),
+        ] {
+            let point = pos(text.find(word).unwrap() + 1);
+            let hover = server
+                .hover_at(&point)
+                .unwrap_or_else(|| panic!("{text} {word}"));
+            let HoverContents::Markup(help_text) = hover.contents else {
+                panic!("missing {word} markup in {text}");
+            };
+            assert!(
+                help_text.value.to_ascii_lowercase().contains(help),
+                "{word} in {text}: {}",
+                help_text.value
+            );
+        }
+        assert_eq!(FULL_CATALOG_READS.get(), 0, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_completion_and_hover_reuse_the_written_lexer_after_edits() {
+    // Repeated lexical providers used to rescan the entire document on each
+    // keystroke. Editing a same-length name must also replace those tokens.
+    use crate::engine::language::expand::PREVIEW_BUILDS;
+    use crate::engine::language::lexer::TOKENIZED_BYTES;
+    for checked in [false, true] {
+        let uri = Url::parse("untitled:lexical-check.mod").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        for (i, name) in ["alpha", "gamma", "alpha"].into_iter().enumerate() {
+            let value = 21 + i;
+            let text = format!(
+                "{}var y; parameters {name}; {name}={value}; model; y={name}*y(-1); end;",
+                "% λ🚀\r\n".repeat(400)
+            );
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(
+                    400,
+                    text.lines().last().unwrap().rfind(name).unwrap() as u32 + 2,
+                ),
+            };
+            let bytes = text.len();
+            server.upsert(uri.clone(), text, (i + 1) as i32);
+            // A plain root's completed diagnostics already prove expansion.
+            // Neither name completion nor hover needs written preview rows.
+            if checked {
+                server.wait_document_analysis(Some(&uri)).await;
+            }
+            PREVIEW_BUILDS.set(0);
+            let expected = server.complete(&pos, None).unwrap();
+            let hover = server.model_hover_at(&pos).unwrap();
+            if checked {
+                assert_eq!(PREVIEW_BUILDS.get(), 0, "{name}");
+            }
+            assert!(
+                serde_json::to_string(&hover.contents)
+                    .unwrap()
+                    .contains(&value.to_string()),
+                "{hover:?}"
+            );
+            TOKENIZED_BYTES.set(0);
+            assert_eq!(server.complete(&pos, None).unwrap(), expected);
+            assert_eq!(server.model_hover_at(&pos).unwrap(), hover);
+            assert!(
+                TOKENIZED_BYTES.get() < bytes,
+                "{name} scanned {} bytes for {bytes} bytes of source",
+                TOKENIZED_BYTES.get()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn macro_completion_reuses_only_the_matching_written_and_spliced_lexers() {
+    // An include edit changes the effective text without changing the active
+    // document. A stale lexical view can hide a name or return its old value.
+    use crate::engine::language::lexer::TOKENIZED_BYTES;
+    let folder = std::env::temp_dir().join(format!("lexer-test-{}", std::process::id()));
+    let root = Url::from_file_path(folder.join("root.mod")).unwrap();
+    let child = Url::from_file_path(folder.join("params.inc")).unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for (version, (name, value)) in [("alpha", 23), ("alpha", 24), ("gamma", 25), ("alpha", 23)]
+        .into_iter()
+        .enumerate()
+    {
+        let text = format!(
+            "@#define N = 1\n@#include \"params.inc\"\n{}var y; model; y={name}*y(-1); end;",
+            "% λ🚀\r\n".repeat(400)
+        );
+        let pos = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: root.clone() },
+            position: Position::new(
+                402,
+                text.lines().last().unwrap().rfind(name).unwrap() as u32 + 2,
+            ),
+        };
+        let bytes = text.len();
+        server.upsert(
+            child.clone(),
+            format!("parameters {name}; {name}={value};\n"),
+            version as i32 + 1,
+        );
+        if version != 1 {
+            server.upsert(root.clone(), text, version as i32 + 1);
+        }
+        let expected = server.complete(&pos, None).unwrap();
+        assert!(
+            matches!(&expected, CompletionResponse::Array(items) if items.iter().any(|item|item.label==name)),
+            "{version}"
+        );
+        let hover = server.model_hover_at(&pos).unwrap();
+        assert!(
+            serde_json::to_string(&hover.contents)
+                .unwrap()
+                .contains(&value.to_string()),
+            "{version}: {hover:?}"
+        );
+        TOKENIZED_BYTES.set(0);
+        assert_eq!(server.complete(&pos, None).unwrap(), expected);
+        assert_eq!(server.model_hover_at(&pos).unwrap(), hover);
+        assert!(
+            TOKENIZED_BYTES.get() < bytes,
+            "{name} scanned {} bytes for {bytes} bytes of source",
+            TOKENIZED_BYTES.get()
+        );
+    }
+}
+
+#[cfg(feature = "mcp-reuse")]
+#[tokio::test]
+async fn existing_completion_labels_are_not_copied_to_check_written_candidates() {
+    // The fallback is often empty. Long declared names should not be
+    // allocated again just to deduplicate the written inventory.
+    use crate::retained_memory::{Owner, Scope};
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let uri = Url::parse("untitled:completion-labels.mod").unwrap();
+    for n in [1, 17, 199] {
+        let peak = |suffix: &str| {
+            let names: Vec<_> = (0..n).map(|i| format!("v{i}{suffix}")).collect();
+            let text = format!("var {} extra; model; extra=1; end;", names.join(" "));
+            let cursor = text.find("extra=1").unwrap() as u32;
+            server.store_document(uri.clone(), text, (n + suffix.len()) as i32);
+            let inventory = server
+                .lock_inner()
+                .workspace
+                .source_inventory(uri.as_str())
+                .unwrap();
+            let mut items = Vec::with_capacity(n);
+            items.extend(names.iter().map(|name| CompletionItem {
+                label: name.clone(),
+                detail: Some("verified".into()),
+                ..CompletionItem::default()
+            }));
+            let owner = Owner::new();
+            {
+                let _scope = Scope::enter(Arc::clone(&owner));
+                append_written_candidates(&mut items, &inventory, cursor);
+            }
+            assert_eq!(items.len(), n + 1);
+            assert!(
+                items[..n]
+                    .iter()
+                    .all(|item| item.detail.as_deref() == Some("verified"))
+            );
+            assert_eq!(items[n].label, "extra");
+            assert!(
+                items.capacity() <= items.len() * 5 / 4,
+                "fallback doubled the list"
+            );
+            owner.peak_bytes()
+        };
+        assert_eq!(peak(""), peak(&"q".repeat(48)), "{n} names");
+    }
+}
+
+#[test]
+fn completion_allocates_for_the_visible_declarations_in_display_order() {
+    // Repeated growth used to leave space for another copy of most of
+    // the response. Keep display order and insertion spelling intact.
+    for n in [127, 713, 2051] {
+        let names = (0..n).map(|i| format!("rho{i}")).collect::<Vec<_>>();
+        let model = crate::parse(&format!("var y; varexo u; parameters {};", names.join(" ")));
+        for language in ["expression", "top_level"] {
+            let context = syntax_intel::Context {
+                language,
+                parent: None,
+            };
+            let items = default_completions(
+                &model,
+                &PresentationSettings::default(),
+                true,
+                true,
+                &context,
+            );
+            let first = items
+                .iter()
+                .position(|item| {
+                    item.label == "y" && item.kind == Some(CompletionItemKind::VARIABLE)
+                })
+                .unwrap();
+            assert_eq!(items[first + 1].label, "u");
+            for (index, name) in names.iter().enumerate() {
+                let item = &items[first + 2 + index];
+                assert_eq!(&item.label, name);
+                assert_eq!(item.insert_text.as_deref(), Some(name.as_str()));
+                assert_eq!(item.kind, Some(CompletionItemKind::CONSTANT));
+            }
+            assert_eq!(
+                items
+                    .iter()
+                    .any(|item| item.kind == Some(CompletionItemKind::SNIPPET)),
+                language == "top_level"
+            );
+            assert!(
+                items.capacity() <= items.len() * 5 / 4,
+                "{} slots for {} completions",
+                items.capacity(),
+                items.len()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_completion_does_not_double_a_full_declaration_list() {
+    // Local names come after the declarations and used to double the
+    // backing allocation of the whole completion response for a single row.
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let uri = Url::parse("untitled:locals.mod").unwrap();
+    for n in [127, 713, 2051] {
+        let names = (0..n).map(|i| format!("rho{i}")).collect::<Vec<_>>();
+        let text = format!(
+            "var y; parameters {}; model; # scale = rho0; y = scale; end;",
+            names.join(" ")
+        );
+        let pos = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(0, text.rfind("scale").unwrap() as u32 + 1),
+        };
+        server.upsert(uri.clone(), text, n);
+        let CompletionResponse::Array(items) = server.complete(&pos, None).unwrap() else {
+            panic!("expected local names");
+        };
+        assert_eq!(items.iter().filter(|item| item.label == "scale").count(), 1);
+        assert!(
+            items
+                .iter()
+                .any(|item| &item.label == names.last().unwrap())
+        );
+        assert!(
+            items.capacity() <= items.len() * 5 / 4,
+            "{} slots for {} completions",
+            items.capacity(),
+            items.len()
+        );
+    }
+}
+
+#[test]
+fn shared_completion_matches_the_whole_item_without_a_cross_product() {
+    // An included file can have several owners. Equal labels can describe
+    // different symbols, edits or snippets. Keep only exact matches from
+    // every owner, in the first owner's order, even with duplicate labels.
+    for count in [1, 17, 233] {
+        let group: Vec<_> = (0..count)
+            .flat_map(|index| {
+                [CompletionItemKind::VARIABLE, CompletionItemKind::SNIPPET]
+                    .into_iter()
+                    .map(move |kind| CompletionItem {
+                        label: format!("x{index}"),
+                        kind: Some(kind),
+                        detail: Some(format!("description {index}")),
+                        insert_text: Some(format!("name{index}")),
+                        ..CompletionItem::default()
+                    })
+            })
+            .collect();
+        let others: Vec<_> = group
+            .iter()
+            .rev()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let mut item = item.clone();
+                match i % 5 {
+                    1 => item.detail = Some("different declaration".into()),
+                    2 => item.insert_text = None,
+                    3 => return None,
+                    _ => {}
+                }
+                Some(item)
+            })
+            .collect();
+        let mut items = group.clone();
+        items.extend_from_slice(&group);
+        let expected: Vec<_> = items
+            .iter()
+            .filter(|item| others.contains(item))
+            .cloned()
+            .collect();
+        COMPLETION_COMPARISONS.set(0);
+        retain_shared_completions(&mut items, &others);
+        assert_eq!(items, expected);
+        assert!(
+            COMPLETION_COMPARISONS.get() <= 4 * group.len(),
+            "{} full comparisons for {} labels",
+            COMPLETION_COMPARISONS.get(),
+            count
+        );
+    }
+}
+
+#[tokio::test]
+async fn completion_providers_share_a_checked_revision_for_each_root() {
+    // Metadata and symbol providers used to read every candidate twice each.
+    // The next request must still see same-size replacements and corrections.
+    use crate::engine::workspace::INPUT_REVISION_CHECKS;
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for uri in [
+        Url::parse("untitled:completion-check.mod").unwrap(),
+        Url::from_file_path(std::env::temp_dir().join("dygnosis completion λ.mod")).unwrap(),
+    ] {
+        for (i, name) in ["alpha", "gamma", "alpha"].into_iter().enumerate() {
+            let text = format!("var y; parameters {name}; {name}=1; model; y={name}*y(-1); end;");
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, text.rfind(name).unwrap() as u32 + 2),
+            };
+            server.upsert(uri.clone(), text, (i + 1) as i32);
+            let first = server.complete(&pos, None);
+            INPUT_REVISION_CHECKS.set(0);
+            let again = server.complete(&pos, None);
+            assert_eq!(first, again, "{uri} {name}");
+            let Some(CompletionResponse::Array(items)) = again else {
+                panic!("{uri} {name}")
+            };
+            assert!(items.iter().any(|item| item.label == name), "{uri} {name}");
+            assert_eq!(INPUT_REVISION_CHECKS.get(), 1, "{uri} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn navigation_checks_each_root_once_and_tracks_replaced_and_missing_declarations() {
+    // Independent providers must agree on one capture. A same-size rewrite,
+    // removal or recreation between requests must still change their targets.
+    use crate::engine::workspace::INPUT_REVISION_CHECKS;
+    let dir = std::env::temp_dir().join(format!("dygnosis navigation λ {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let include = dir.join("p.inc");
+    let uri = Url::from_file_path(dir.join("root.mod")).unwrap();
+    let target = Url::from_file_path(&include).unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let text = "@#include \"p.inc\"\nvar x; model; x=coef*x(-1); end;";
+    let pos = TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        position: Position::new(1, 17),
+    };
+    let reference = Range::new(Position::new(1, 16), Position::new(1, 20));
+    let params = GotoDefinitionParams {
+        text_document_position_params: pos.clone(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    };
+    std::fs::write(&include, "parameters coef; coef=.4;\n% λ\n").unwrap();
+    server.upsert(uri.clone(), text.into(), 1);
+    for line in [Some(0), Some(1), None, Some(0)] {
+        match line {
+            None => std::fs::remove_file(&include).unwrap(),
+            Some(0) => std::fs::write(&include, "parameters coef; coef=.4;\n% λ\n").unwrap(),
+            Some(_) => std::fs::write(&include, "% λ\nparameters coef; coef=.5;\n").unwrap(),
+        }
+        let declaration = line.map(|row| {
+            Location::new(
+                target.clone(),
+                Range::new(Position::new(row, 11), Position::new(row, 15)),
+            )
+        });
+        INPUT_REVISION_CHECKS.set(0);
+        let definition = server.goto_definition(params.clone()).await.unwrap();
+        assert_eq!(
+            definition,
+            declaration.clone().map(GotoDefinitionResponse::Scalar),
+            "{line:?}"
+        );
+        assert_eq!(INPUT_REVISION_CHECKS.get(), 1, "definition {line:?}");
+        INPUT_REVISION_CHECKS.set(0);
+        assert_eq!(
+            server.goto_declaration(params.clone()).await.unwrap(),
+            definition
+        );
+        assert_eq!(INPUT_REVISION_CHECKS.get(), 1, "declaration {line:?}");
+        for include_declaration in [true, false] {
+            INPUT_REVISION_CHECKS.set(0);
+            let references = server
+                .references(ReferenceParams {
+                    text_document_position: pos.clone(),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: ReferenceContext {
+                        include_declaration,
+                    },
+                })
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            assert_eq!(INPUT_REVISION_CHECKS.get(), 1, "references {line:?}");
+            if let Some(location) = &declaration {
+                assert_eq!(references.contains(location), include_declaration);
+                assert!(
+                    references
+                        .iter()
+                        .any(|site| site.uri == uri && site.range == reference)
+                );
+            } else {
+                assert!(references.iter().all(|site| site.uri != target));
+            }
+        }
+        INPUT_REVISION_CHECKS.set(0);
+        let marks = server
+            .document_highlight(DocumentHighlightParams {
+                text_document_position_params: pos.clone(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        if line.is_some() {
+            assert!(marks.iter().any(|mark| mark.range == reference));
+        }
+        assert_eq!(INPUT_REVISION_CHECKS.get(), 1, "highlights {line:?}");
+    }
+    std::fs::remove_file(include).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[tokio::test]
@@ -709,7 +1316,9 @@ async fn non_name_hover_reuses_written_tokens_without_semantic_work() {
     let inner = server.lock_inner();
     assert!(inner.semantic_views.is_empty());
     assert!(
-        !inner.workspace.has_joined_source(uri.as_str()),
+        !inner
+            .workspace
+            .has_joined_source_at(&normalize_uri(uri.as_str())),
         "negative hover expanded the model"
     );
     assert!(Arc::ptr_eq(
@@ -805,10 +1414,9 @@ async fn literal_command_hover_does_not_build_effective_semantics() {
         inner.docs.insert(
             uri.clone(),
             OpenDoc {
+                overlay_key: normalize_uri(uri.as_str()),
                 text: source.into(),
                 version: 1,
-                diagnostics: Vec::new(),
-                library: Vec::new(),
             },
         );
     }
@@ -824,6 +1432,36 @@ async fn literal_command_hover_does_not_build_effective_semantics() {
         inner.semantic_views.is_empty(),
         "command help constructed semantic bindings"
     );
+}
+
+// Completion includes the position just after a name, even a bare @# at
+// EOF. A macro prefix can overlap the directive starting at the same byte.
+#[test]
+fn directive_lookup_stays_local_to_the_cursor_line() {
+    use crate::engine::language::macro_expand::scan_macro_tokens;
+    for nl in ["\n", "\r\n"] {
+        for count in [0, 1, 512] {
+            let before = format!("@#?define X=1{nl}y=@{{X}};{nl}").repeat(count);
+            for name in ["", "de", "define", "else"] {
+                let start = before.len() + 4;
+                let text = format!("{before}  @#{name}");
+                let tokens = scan_macro_tokens(&text);
+                for byte in start - 2..=text.len() {
+                    DIRECTIVE_CANDIDATES.set(0);
+                    let range = macro_directive_name_with_tokens(&text, byte as u32, &tokens);
+                    assert_eq!(
+                        range,
+                        (byte >= start).then(|| Span::new(start, text.len())),
+                        "{name} {byte}"
+                    );
+                    assert!(
+                        DIRECTIVE_CANDIDATES.get() <= 1,
+                        "scanned earlier directives for {name} at {byte}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -998,7 +1636,7 @@ async fn unrelated_merge_does_not_publish_a_pending_documents_empty_report() {
     let source = "var y; model; y=missing; end;";
     server.upsert(a.clone(), source.into(), 1);
     server.upsert(b.clone(), "var x; model; x=0; end;".into(), 1);
-    let checked = server.lock_inner().published[&a].clone();
+    let checked = server.lock_inner().published[&a].diagnostics();
     assert!(!checked.is_empty());
     server.store_document(a.clone(), format!("{source}\n// edit"), 2);
     server.lock_inner().queue_document_analysis(&a);
@@ -1006,14 +1644,16 @@ async fn unrelated_merge_does_not_publish_a_pending_documents_empty_report() {
         let mut inner = server.lock_inner();
         let publications = inner.merge_diagnostics(Some(&b));
         assert!(publications.iter().all(|(uri, _, _)| uri != &a));
-        assert_eq!(inner.published[&a], checked);
-        assert_eq!(inner.publication_versions[&a], Some(1));
+        assert_eq!(inner.published[&a].diagnostics(), checked);
+        assert_eq!(inner.published[&a].version, Some(1));
     }
     server.wait_document_analysis(Some(&a)).await;
     let inner = server.lock_inner();
-    assert_eq!(inner.publication_versions[&a], Some(2));
-    assert!(!inner.published[&a].is_empty());
-    assert_eq!(inner.docs[&a].diagnostics, inner.published[&a]);
+    assert_eq!(inner.published[&a].version, Some(2));
+    let current = inner.published[&a].diagnostics();
+    drop(inner);
+    assert!(!current.is_empty());
+    assert_eq!(server.pull_items(&a), current);
 }
 
 #[tokio::test]
@@ -1442,7 +2082,8 @@ async fn quick_fixes_outside_the_requested_range_do_not_validate_roots() {
     let server = service.inner();
     server.upsert(uri.clone(), "var y;\nmodel;\ny=0;\n".into(), 1);
     assert!(
-        server.lock_inner().routed_library[&uri]
+        server.lock_inner().published[&uri]
+            .routes
             .iter()
             .any(|row| row.diagnostic.fix.is_some())
     );
@@ -1643,7 +2284,8 @@ async fn automatic_stored_fixes_join_the_pending_document_check() {
     let server = service.inner();
     server.upsert(uri.clone(), source.into(), 1);
     let stored_fix = || {
-        server.lock_inner().routed_library[&uri]
+        server.lock_inner().published[&uri]
+            .routes
             .iter()
             .find(|row| row.diagnostic.fix.is_some())
             .unwrap()
@@ -1774,4 +2416,318 @@ async fn unchanged_diagnostics_are_not_published_again() {
         again.is_empty(),
         "unchanged diagnostics were published again: {again:?}"
     );
+}
+
+#[tokio::test]
+async fn unchanged_routes_skip_deduplication_but_withdrawn_owners_drop_their_copies() {
+    // Completing another root used to reformat every shared diagnostic key.
+    // Reuse must end when an owner stops including the file, even though
+    // neither the written child nor the other owner's input has changed.
+    let dir = std::env::temp_dir().join(format!("route-test-{}", std::process::id()));
+    let url = |name: &str| Url::from_file_path(dir.join(name)).unwrap();
+    let child = url("shared.inc");
+    let copies = |n| "@#include \"shared.inc\"\n".repeat(n);
+    for first in ["a.mod", "z.mod"] {
+        for count in 2..=4 {
+            let (service, _socket) = new_service();
+            let server = service.inner();
+            server.store_document(child.clone(), "var y; model; y=1; y=1; end;\n".into(), 1);
+            server.upsert(url(first), copies(1), 1);
+            let visible = || {
+                // Every visible diagnostic can borrow the exact routed row.
+                // A second resident copy duplicates messages and fix metadata
+                // in every closed model throughout workspace rechecks.
+                let inner = server.lock_inner();
+                let publication = &inner.published[&child];
+                let routed = &publication.routes;
+                let mut notes = Vec::new();
+                for note in publication.visible() {
+                    assert!(
+                        routed
+                            .iter()
+                            .any(|row| std::ptr::eq(note, &row.lsp_diagnostic)),
+                        "copied row for {first} and {count} occurrences"
+                    );
+                    notes.push(note.clone());
+                }
+                notes
+            };
+            let single = server.pull_items(&child);
+            assert!(!single.is_empty());
+            assert_eq!(visible(), single);
+            let other = url("m.mod");
+            server.upsert(other.clone(), copies(count), 1);
+            let shared = server.pull_items(&child);
+            assert!(shared.len() > single.len());
+            assert_eq!(visible(), shared);
+            PRESENTATION_KEYS.with(|keys| keys.set(0));
+            assert!(server.lock_inner().merge_diagnostics(None).is_empty());
+            assert_eq!(server.pull_items(&child), shared);
+            assert_eq!(PRESENTATION_KEYS.with(std::cell::Cell::get), 0);
+            server.upsert(other, "var x; model; x=0; end;".into(), 2);
+            assert_eq!(server.pull_items(&child), single);
+            assert_eq!(visible(), single);
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_pull_resolves_open_versions_once_across_unopened_includes() {
+    // A pull used to canonicalize every open path for each unopened include.
+    // Check the version advertised to clients as the open subset changes.
+    use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+    let dir = std::env::temp_dir().join(format!("pull-versions-{}", std::process::id()));
+    let root = Url::from_file_path(dir.join("main.mod")).unwrap();
+    for open in [0, 2, 5, 8] {
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        let mut source = "var y0 y1 y2 y3 y4 y5 y6 y7;\nmodel;\n".to_owned();
+        let mut expected = HashMap::from([(root.clone(), Some(1i64))]);
+        for n in 0..8 {
+            let name = format!("part{n}.inc");
+            let uri = Url::from_file_path(dir.join(&name)).unwrap();
+            let body = format!("y{n}=missing{n};\n");
+            source.push_str(&format!("@#include \"{name}\"\n"));
+            if n < open {
+                server.store_document(uri.clone(), body, n + 2);
+            } else {
+                server
+                    .lock_inner()
+                    .workspace
+                    .update_document(uri.as_str(), &body);
+            }
+            let published = if n < open {
+                uri
+            } else {
+                file_url_from_path_key(&normalize_uri(uri.as_str())).unwrap()
+            };
+            expected.insert(published, (n < open).then_some(i64::from(n + 2)));
+        }
+        source.push_str("end;");
+        server.upsert(root.clone(), source, 1);
+        PATH_LOOKUPS.with(|count| count.set(0));
+        let result = server
+            .workspace_diagnostic(WorkspaceDiagnosticParams {
+                identifier: None,
+                previous_result_ids: Vec::new(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        let WorkspaceDiagnosticReportResult::Report(report) = result else {
+            panic!()
+        };
+        let actual: HashMap<_, _> = report
+            .items
+            .into_iter()
+            .map(|item| {
+                let WorkspaceDocumentDiagnosticReport::Full(file) = item else {
+                    panic!()
+                };
+                (file.uri, file.version)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        let lookups = PATH_LOOKUPS.with(std::cell::Cell::get);
+        assert!(
+            lookups <= expected.len(),
+            "{open} open required {lookups} lookups"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pending_edit_shares_path_lookups_with_the_same_publication() {
+    // Recomputing the pending roots' paths for every report delayed the
+    // edited document. Its last published version must remain authoritative.
+    use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+    let dir = std::env::temp_dir().join(format!("pending-versions-{}", std::process::id()));
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let models: Vec<_> = (1..=9)
+        .map(|i| Url::from_file_path(dir.join(format!("m{i}.mod"))).unwrap())
+        .collect();
+    for uri in &models {
+        server.upsert(uri.clone(), "var y; model; y=missing; end;".into(), 1);
+    }
+    for uri in models.iter().step_by(3) {
+        server.store_document(uri.clone(), "var y; model; y=1; end;".into(), 2);
+        let mut inner = server.lock_inner();
+        inner.queue_document_analysis(uri);
+        PATH_LOOKUPS.with(|count| count.set(0));
+        assert!(inner.merge_diagnostics(models.last()).is_empty());
+        let lookups = PATH_LOOKUPS.with(std::cell::Cell::get);
+        assert!(
+            lookups <= models.len(),
+            "{} models required {lookups} path lookups",
+            models.len()
+        );
+        for model in &models {
+            let published = &inner.published[model];
+            assert_eq!(published.version, Some(1));
+            assert!(published.visible().next().is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_hover_does_not_collect_all_references_to_exclude_typed_names() {
+    // Typed hover used to construct a full ordinary reference inventory on
+    // the first hover after every edit, even with no typed declarations.
+    use crate::engine::analysis::symbols::REFERENCE_LOOKUPS;
+    let root = Url::parse("untitled:ordinary-hover.mod").unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    for (version, count) in [1, 32, 1000].into_iter().enumerate() {
+        let source = format!(
+            "var y; parameters p; p=.9; model; y=p*y(-1){}; end;",
+            "+p".repeat(count)
+        );
+        server.upsert(root.clone(), source.clone(), version as i32 + 1);
+        for (needle, word) in [
+            ("y;", "Endogenous"),
+            ("p=.9", "Parameter"),
+            ("y(-1)", "Endogenous"),
+        ] {
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: root.clone() },
+                position: Position::new(0, source.find(needle).unwrap() as u32),
+            };
+            REFERENCE_LOOKUPS.with(|count| count.set(0));
+            let hover = server.hover_at(&pos).unwrap();
+            assert!(serde_json::to_string(&hover).unwrap().contains(word));
+            assert_eq!(REFERENCE_LOOKUPS.with(std::cell::Cell::get), 0, "{needle}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_edit_observes_each_open_alias_once_and_releases_the_observation() {
+    // Storing, retiring aliases and scheduling checks must agree on a path
+    // even with many tabs. The next edit observes all aliases afresh.
+    use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+    let dir = std::env::temp_dir().join(format!("dygnosis-edit-keys-{}", std::process::id()));
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let mut models = Vec::new();
+    for count in [1, 6, 24] {
+        while models.len() < count {
+            let uri = Url::from_file_path(dir.join(format!("open{}.mod", models.len()))).unwrap();
+            server.store_document(uri.clone(), "var y; model; y=0; end;".into(), 1);
+            models.push(uri);
+        }
+        let uri = models.last().unwrap();
+        for version in 2..=3 {
+            let text = format!("var y; model; y={version}; end;");
+            PATH_LOOKUPS.set(0);
+            change_source(server, uri, text.clone(), version).await;
+            assert_eq!(PATH_LOOKUPS.get(), models.len(), "version {version}");
+            let inner = server.lock_inner();
+            assert_eq!(inner.docs[uri].text, text);
+            assert!(inner.document_analysis.has_pending(uri));
+            normalize_uri(uri.as_str());
+            assert_eq!(PATH_LOOKUPS.get(), models.len() + 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unrelated_tabs_cannot_change_a_single_source_model_info_proof() {
+    // An unrelated tab's URI cannot change locations projected from a
+    // single root segment. An edit to that root still invalidates the proof.
+    use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+    let dir = std::env::temp_dir().join(format!("dygnosis-info-{}", std::process::id()));
+    let root = Url::from_file_path(dir.join("active.mod")).unwrap();
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    server.store_document(root.clone(), "var x; model; x=0; end;".into(), 1);
+    let request = |id: Value| {
+        use crate::engine::workspace::INPUT_REVISION_CHECKS;
+        INPUT_REVISION_CHECKS.set(0);
+        let answer = server
+            .execute(
+                "dynare/modelInfo",
+                &[json!({"root_uri":root,"if_snapshot":id,"document_ranges":true})],
+            )
+            .unwrap();
+        // A second revision could pair one model with another capture's analysis metadata.
+        assert_eq!(
+            INPUT_REVISION_CHECKS.get(),
+            1,
+            "modelInfo repeated its root proof"
+        );
+        answer
+    };
+    let full = request(Value::Null);
+    let proof = full["snapshot_id"].clone();
+    assert!(proof.is_string(), "{full}");
+    PATH_LOOKUPS.set(0);
+    assert_eq!(request(proof.clone())["unchanged"], true);
+    let initial = PATH_LOOKUPS.get();
+    for i in 0..24 {
+        let other = Url::from_file_path(dir.join(format!("other{i}.mod"))).unwrap();
+        server.store_document(other, "var y; model; y=1; end;".into(), 1);
+        PATH_LOOKUPS.set(0);
+        let response = request(proof.clone());
+        assert_eq!(
+            response["unchanged"], true,
+            "tab {i} invalidated unrelated ranges"
+        );
+        assert!(
+            PATH_LOOKUPS.get() <= initial,
+            "looked up unrelated aliases at tab {i}"
+        );
+    }
+    server.store_document(root.clone(), "var x; model; x=1; end;".into(), 2);
+    let current = request(proof);
+    assert_ne!(full["revision"], current["revision"]);
+    assert_eq!(current["document_version"], 2);
+    assert!(current.get("unchanged").is_none());
+}
+
+#[tokio::test]
+async fn undo_reuses_only_the_previous_exact_parse_and_rechecks_document_version() {
+    // Undo or redo of a plain file can reuse syntax. A new input generation
+    // still owns its displayed ranges, diagnostics and symbol values.
+    for nl in ["\n", "\r\n", "\r"] {
+        let root = Url::parse("untitled:undo.mod").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        let source = |value: &str| {
+            format!("// λ😀\nvar y;\nparameters p;\np={value};\nmodel;\ny=p;\nend;")
+                .replace('\n', nl)
+        };
+        let args = [json!({"root_uri":root,"document_ranges":true})];
+        for (i, (value, builds)) in [
+            ("1", 1),
+            ("0", 0), // Same-width independent edit, even the first time.
+            ("1", 0),
+            ("0", 0),
+            (".75", 1),
+            ("1", 1),
+            (".75", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = 1 + i as i32;
+            let text = source(value);
+            PARSE_EXPANDED_BUILDS.set(0);
+            server.store_document(root.clone(), text.clone(), version);
+            let result = server.model_info_command(&args);
+            assert_eq!(result["document_version"], version, "{result}");
+            assert_eq!(
+                PARSE_EXPANDED_BUILDS.get(),
+                builds,
+                "{nl:?} revision {version}"
+            );
+            let (reference, _socket) = new_service();
+            reference
+                .inner()
+                .store_document(root.clone(), text, version);
+            let expected = reference.inner().model_info_command(&args);
+            assert_eq!(result, expected, "{nl:?} revision {version}");
+        }
+    }
 }

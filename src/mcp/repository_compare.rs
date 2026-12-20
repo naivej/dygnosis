@@ -332,11 +332,13 @@ impl Acquisition<'_> {
                 manifest,
                 sources: BTreeMap::new(),
             };
+            let tree = crate::engine::comparison::compare_snapshots::GitTree::take(&mut input);
             let mut ready = None;
             for _ in 0..MAX_CAPTURE_ROUNDS {
                 self.check()?;
                 match capture_git_snapshot_with_limit(
                     &input,
+                    Some(&tree),
                     self.cancellation.clone(),
                     self.macro_work_limit,
                 ) {
@@ -351,7 +353,7 @@ impl Acquisition<'_> {
                             if input.sources.contains_key(&key) {
                                 continue;
                             }
-                            let entry = input.manifest.get(&key).ok_or_else(|| {
+                            let entry = tree.entry(&key).ok_or_else(|| {
                                 SnapshotFailure::new(
                                     "GIT_READ_FAILED",
                                     "Engine requested a source outside the selected tree",

@@ -287,7 +287,7 @@ impl Parser<'_> {
                     "values",
                     "syntax error, unexpected IDENTIFIER",
                 )
-                .with_parse_order(self.token_origins[values_start].start),
+                .with_parse_order(self.token_origins.order(values_start)),
             );
         }
         let values = self.written_values(values_start, values_end);
@@ -420,7 +420,7 @@ impl Parser<'_> {
         if token.kind == TokenKind::Minus {
             return Some(
                 ShapeRefuse::official(token.span, subject, minus_message)
-                    .with_parse_order(self.token_origins[next].start),
+                    .with_parse_order(self.token_origins.order(next)),
             );
         }
         if token.kind == TokenKind::Plus {
@@ -432,7 +432,7 @@ impl Parser<'_> {
                         subject,
                         "syntax error, unexpected FLOAT_NUMBER, expecting INT_NUMBER",
                     )
-                    .with_parse_order(self.token_origins[next + 1].start),
+                    .with_parse_order(self.token_origins.order(next + 1)),
                 );
             }
         }
@@ -489,7 +489,7 @@ impl Parser<'_> {
                             "periods",
                             "syntax error, unexpected END, expecting INT_NUMBER",
                         )
-                        .with_parse_order(self.token_origins[self.i].start),
+                        .with_parse_order(self.token_origins.order(self.i)),
                     );
                 }
             }
@@ -511,7 +511,7 @@ impl Parser<'_> {
                 };
                 self.record_shape_refusal(
                     ShapeRefuse::official(self.tokens[self.i].span, "shock_paths", message)
-                        .with_parse_order(self.token_origins[self.i].start),
+                        .with_parse_order(self.token_origins.order(self.i)),
                 );
             }
         }
@@ -832,13 +832,8 @@ impl Parser<'_> {
                 // token. Pratt prefix parsing would also consume a power RHS.
                 let sign = matches!(self.tokens[self.i].kind, TokenKind::Plus | TokenKind::Minus)
                     .then(|| self.bump());
-                let number = self.bump();
-                let id = self.alloc(ExprKind::Number, number.span);
-                let text = number.text(self.src).to_owned();
-                if let Some(value) = crate::engine::language::lexer::parse_numeric_literal(&text) {
-                    self.model.numeric_literals.insert(id, value);
-                }
-                self.model.numeric_literal_texts.insert(id, text);
+                let number = self.advance();
+                let id = self.alloc_number(number);
                 Some(if let Some(sign) = sign {
                     self.alloc(
                         ExprKind::Unary {
@@ -851,7 +846,7 @@ impl Parser<'_> {
                         },
                         Span {
                             start: sign.span.start,
-                            end: number.span.end,
+                            end: self.tokens[number].span.end,
                         },
                     )
                 } else {
@@ -1061,15 +1056,11 @@ impl Parser<'_> {
                     .contains(prefix)
         });
         if self.at(TokenKind::LParen) && !is_namespace_call {
-            return self.parse_call(
-                callee,
-                Token::with_lexeme(TokenKind::Ident, reference_span, written),
-                token_i,
-            );
+            return self.parse_call(callee, reference_span, token_i);
         }
         if namespace.is_none() {
             if written.eq_ignore_ascii_case("nan") || written.eq_ignore_ascii_case("inf") {
-                return self.alloc(ExprKind::Number, token.span);
+                return self.alloc_number(token_i);
             }
             if is_dynare_expression_builtin(&written) {
                 let (span, unexpected) = self.ss_unexpected_token(self.i);
@@ -1090,15 +1081,7 @@ impl Parser<'_> {
             if kind.is_some() && kind != Some("parameters") {
                 self.path_error(token.span, "E407", "In the shock_paths block, parameters are the only symbols allowed without a namespace-qualifier");
             }
-            let id = self.alloc(
-                ExprKind::Ident {
-                    name,
-                    timing: 0,
-                    ident_span: token.span,
-                    timing_span: None,
-                },
-                token.span,
-            );
+            let id = self.alloc_read(name, token_i, None, kind);
             if kind != Some("parameters") {
                 // The pinned unknown bare read crashes without an ERROR.
                 // Preserve the written name, but make its construction unavailable.
@@ -1546,7 +1529,7 @@ impl Parser<'_> {
                         self.tokens[i].span,
                         keyword,
                         "syntax error, unexpected COMMA, expecting OVERWRITE or LEARNT_IN or ')'",
-                    ).with_parse_order(self.token_origins[i].start));
+                    ).with_parse_order(self.token_origins.order(i)));
                     break;
                 }
             }
@@ -1628,7 +1611,7 @@ impl Parser<'_> {
             };
             self.record_shape_refusal(
                 ShapeRefuse::official(self.tokens[body_end_i].span, keyword, message)
-                    .with_parse_order(self.token_origins[body_end_i].start),
+                    .with_parse_order(self.token_origins.order(body_end_i)),
             );
         }
         let completed = closed
@@ -1945,7 +1928,7 @@ impl Parser<'_> {
             if let Some(message) = message {
                 self.record_shape_refusal(
                     ShapeRefuse::official(self.tokens[first].span, "set_time", message)
-                        .with_parse_order(self.token_origins[first].start),
+                        .with_parse_order(self.token_origins.order(first)),
                 );
             }
         }
@@ -2102,7 +2085,7 @@ impl Parser<'_> {
                 if let Some(message) = message {
                     self.record_shape_refusal(
                         ShapeRefuse::official(value.span, command, message)
-                            .with_parse_order(self.token_origins[i + 2].start),
+                            .with_parse_order(self.token_origins.order(i + 2)),
                     );
                 }
             }
@@ -2124,7 +2107,7 @@ impl Parser<'_> {
                         command,
                         "syntax error, unexpected ')'",
                     )
-                    .with_parse_order(self.token_origins[i + 3].start),
+                    .with_parse_order(self.token_origins.order(i + 3)),
                 );
             }
             if self.tokens.get(after.saturating_sub(2)).map(|t| t.kind) == Some(TokenKind::Comma) {
@@ -2134,7 +2117,7 @@ impl Parser<'_> {
                         command,
                         "syntax error, unexpected ')'",
                     )
-                    .with_parse_order(self.token_origins[after - 1].start),
+                    .with_parse_order(self.token_origins.order(after - 1)),
                 );
             }
             let mut names = Vec::new();
@@ -2150,7 +2133,7 @@ impl Parser<'_> {
                     };
                     self.record_shape_refusal(
                         ShapeRefuse::official(self.tokens[j].span, command, message)
-                            .with_parse_order(self.token_origins[j].start),
+                            .with_parse_order(self.token_origins.order(j)),
                     );
                 }
             }
@@ -2266,7 +2249,7 @@ impl Parser<'_> {
                     "subsamples",
                     "syntax error, unexpected ')'",
                 )
-                .with_parse_order(self.token_origins[i + 1].start),
+                .with_parse_order(self.token_origins.order(i + 1)),
             );
         }
         i += 1;
@@ -2299,7 +2282,7 @@ impl Parser<'_> {
                             "subsamples",
                             "syntax error, unexpected INT_NUMBER, expecting DATE",
                         )
-                        .with_parse_order(self.token_origins[i + 2].start),
+                        .with_parse_order(self.token_origins.order(i + 2)),
                     );
                 }
                 grammar_complete = false;
@@ -2322,7 +2305,7 @@ impl Parser<'_> {
                             "subsamples",
                             "syntax error, unexpected COMMA, expecting PLUS or ':'",
                         )
-                        .with_parse_order(self.token_origins[after_first].start),
+                        .with_parse_order(self.token_origins.order(after_first)),
                     );
                 }
                 grammar_complete = false;
@@ -2339,7 +2322,7 @@ impl Parser<'_> {
                             "subsamples",
                             "syntax error, unexpected INT_NUMBER, expecting DATE",
                         )
-                        .with_parse_order(self.token_origins[after_first].start),
+                        .with_parse_order(self.token_origins.order(after_first)),
                     );
                 }
                 grammar_complete = false;
@@ -2413,7 +2396,7 @@ impl Parser<'_> {
                 command,
                 format!("syntax error, unexpected {unexpected}, expecting {expected}"),
             )
-            .with_parse_order(self.token_origins[at].start),
+            .with_parse_order(self.token_origins.order(at)),
         );
         true
     }
@@ -2472,7 +2455,7 @@ impl Parser<'_> {
                 "shocks",
                 format!("syntax error, unexpected {unexpected}, expecting ')'"),
             )
-            .with_parse_order(self.token_origins[shape_end].start),
+            .with_parse_order(self.token_origins.order(shape_end)),
         );
         true
     }
@@ -2646,7 +2629,7 @@ impl Parser<'_> {
             if let Some(message) = message {
                 self.record_shape_refusal(
                     ShapeRefuse::official(self.tokens[body_end_i].span, &command, message)
-                        .with_parse_order(self.token_origins[body_end_i].start),
+                        .with_parse_order(self.token_origins.order(body_end_i)),
                 );
             }
         }
@@ -2674,7 +2657,7 @@ impl Parser<'_> {
                         &command,
                         format!("syntax error, unexpected {unexpected}, expecting {expected}"),
                     )
-                    .with_parse_order(self.token_origins[next_i].start),
+                    .with_parse_order(self.token_origins.order(next_i)),
                 );
             }
         }
@@ -2698,7 +2681,7 @@ impl Parser<'_> {
                             &command,
                             "syntax error, unexpected COMMA, expecting ';'",
                         )
-                        .with_parse_order(self.token_origins[i + 2].start),
+                        .with_parse_order(self.token_origins.order(i + 2)),
                     );
                     break;
                 }
@@ -2712,7 +2695,7 @@ impl Parser<'_> {
                             &command,
                             "syntax error, unexpected EQUAL, expecting ';'",
                         )
-                        .with_parse_order(self.token_origins[i + 2].start),
+                        .with_parse_order(self.token_origins.order(i + 2)),
                     );
                 }
                 if self.word_at(i, "var")
@@ -2726,7 +2709,7 @@ impl Parser<'_> {
                             &command,
                             "syntax error, unexpected STDERR, expecting PERIODS",
                         )
-                        .with_parse_order(self.token_origins[i + 3].start),
+                        .with_parse_order(self.token_origins.order(i + 3)),
                     );
                 }
             }
@@ -2751,7 +2734,7 @@ impl Parser<'_> {
                     };
                     self.record_shape_refusal(
                         ShapeRefuse::official(self.tokens[i].span, &command, message)
-                            .with_parse_order(self.token_origins[i].start),
+                            .with_parse_order(self.token_origins.order(i)),
                     );
                     break;
                 }
@@ -2789,7 +2772,7 @@ impl Parser<'_> {
                 if let Some(message) = message {
                     self.record_shape_refusal(
                         ShapeRefuse::official(self.tokens[op_i].span, &command, message)
-                            .with_parse_order(self.token_origins[op_i].start),
+                            .with_parse_order(self.token_origins.order(op_i)),
                     );
                     break;
                 }
@@ -2801,7 +2784,7 @@ impl Parser<'_> {
                     self.record_shape_refusal(ShapeRefuse::official(
                         self.tokens[i].span, &command,
                         "syntax error, unexpected COMMA, expecting OVERWRITE or LEARNT_IN or RELATIVE_TO_INITVAL or ')'",
-                    ).with_parse_order(self.token_origins[i].start));
+                    ).with_parse_order(self.token_origins.order(i)));
                     break;
                 }
             }

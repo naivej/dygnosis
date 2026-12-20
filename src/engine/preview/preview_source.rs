@@ -1,7 +1,7 @@
 //! Source-layout editor display copy. Keeps written spaces and line breaks.
 
 use crate::engine::analysis::source_inventory::SourceInventory;
-use crate::engine::language::expand::ExpandReport;
+use crate::engine::language::expand::{ExpandReport, same_completed_parser_input};
 use crate::engine::language::lexer::{Token, TokenKind, tokenize};
 use crate::engine::language::macro_expand::{
     IncompleteReason, MacroReplay, SourceFragment, SourceLayoutGap,
@@ -10,6 +10,7 @@ use crate::engine::language::macro_expand::{
 use crate::engine::language::model::Model;
 use crate::engine::language::parser::{join_lexemes_recorded, parse_expanded_controlled};
 use crate::engine::language::span::Span;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct SourcePreview {
@@ -60,7 +61,6 @@ pub(crate) fn source_with_evaluations(
     let original = &report.effective_text;
     let (tokens, _, _, layout, reasons) = expand_macros_with_source_layout_configured(
         &model.source,
-        tokenize(&model.source),
         gaps,
         line_segments,
         evaluations,
@@ -71,38 +71,111 @@ pub(crate) fn source_with_evaluations(
     if !reasons.is_empty() {
         return Err(reasons);
     }
-    let (copy_model, _) = crate::engine::language::parser::parse_expanded_context_controlled(
-        &model.source,
-        tokens,
-        None,
-        macro_work_limit,
-        model.analysis_context.clone(),
-        model.macro_discarded.clone(),
-    );
-    let tokens = &copy_model.expanded_tokens;
-    let copy = join_lexemes_recorded(&model.source, tokens, |_, _| {});
+    // Replay owns the layout and its independent work allowance. A
+    // completed parse can supply tokens only if replay reproduces every
+    // parser input, including emitted origins and unchanged token indices.
+    let reusable = report.complete
+        && report.navigation_complete
+        && report.model_map.complete
+        && same_completed_parser_input(model, &model.source, &tokens, macro_work_limit);
+    let copy_model;
+    let copied = if reusable {
+        drop(tokens);
+        &model.expanded_tokens
+    } else {
+        copy_model = crate::engine::language::parser::parse_expanded_context_controlled(
+            &model.source,
+            tokens,
+            None,
+            macro_work_limit,
+            model.analysis_context.clone(),
+            model.macro_discarded.clone(),
+        );
+        &copy_model.expanded_tokens
+    };
+    let mut emitted = Vec::with_capacity(copied.len());
+    let copy = join_lexemes_recorded(&model.source, copied, |index, span| {
+        emitted.push((span, index));
+    });
     if copy != *original {
         return Ok(None);
     }
-    // The display also needs raw-block recovery. A plain lexer comparison
-    // would hide valid statements after a comment-shaped verbatim terminator.
-    let (proof_model, _) =
-        parse_expanded_controlled(&layout.text, tokenize(&layout.text), None, macro_work_limit);
-    let proof = &proof_model.expanded_tokens;
-    let proven = token_stream_agrees(&layout.text, &model.source, tokens, proof)
-        && token_stream_agrees(&layout.text, &model.source, &model.expanded_tokens, proof);
+    drop(copy);
+
+    // The display independently needs raw-block recovery. Only an identical
+    // plain, unconfigured lexer stream can use the same completed parse.
+    let shared = model.macro_source.as_ref().filter(|source| {
+        reusable
+            && model.analysis_context.is_none()
+            && model.invocation_analysis.is_none()
+            && model.macro_discarded.is_none()
+            && source.is_plain()
+            && layout.text == model.source
+    });
+    let raw = shared.map_or_else(
+        || Arc::new(tokenize(&layout.text)),
+        |source| source.raw_tokens(&layout.text),
+    );
+    enum Display {
+        Shared(Arc<Vec<Token>>),
+        Parsed(Box<Model>),
+    }
+    let display = if shared.is_some()
+        && same_completed_parser_input(model, &layout.text, &raw, macro_work_limit)
+    {
+        Display::Shared(raw)
+    } else {
+        Display::Parsed(Box::new(parse_expanded_controlled(
+            &layout.text,
+            Arc::unwrap_or_clone(raw),
+            None,
+            macro_work_limit,
+        )))
+    };
+    let proof = match &display {
+        Display::Shared(_) => model,
+        Display::Parsed(parsed) => parsed,
+    };
+    let proven = matches!(display, Display::Shared(_))
+        || (token_stream_agrees(&layout.text, &model.source, copied, &proof.expanded_tokens)
+            && (reusable
+                || token_stream_agrees(
+                    &layout.text,
+                    &model.source,
+                    &model.expanded_tokens,
+                    &proof.expanded_tokens,
+                )));
     let (ranges, token_spans) = if proven {
-        map_navigation(report, &model.source, &model.expanded_tokens, proof).unwrap_or_default()
+        if !reusable {
+            // Matching text and token kinds alone do not prove whitespace
+            // or generated native boundaries for the original model.
+            emitted.clear();
+            let _ = join_lexemes_recorded(&model.source, &model.expanded_tokens, |i, span| {
+                emitted.push((span, i));
+            });
+        }
+        map_navigation(
+            report,
+            &emitted,
+            &model.expanded_tokens,
+            &proof.expanded_tokens,
+        )
+        .unwrap_or_default()
     } else {
         (Vec::new(), Vec::new())
     };
     let proven = proven && ranges.len() == report.navigation.len();
-    let hover_inventory = if proven && hover {
-        SourceInventory::from_expanded_display(&layout.text, proof_model, macro_work_limit)
-            .map(Box::new)
+    let mut hover_inventory = if proven && hover {
+        SourceInventory::expanded_display_rows(&layout.text, proof, macro_work_limit).map(Box::new)
     } else {
         None
     };
+    if let Some(inventory) = &mut hover_inventory {
+        inventory.lexical_tokens = match display {
+            Display::Shared(raw) => raw,
+            Display::Parsed(mut parsed) => Arc::new(std::mem::take(&mut parsed.expanded_tokens)),
+        };
+    }
     Ok(Some(SourcePreview {
         text: layout.text,
         ranges,
@@ -126,42 +199,49 @@ fn token_stream_agrees(display: &str, src: &str, expanded: &[Token], proof: &[To
     proof.next().is_none()
 }
 
+#[cfg(test)]
+thread_local! {
+    static NAVIGATION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn map_navigation(
     report: &ExpandReport,
-    src: &str,
+    emitted: &[(Span, usize)],
     expanded: &[Token],
     proof: &[Token],
 ) -> Option<(Vec<Span>, Vec<Option<Span>>)> {
-    let proof: Vec<_> = proof
-        .iter()
-        .filter(|token| token.kind != TokenKind::Eof)
-        .collect();
-    let mut display_of = vec![None; expanded.len()];
-    let mut next = 0usize;
-    for (index, token) in expanded.iter().enumerate() {
-        if token.kind == TokenKind::Eof {
-            continue;
-        }
-        display_of[index] = Some(proof.get(next)?.span);
-        next += 1;
+    let mut proof = proof.iter().filter(|token| token.kind != TokenKind::Eof);
+    let mut display_of = Vec::with_capacity(expanded.len());
+    for token in expanded {
+        display_of.push(if token.kind == TokenKind::Eof {
+            None
+        } else {
+            Some(proof.next()?.span)
+        });
     }
-    if next != proof.len() {
+    if proof.next().is_some() {
         return None;
     }
-    let mut join_of = vec![None; expanded.len()];
-    let _ = join_lexemes_recorded(src, expanded, |index, span| {
-        join_of[index] = Some(span);
-    });
+    // The join appends nonempty pieces in display order. Empty tokens can
+    // leave holes in the parser indices but never in this search table.
     let map = |span: Span| -> Option<Span> {
-        let start = join_of
-            .iter()
-            .position(|join| join.is_some_and(|j| j.start == span.start))?;
-        let end = join_of
-            .iter()
-            .position(|join| join.is_some_and(|j| j.end == span.end))?;
+        let start = emitted
+            .binary_search_by_key(&span.start, |(join, _)| {
+                #[cfg(test)]
+                NAVIGATION_PROBES.update(|n| n + 1);
+                join.start
+            })
+            .ok()?;
+        let end = emitted
+            .binary_search_by_key(&span.end, |(join, _)| {
+                #[cfg(test)]
+                NAVIGATION_PROBES.update(|n| n + 1);
+                join.end
+            })
+            .ok()?;
         Some(Span {
-            start: display_of[start]?.start,
-            end: display_of[end]?.end,
+            start: display_of[emitted[start].1]?.start,
+            end: display_of[emitted[end].1]?.end,
         })
     };
     let ranges = report
@@ -183,6 +263,71 @@ mod tests {
         let report = expand_report(text);
         let model = parse(text);
         source(&report, &model, &[], &[]).expect("source layout")
+    }
+
+    #[test]
+    fn source_preview_tracks_each_equation_without_searching_every_prefix() {
+        // A linear search for each endpoint used to make preview quadratic.
+        // Reverse the requests so the answer cannot depend on row order.
+        for count in [3, 37, 257] {
+            for newline in ["\n", "\r\n"] {
+                let rows = (1..=count)
+                    .map(|i| format!("y = {i}; // 🧮\n"))
+                    .collect::<String>();
+                let text = format!("var y; model;\n{rows}end;").replace('\n', newline);
+                let mut report = expand_report(&text);
+                let model = parse(&text);
+                report.navigation.reverse();
+                NAVIGATION_PROBES.set(0);
+                let result = source(&report, &model, &[], &[]).unwrap();
+                assert!(result.proven);
+                assert_eq!(result.ranges.len(), count);
+                for (span, i) in result.ranges.iter().zip((1..=count).rev()) {
+                    let row = &result.text[span.start as usize..span.end as usize];
+                    assert_eq!(row.trim_end_matches(';'), format!("y = {i}"));
+                }
+                let limit = 2 * count * (model.expanded_tokens.len().ilog2() as usize + 2);
+                assert!(
+                    NAVIGATION_PROBES.get() <= limit,
+                    "{} probes for {count} rows",
+                    NAVIGATION_PROBES.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_preview_of_identical_plain_text_reuses_the_completed_parse() {
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        // The source replay and display proof used to parse the same plain
+        // stream twice. A different display still needs independent proof.
+        for preamble in ["", "// 🧮\n", "@#define v=2\n"] {
+            let text = format!("{preamble}var y; model; y = 2; end;\n");
+            let report = expand_report(&text);
+            let model = parse(&text);
+            for hover in [true, false] {
+                PARSE_EXPANDED_BUILDS.set(0);
+                let result = source_with_evaluations(
+                    &report,
+                    &model,
+                    &[],
+                    &[],
+                    &[],
+                    Default::default(),
+                    hover,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(result.proven);
+                assert_eq!(result.hover_inventory.is_some(), hover);
+                assert_eq!(result.ranges.len(), 1);
+                assert_eq!(
+                    PARSE_EXPANDED_BUILDS.get(),
+                    usize::from(preamble.starts_with('@')),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]

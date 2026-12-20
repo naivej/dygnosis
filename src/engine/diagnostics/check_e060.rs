@@ -11,7 +11,6 @@ use crate::engine::language::expr::{ExprId, ExprKind};
 use crate::engine::language::intern::Name;
 use crate::engine::language::model::{MacroDirective, Model};
 use crate::engine::language::span::Span;
-use crate::engine::workspace::include_resolver::normalize_uri;
 use crate::engine::workspace::{IncludeRecords, Workspace};
 
 const CONDITIONAL_OPENERS: &[&str] = &["if", "ifdef", "ifndef"];
@@ -229,43 +228,46 @@ pub(crate) fn parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
 }
 
 pub fn check_w061(ws: &mut Workspace, uri: &str) -> Vec<Diagnostic> {
-    let key = normalize_uri(uri);
-    let docs = ws.document_uris();
+    let key = ws.document_key(uri);
     let mut parents = Vec::new();
-    for parent in &docs {
+    let mut nested = HashSet::new();
+    for parent in ws.possible_include_parents(&key) {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        if parent == &key {
-            continue;
-        }
-        if ws.resolve_all_includes(parent).contains_key(&key) {
-            parents.push(parent.clone());
+        if let Some(included) = ws.executed_includes(&parent)
+            && included.contains(&key)
+        {
+            nested.extend(included.iter().filter(|other| **other != key).cloned());
+            parents.push(parent);
         }
     }
-    if parents.len() <= 1 {
-        return Vec::new();
-    }
-    let mut outermost = Vec::new();
-    for parent in &parents {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let nested_in_other = parents
+    // Multiple paths through one outer model are one context. A cycle with
+    // no outer owner retains the original ambiguity rule.
+    if parents.len() <= 1
+        || parents
             .iter()
-            .any(|other| other != parent && ws.resolve_all_includes(other).contains_key(parent));
-        if !nested_in_other {
-            outermost.push(parent.clone());
-        }
-    }
-    if outermost.len() == 1 {
+            .filter(|parent| !nested.contains(*parent))
+            .take(2)
+            .count()
+            == 1
+    {
         return Vec::new();
     }
     let span = {
         let source = ws.get_source(uri).unwrap_or("");
         first_scalar_span(source)
     };
-    let mut names: Vec<String> = parents.iter().map(|p| file_basename(p)).collect();
+    let mut names: Vec<String> = parents
+        .iter()
+        .map(|p| {
+            if ws.is_overlay_only() {
+                p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned()
+            } else {
+                file_basename(p)
+            }
+        })
+        .collect();
     names.sort();
     let joined = names.join(", ");
     vec![Diagnostic::new(

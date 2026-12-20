@@ -25,17 +25,13 @@ pub(super) fn named_operator_kind(name: &str) -> Option<NamedModelOperatorKind> 
 }
 
 impl Parser<'_> {
-    pub(super) fn at_semi_structural_command(&self) -> Option<SemiStructuralKind> {
-        if self.at_ident_ci("var_model") {
-            Some(SemiStructuralKind::VarModel)
-        } else if self.at_ident_ci("trend_component_model") {
-            Some(SemiStructuralKind::TrendComponentModel)
-        } else if self.at_ident_ci("var_expectation_model") {
-            Some(SemiStructuralKind::VarExpectationModel)
-        } else if self.at_ident_ci("pac_model") {
-            Some(SemiStructuralKind::PacModel)
-        } else {
-            None
+    pub(super) fn semi_structural_command(head: &str) -> Option<SemiStructuralKind> {
+        match head {
+            "var_model" => Some(SemiStructuralKind::VarModel),
+            "trend_component_model" => Some(SemiStructuralKind::TrendComponentModel),
+            "var_expectation_model" => Some(SemiStructuralKind::VarExpectationModel),
+            "pac_model" => Some(SemiStructuralKind::PacModel),
+            _ => None,
         }
     }
 
@@ -437,7 +433,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_named_model_operator(
         &mut self,
-        keyword: Token,
+        keyword: Span,
         callee: Name,
         kind: NamedModelOperatorKind,
     ) -> ExprId {
@@ -473,7 +469,7 @@ impl Parser<'_> {
             self.current_start()
         };
         let span = Span {
-            start: keyword.span.start,
+            start: keyword.start,
             end,
         };
         let retained_index = name.filter(|_| completed).map(|(name, name_span)| {
@@ -497,7 +493,7 @@ impl Parser<'_> {
                 scope: self.constructor_scope(),
                 kind,
                 name,
-                operator_span: keyword.span,
+                operator_span: keyword,
                 name_span,
                 span,
             });

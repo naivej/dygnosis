@@ -7,14 +7,30 @@ use crate::engine::analysis_configuration::{
 };
 use crate::engine::workspace::include_resolver::normalize_uri;
 
-pub(super) fn file(inner: &mut Inner, document: &Url) -> Option<SourceFileStructure> {
-    let roots = inner.context_roots(document);
+#[cfg(test)]
+thread_local! {
+    static PROJECTED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn selected_root(inner: &mut Inner, document: &Url) -> Option<Url> {
+    let mut roots = inner.context_roots(document);
     if roots.len() != 1 {
         return None;
     }
-    let root = &roots[0];
-    inner.prepare_root(root);
+    let root = roots.pop()?;
+    inner.prepare_root(&root);
+    Some(root)
+}
+
+pub(super) fn file(inner: &mut Inner, document: &Url) -> Option<SourceFileStructure> {
+    let root = selected_root(inner, document)?;
+    projected_file(inner, document, &root)
+}
+
+fn projected_file(inner: &mut Inner, document: &Url, root: &Url) -> Option<SourceFileStructure> {
     let key = normalize_uri(document.as_str());
+    #[cfg(test)]
+    PROJECTED_FILES.update(|n| n + 1);
     inner
         .workspace
         .source_structure(
@@ -88,34 +104,33 @@ pub(super) fn label_root(inner: &Inner, root: &Url, hover: &mut Hover) {
 /// Resolve literal written include links without acquiring any dormant body.
 pub(super) fn literal_links(
     inner: &mut Inner,
+    root: &Url,
     document: &Url,
     text: &str,
     index: &LineIndex,
 ) -> Vec<DocumentLink> {
-    let roots = inner.context_roots(document);
-    if roots.len() != 1 {
-        return Vec::new();
-    }
-    let root = &roots[0];
     inner.prepare_root(root);
     let Some(inventory) = inner.workspace.source_inventory(document.as_str()) else {
         return Vec::new();
     };
+    let mut literals = inventory
+        .macro_tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::MacroDir && !token.comment_context)
+        .filter_map(|token| {
+            crate::engine::language::parser::literal_include_filename(token.text(text))
+                .map(|literal| (token, literal))
+        })
+        .peekable();
+    if literals.peek().is_none() {
+        return Vec::new();
+    }
     let including = normalize_uri(document.as_str());
     let Ok(mut lookup) = inner.workspace.source_include_lookup(root.as_str()) else {
         return Vec::new();
     };
     let mut links = Vec::new();
-    for token in inventory
-        .macro_tokens
-        .iter()
-        .filter(|token| token.kind == TokenKind::MacroDir && !token.comment_context)
-    {
-        let Some(literal) =
-            crate::engine::language::parser::literal_include_filename(token.text(text))
-        else {
-            continue;
-        };
+    for (token, literal) in literals {
         let target = match inner
             .workspace
             .source_include_target(&mut lookup, &including, &literal)
@@ -137,21 +152,46 @@ pub(super) fn literal_links(
     links
 }
 
-pub(super) fn hover(inner: &mut Inner, document: &Url, byte: u32) -> Option<Hover> {
-    let file = file(inner, document)?;
-    let item = file
-        .inventory
-        .items
+fn hover_item(items: &[SourceItem], byte: u32) -> Option<&SourceItem> {
+    items
         .iter()
         .filter(|item| item.span.start <= byte && byte < item.span.end)
-        .min_by_key(|item| item.span.end - item.span.start)?;
+        .min_by_key(|item| item.span.end - item.span.start)
+}
+
+pub(super) fn hover(inner: &mut Inner, document: &Url, byte: u32) -> Option<Hover> {
+    let root = selected_root(inner, document)?;
+    let cached = (root == *document)
+        .then(|| inner.workspace.cached_source_inventory(root.as_str()))
+        .flatten();
+    let selected = cached
+        .as_ref()
+        .and_then(|inventory| hover_item(&inventory.items, byte).map(|item| (inventory, item)));
+    if let Some((inventory, item)) = selected
+        && !item.template
+        && !matches!(
+            item.kind,
+            SourceItemKind::Conditional | SourceItemKind::Branch
+        )
+        && inner
+            .workspace
+            .active_root_selection(root.as_str(), inventory, item.selection)
+    {
+        return None;
+    }
+    let file = projected_file(inner, document, &root)?;
+    let item = selected
+        .filter(|(inventory, _)| Arc::ptr_eq(inventory, &file.inventory))
+        .map(|(_, item)| item)
+        .or_else(|| hover_item(&file.inventory.items, byte))?;
     if syntax_intel::display_equation_tag_at(&file.inventory, &file.text, item, byte) {
         return None;
     }
+    let source_id = item.source_id.render();
     let availability = file
         .availability
         .iter()
-        .find(|row| row.source_id == item.source_id);
+        .find(|row| row.source_id == source_id);
     let control = matches!(
         item.kind,
         SourceItemKind::Conditional | SourceItemKind::Branch
@@ -164,7 +204,6 @@ pub(super) fn hover(inner: &mut Inner, document: &Url, byte: u32) -> Option<Hove
             row.availability
         }
     });
-    let root = inner.context_roots(document).into_iter().next()?;
     let choices = inner.workspace.root_analysis_configuration(root.as_str());
     let overridden = choices.overrides.iter().find_map(|choice| {
         file.sites
@@ -193,11 +232,7 @@ pub(super) fn hover(inner: &mut Inner, document: &Url, byte: u32) -> Option<Hove
             &context,
         )
     {
-        let index = inner
-            .workspace
-            .source_document(root.as_str(), &normalize_uri(document.as_str()))
-            .map(|source| source.source_index())
-            .unwrap_or_else(|| Arc::new(LineIndex::new(&file.text)));
+        let index = inner.written_index(document, &file.text);
         return Some(markdown_hover(
             description,
             Some(span_range(&index, &file.text, span)),
@@ -438,11 +473,7 @@ pub(super) fn hover(inner: &mut Inner, document: &Url, byte: u32) -> Option<Hove
             }
         }
     }
-    let index = inner
-        .workspace
-        .source_document(root.as_str(), &normalize_uri(document.as_str()))
-        .map(|source| source.source_index())
-        .unwrap_or_else(|| Arc::new(LineIndex::new(&file.text)));
+    let index = inner.written_index(document, &file.text);
     let mut hover = markdown_hover(message, Some(span_range(&index, &file.text, selection)));
     label(inner, document, &mut hover);
     Some(hover)
@@ -468,12 +499,10 @@ fn declaration_description(
         parts.push(format!("Owner: {}", names::code(namespace)));
     }
     if names::typed_label(kind).is_some()
-        && let Some(record) = crate::engine::catalog::syntax::records()
-            .iter()
-            .find(|record| {
-                record.name == kind
-                    && matches!(record.kind.as_str(), "command" | "block" | "declaration")
-            })
+        && let Some(record) = crate::engine::catalog::syntax::named(kind).find(|record| {
+            record.name == kind
+                && matches!(record.kind.as_str(), "command" | "block" | "declaration")
+        })
     {
         parts.push(record.summary.clone());
     }
@@ -502,7 +531,7 @@ pub(super) fn candidates(inner: &mut Inner, arguments: &[Value]) -> Value {
     };
     let text = doc.text.clone();
     let version = doc.version;
-    let index = LineIndex::new(&text);
+    let index = inner.written_index(document, &text);
     let byte = index.offset_utf16(&text, span_pos(params.position));
     let Some((name, _)) = syntax_intel::word_at(&text, byte) else {
         return json!({"code":"SOURCE_CANDIDATE_UNAVAILABLE","error":"Place the cursor on a written name to find source candidates."});
@@ -513,9 +542,10 @@ pub(super) fn candidates(inner: &mut Inner, arguments: &[Value]) -> Value {
     let projected = file(inner, document);
     let rows: Vec<_> = inventory.compatible_candidates(byte).filter(|item| item.name.as_deref() == Some(name.as_str()))
         .map(|item| {
-            let state = projected.as_ref().and_then(|file| file.availability.iter().find(|row| row.source_id == item.source_id))
+            let source_id=item.source_id.render();
+            let state = projected.as_ref().and_then(|file| file.availability.iter().find(|row| row.source_id == source_id))
                 .map_or(SourceAvailability::Unknown, |row| row.availability);
-            json!({"source_id":item.source_id,"name":name,"label":"source candidate · unverified","kind":item.written_kind,"availability":availability_label(state),
+            json!({"source_id":source_id,"name":name,"label":"source candidate · unverified","kind":item.written_kind,"availability":availability_label(state),
                 "location":{"uri":document,"range":span_range(&index,&text,item.selection)}})
         }).collect();
     json!({"schema_version":1,"document_uri":document,"document_version":version,"source_revision":inventory.source_revision,
@@ -1264,6 +1294,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_active_hover_does_not_project_every_source_item() {
+        // A hover used to materialize every occurrence and loop just to
+        // learn whether the selected written item was active. A same-size
+        // branch edit must discard the answer, including after undo.
+        let root = Url::parse("file:///C:/dygnosis-item-hover/main.mod").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        for (version, active) in [true, false, true].into_iter().enumerate() {
+            let source = format!(
+                "@#if {}\r\nvar y;\r\nparameters myweight;\r\nmyweight=0.5;\r\nmodel;\r\ny=myweight*y(-1);\r\nend;\r\n@#endif\r\n",
+                u8::from(active)
+            );
+            server.upsert(root.clone(), source, version as i32 + 1);
+            for _ in 0..2 {
+                PROJECTED_FILES.set(0);
+                let hover = server
+                    .hover_at(&TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: root.clone() },
+                        position: Position::new(5, 4),
+                    })
+                    .unwrap();
+                let value = serde_json::to_string(&hover).unwrap();
+                assert_eq!(
+                    hover.range,
+                    Some(Range::new(Position::new(5, 2), Position::new(5, 10))),
+                    "{value}"
+                );
+                assert_eq!(value.contains("Written parameter"), !active, "{value}");
+                assert_eq!(value.contains("0.5"), active, "{value}");
+                if active {
+                    assert_eq!(PROJECTED_FILES.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inactive_hover_preserves_local_syntax_and_written_facts() {
         // Guards catalog help, exact macro token selection, and the boundary
         // between a written definition and an inactive use of the same name.
@@ -1400,6 +1467,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_links_resolve_each_written_include_and_skip_unused_lookups() {
+        // A lookup scans all open files. Never pay for it on files without a
+        // literal include, or once per repeated active and dormant directive.
+        use crate::engine::workspace::SOURCE_LOOKUP_BUILDS;
+        for copies in [0, 1, 5, 64] {
+            let root = Url::parse("file:///C:/dygnosis-link-batch/main.mod").unwrap();
+            let child = Url::parse("file:///C:/dygnosis-link-batch/part.inc").unwrap();
+            let mut text = String::from("var y;model;y=0;end;\n// @#include \"skipped.inc\"\n");
+            let mut expected = Vec::new();
+            for active in [1, 0] {
+                text.push_str(&format!("@#if {active}\n"));
+                for _ in 0..copies {
+                    expected.push(text.lines().count() as u32);
+                    text.push_str("@#include \"part.inc\"\n");
+                }
+                text.push_str("@#endif\n");
+            }
+            let (service, _socket) = new_service();
+            let server = service.inner();
+            server.upsert(root.clone(), text, 1);
+            {
+                let mut inner = server.lock_inner();
+                inner.workspace.update_document(child.as_str(), "// part\n");
+                inner.workspace.get_effective_model(root.as_str()).unwrap();
+            }
+            SOURCE_LOOKUP_BUILDS.with(|builds| builds.set(0));
+            let links = server.document_links(&root).unwrap_or_default();
+            assert_eq!(
+                SOURCE_LOOKUP_BUILDS.with(|builds| builds.get()),
+                usize::from(copies != 0)
+            );
+            let mut found = Vec::new();
+            for link in links {
+                assert_eq!(link.target.as_ref(), Some(&child));
+                assert_eq!(link.data.unwrap()["root_uri"], root.as_str());
+                found.push(link.range.start.line);
+            }
+            found.sort_unstable();
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn literal_browsing_batches_lookup_and_reuses_cached_macro_source() {
         // Guards one full document-key lookup and a fresh budget per literal,
         // or a second macro/written parse merely to prove a browsing relation.
@@ -1428,7 +1538,7 @@ mod tests {
             crate::engine::language::parser::PARSE_EXPANDED_BUILDS.with(|builds| builds.get());
         crate::engine::workspace::SOURCE_LOOKUP_BUILDS.with(|builds| builds.set(0));
         assert_eq!(
-            literal_links(&mut inner, &root, &text, &LineIndex::new(&text)).len(),
+            literal_links(&mut inner, &root, &root, &text, &LineIndex::new(&text)).len(),
             100
         );
         assert_eq!(
@@ -1637,7 +1747,7 @@ mod tests {
                     projected
                         .availability
                         .iter()
-                        .find(|row| row.source_id == item.source_id)
+                        .find(|row| row.source_id == item.source_id.render())
                         .unwrap()
                         .control_availability
                 })
@@ -1788,17 +1898,18 @@ mod tests {
             server.upsert(root.clone(), text.clone(), 1);
             let mut inner = server.lock_inner();
             let projected = file(&mut inner, &root).unwrap();
-            let source_id = &projected
+            let source_id = projected
                 .inventory
                 .items
                 .iter()
                 .find(|item| item.name.as_deref() == Some("hidden"))
                 .unwrap()
-                .source_id;
+                .source_id
+                .render();
             let cause = projected
                 .availability
                 .iter()
-                .find(|row| &row.source_id == source_id)
+                .find(|row| row.source_id == source_id)
                 .and_then(|row| row.cause.as_ref())
                 .map(|cause| cause.message.clone());
             let hover = hover(&mut inner, &root, text.find("hidden").unwrap() as u32).unwrap();

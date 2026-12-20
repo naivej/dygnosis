@@ -3,8 +3,7 @@
 //! I208/I209 notes retain the exact rows of their owning statement executions.
 //! Neither is a Dynare refusal.
 
-use crate::engine::language::intern::Name;
-use crate::engine::language::model::{Decl, Equation, Model};
+use crate::engine::language::model::{Equation, Model};
 use crate::engine::language::span::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -153,44 +152,53 @@ fn unnamed_equations(model: &Model) -> Vec<Diagnostic> {
 }
 
 fn missing_long_names(model: &Model) -> Vec<Diagnostic> {
+    // A deterministic exogenous row can also be in the exogenous view.
+    // Keep the first occurrence of each (name, dimension, kind) in parser
+    // order. Borrow declarations so long names never need copying.
+    let mut deterministic = HashSet::new();
     let mut rows = Vec::new();
-    push_decls(&mut rows, &model.endogenous, DeclKind::Var);
-    push_decls(
-        &mut rows,
-        &model.deterministic_exogenous,
-        DeclKind::VarexoDet,
-    );
-    for decl in &model.exogenous {
-        if crate::engine::control::cancelled() {
-            return Default::default();
+    for (kind, declarations) in [
+        (DeclKind::Var, &model.endogenous),
+        (DeclKind::VarexoDet, &model.deterministic_exogenous),
+        (DeclKind::Varexo, &model.exogenous),
+        (DeclKind::Parameters, &model.parameters),
+    ] {
+        for decl in declarations {
+            if crate::engine::control::cancelled() {
+                return Vec::new();
+            }
+            if kind == DeclKind::VarexoDet {
+                deterministic.insert((decl.name, decl.span));
+            } else if kind == DeclKind::Varexo && deterministic.contains(&(decl.name, decl.span)) {
+                continue;
+            }
+            rows.push((decl, kind));
         }
-        if model
-            .deterministic_exogenous
-            .iter()
-            .any(|det| det.name == decl.name && det.span == decl.span)
-        {
-            continue;
-        }
-        rows.push(decl_row(decl, DeclKind::Varexo));
     }
-    push_decls(&mut rows, &model.parameters, DeclKind::Parameters);
-    rows.sort_by_key(|row| row.parse_order);
-
-    let mut seen = Vec::new();
-    let mut scopes: BTreeMap<Option<usize>, (Span, Vec<usize>)> = BTreeMap::new();
-    for row in rows {
+    rows.sort_by_key(|(decl, _)| decl.parse_order);
+    // Ownership is attached to the original execution, including after
+    // change_type. A caller can provide a Model with incomplete metadata.
+    let mut owners = HashMap::with_capacity(model.written_declarations.len());
+    for written in &model.written_declarations {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        if seen.iter().any(|key| key == &row.key) {
+        owners
+            .entry(written.declaration.parse_order)
+            .or_insert(written);
+    }
+    let mut seen = HashSet::with_capacity(rows.len());
+    let mut scopes: BTreeMap<Option<usize>, (Span, Vec<usize>)> = BTreeMap::new();
+    for (row, kind) in rows {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        if !seen.insert((row.name, row.heterogeneity.map(|(name, _)| name), kind)) {
             continue;
         }
-        seen.push(row.key);
-        if !row.long_name.as_ref().is_some_and(|text| !text.is_empty()) {
-            let statement_id = model
-                .written_declarations
-                .iter()
-                .find(|written| written.declaration.parse_order == row.parse_order)
+        if row.long_name.as_deref().is_none_or(str::is_empty) {
+            let statement_id = owners
+                .get(&row.parse_order)
                 .filter(|written| {
                     matches!(
                         written.written_kind.as_str(),
@@ -268,7 +276,7 @@ pub(crate) fn context_is_current(
 ) -> bool {
     if context.statement_ids.is_empty()
         || context.rows.ids().is_empty()
-        || context.root != crate::engine::workspace::include_resolver::normalize_uri(root)
+        || context.root != workspace.document_key(root)
         || workspace.input_revision(root).as_deref() != Some(&context.input_revision)
     {
         return false;
@@ -317,37 +325,12 @@ fn has_name(eq: &Equation) -> bool {
         || !eq.name.is_empty()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum DeclKind {
     Var,
     Varexo,
     VarexoDet,
     Parameters,
-}
-
-struct DeclRow {
-    parse_order: usize,
-    key: (Name, Option<Name>, DeclKind),
-    span: Span,
-    long_name: Option<String>,
-}
-
-fn push_decls(out: &mut Vec<DeclRow>, decls: &[Decl], kind: DeclKind) {
-    for decl in decls {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        out.push(decl_row(decl, kind));
-    }
-}
-
-fn decl_row(decl: &Decl, kind: DeclKind) -> DeclRow {
-    DeclRow {
-        parse_order: decl.parse_order,
-        key: (decl.name, decl.heterogeneity.map(|(name, _)| name), kind),
-        span: decl.span,
-        long_name: decl.long_name.clone(),
-    }
 }
 
 fn note(span: Span, code: &str, message: String) -> Diagnostic {
@@ -381,79 +364,92 @@ mod tests {
 
     #[test]
     fn both_writing_contexts_validate_exact_rows_root_and_revision() {
-        let root = "C:/writing-context/current.mod";
-        let source = "var x y; model; x=x(-1); end; model; y=x; end;";
-        let mut workspace = crate::engine::workspace::Workspace::new();
-        workspace.update_document(root, source);
-        let set = crate::engine::diagnostics::check_in_workspace_with_origins(&mut workspace, root);
-        for code in ["I208", "I209"] {
-            let context = set
-                .diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.code == code)
-                .unwrap()
-                .writing
-                .as_ref()
-                .unwrap()
-                .clone();
-            assert!(super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &context
-            ));
-            let mut forged = context.clone();
-            forged.statement_ids.push(999);
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &forged
-            ));
-            let mut forged = context.clone();
-            forged.statement_ids.clear();
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &forged
-            ));
-            let mut forged = context.clone();
-            match &mut forged.rows {
-                super::WritingRows::Equations(rows) | super::WritingRows::Declarations(rows) => {
-                    rows.push(999)
-                }
-            }
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &forged
-            ));
-            let mut forged = context.clone();
-            forged.root = "C:/writing-context/other.mod".to_string();
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &forged
-            ));
-            let mut forged = context.clone();
-            forged.input_revision = "stale".to_string();
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &forged
-            ));
-            workspace.update_document(root, format!("{source}\n// changed"));
-            assert!(!super::context_is_current(
-                &mut workspace,
-                root,
-                code,
-                &context
-            ));
+        use crate::engine::workspace::Workspace;
+        // A supplied key is already the workspace identity. Resolving it as
+        // a disk path made a genuine action look stale on map inputs.
+        for (root, mut workspace) in [
+            ("C:/writing-context/current.mod", Workspace::new()),
+            (
+                "Part/current.mod",
+                Workspace::overlay_documents(&Default::default()),
+            ),
+            (
+                "Part\\current.mod",
+                Workspace::overlay_documents(&Default::default()),
+            ),
+        ] {
+            let source = "var x y; model; x=x(-1); end; model; y=x; end;";
             workspace.update_document(root, source);
+            let set =
+                crate::engine::diagnostics::check_in_workspace_with_origins(&mut workspace, root);
+            for code in ["I208", "I209"] {
+                let context = set
+                    .diagnostics
+                    .iter()
+                    .find(|diagnostic| diagnostic.code == code)
+                    .unwrap()
+                    .writing
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                assert!(super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &context
+                ));
+                let mut forged = context.clone();
+                forged.statement_ids.push(999);
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &forged
+                ));
+                let mut forged = context.clone();
+                forged.statement_ids.clear();
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &forged
+                ));
+                let mut forged = context.clone();
+                match &mut forged.rows {
+                    super::WritingRows::Equations(rows)
+                    | super::WritingRows::Declarations(rows) => rows.push(999),
+                }
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &forged
+                ));
+                let mut forged = context.clone();
+                forged.root = "C:/writing-context/other.mod".to_string();
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &forged
+                ));
+                let mut forged = context.clone();
+                forged.input_revision = "stale".to_string();
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &forged
+                ));
+                workspace.update_document(root, format!("{source}\n// changed"));
+                assert!(!super::context_is_current(
+                    &mut workspace,
+                    root,
+                    code,
+                    &context
+                ));
+                workspace.update_document(root, source);
+            }
         }
     }
 }

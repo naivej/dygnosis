@@ -26,30 +26,31 @@ pub use source::{
 };
 
 use crate::engine::comparison::ModelDiff;
-use crate::engine::language::model::Model;
+use equations::EquationSide;
 
-pub(crate) fn populate(
-    before: &Model,
-    after: &Model,
-    values_before: &crate::engine::analysis::model_info::AssignedNumbers<'_>,
-    values_after: &crate::engine::analysis::model_info::AssignedNumbers<'_>,
+pub(super) fn populate(
+    left: &EquationSide<'_>,
+    right: &EquationSide<'_>,
+    symbols: &[super::SymbolTable<'_>; 2],
     diff: &mut ModelDiff,
     compare_model_macro_records: bool,
 ) {
-    fields::populate(before, after, values_before, values_after, diff);
-    equations::populate(before, after, diff);
+    let (before, after) = (left.model, right.model);
+    fields::populate(symbols, diff);
+    equations::populate_captured(left, right, diff);
     let mut claims = occurrences::TokenClaims::with_expression_budget(
         diff.semantic.budgets.serialized_output_bytes,
     );
-    surfaces::populate(before, after, diff, &mut claims);
-    priors::populate(before, after, diff, &mut claims);
+    let pairs = occurrences::ParentPairs::new(before, after);
+    surfaces::populate(left, right, &pairs, symbols, diff, &mut claims);
+    priors::populate(&pairs, diff, &mut claims);
     families::populate(
-        before,
-        after,
+        &pairs,
+        symbols,
         diff,
         &mut claims,
         compare_model_macro_records,
     );
-    surfaces::populate_commands(before, after, diff, &claims);
-    occurrences::populate_context(before, after, diff);
+    surfaces::populate_commands(&pairs, diff, &claims);
+    occurrences::populate_context(&pairs, diff);
 }

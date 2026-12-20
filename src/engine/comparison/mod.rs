@@ -5,25 +5,29 @@ pub mod compare_snapshots;
 mod near_equations;
 pub mod semantic_diff;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::engine::analysis::equations::{
-    EquationRow, HeterogeneousEquationBlockRows, equation_collections,
+use crate::engine::analysis::equations::EquationRow;
+use crate::engine::analysis::model_info::{
+    AssignedNumbers, Calibration, assigned_numbers, heterogeneous_dimension_names,
 };
-use crate::engine::analysis::model_info::{AssignedNumbers, assigned_numbers};
+use crate::engine::analysis::timing::TimingAnalysis;
+use crate::engine::comparison::semantic_diff::equations::EquationSide;
 use crate::engine::comparison::semantic_diff::{
     ComparisonBudgets, ComparisonCoverage, ComparisonVersions, SemanticDiff, SourceChanges,
 };
+use crate::engine::language::intern::Name;
 use crate::engine::language::lexer::{TokenKind, tokenize};
 use crate::engine::language::model::{
     Assignment, Decl, EndvalInstruction, Model, PathBlock, PathTarget, PeriodPoint, PeriodRange,
     ShockBlock, ShockBlockKind, ShockKind, ShockOperation, ShockOptions, ShockStmt,
+    WrittenDeclaration,
 };
-use crate::engine::language::parser::normalize_newlines;
+use crate::engine::language::parser::normalized_source;
 use crate::engine::language::span::{LineIndex, Span};
+pub(crate) use semantic_diff::equations::ComparisonModel;
 
 const VALUE_TOL: f64 = 1e-12;
 const EQ_CHANGE_RATIO: f64 = 0.4;
@@ -254,28 +258,6 @@ pub(crate) struct ComparisonCounts {
     heterogeneity_dimensions: Vec<ComparisonDimensionCounts>,
 }
 
-fn declaration_counts(model: &Model, final_variables: &[&Decl]) -> ComparisonCounts {
-    ComparisonCounts {
-        n_endogenous: final_variables
-            .iter()
-            .filter(|decl| model.final_heterogeneity(decl).is_none())
-            .count(),
-        n_equations: 0,
-        heterogeneity_dimensions:
-            crate::engine::analysis::model_info::heterogeneous_dimension_names(model)
-                .into_iter()
-                .map(|dimension| ComparisonDimensionCounts {
-                    dimension: model.name(dimension).to_owned(),
-                    n_endogenous: final_variables
-                        .iter()
-                        .filter(|decl| model.final_heterogeneity(decl) == Some(dimension))
-                        .count(),
-                    n_equations: 0,
-                })
-                .collect(),
-    }
-}
-
 impl ModelDiff {
     pub fn to_json(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
@@ -422,12 +404,19 @@ pub fn compare_models_with_budgets(
     source_b: Option<CompareSource<'_>>,
     budgets: ComparisonBudgets,
 ) -> ModelDiff {
-    compare_retained_models(model_a, model_b, source_a, source_b, budgets, true)
+    compare_retained_models(
+        ComparisonModel::new(model_a, None),
+        ComparisonModel::new(model_b, None),
+        source_a,
+        source_b,
+        budgets,
+        true,
+    )
 }
 
 pub(crate) fn compare_captured_models(
-    model_a: &Model,
-    model_b: &Model,
+    model_a: ComparisonModel<'_>,
+    model_b: ComparisonModel<'_>,
     source_a: Option<CompareSource<'_>>,
     source_b: Option<CompareSource<'_>>,
 ) -> ModelDiff {
@@ -442,59 +431,54 @@ pub(crate) fn compare_captured_models(
 }
 
 fn compare_retained_models(
-    model_a: &Model,
-    model_b: &Model,
+    model_a: ComparisonModel<'_>,
+    model_b: ComparisonModel<'_>,
     source_a: Option<CompareSource<'_>>,
     source_b: Option<CompareSource<'_>>,
     budgets: ComparisonBudgets,
     compare_model_macro_records: bool,
 ) -> ModelDiff {
-    let variables_a = model_a.final_decls(&["var"]);
-    let variables_b = model_b.final_decls(&["var"]);
-    let end_a = names(model_a, &variables_a);
-    let end_b = names(model_b, &variables_b);
-    let exo_a = names(model_a, &model_a.final_decls(&["varexo", "varexo_det"]));
-    let exo_b = names(model_b, &model_b.final_decls(&["varexo", "varexo_det"]));
-    let par_a = names(model_a, &model_a.final_decls(&["parameters"]));
-    let par_b = names(model_b, &model_b.final_decls(&["parameters"]));
+    let (before, after) = (model_a.side(), model_b.side());
+    let (model_a, model_b) = (model_a.model, model_b.model);
+    let (old, counts_a) = SymbolTable::collect(model_a);
+    let (new, counts_b) = SymbolTable::collect(model_b);
+    let symbols = [old, new];
+    let SymbolChanges {
+        endogenous,
+        exogenous,
+        parameters,
+        changed,
+        changed_parameter_values,
+    } = symbol_changes(&symbols);
 
-    let common_params: HashSet<String> = par_a.intersection(&par_b).cloned().collect();
-    let (values_a, values_b) = if par_a.is_empty() && par_b.is_empty() {
-        (AssignedNumbers::default(), AssignedNumbers::default())
-    } else {
-        (assigned_numbers(model_a), assigned_numbers(model_b))
-    };
-    let changed_parameter_values =
-        changed_params(model_a, model_b, &common_params, &values_a, &values_b);
-
-    let (old_rows, old_heterogeneous) = equation_collections(model_a);
-    let (new_rows, new_heterogeneous) = equation_collections(model_b);
-    let (old_equations, old_count) = counted_equations(old_rows);
-    let (new_equations, new_count) = counted_equations(new_rows);
-    let mut input_counts = (
-        declaration_counts(model_a, &variables_a),
-        declaration_counts(model_b, &variables_b),
-    );
-    input_counts.0.n_equations = old_count;
-    input_counts.1.n_equations = new_count;
-    let (added_eq, removed_eq, changed_eq, unmatched_same_name) =
-        diff_equations(&old_equations, &new_equations, AGGREGATE_DOMAIN, None);
-
-    let heterogeneous_equations =
-        diff_heterogeneous_equations(old_heterogeneous, new_heterogeneous, &mut input_counts);
+    let mut input_counts = (counts_a, counts_b);
+    input_counts.0.n_equations = before.count;
+    input_counts.1.n_equations = after.count;
+    let (added_eq, removed_eq, changed_eq, unmatched_same_name, heterogeneous_equations) =
+        if before.same_aggregate_structure(&after) {
+            Default::default()
+        } else {
+            let (old, old_dimensions) = pairing_rows(&before, model_a);
+            let (new, new_dimensions) = pairing_rows(&after, model_b);
+            let (added, removed, changes, unmatched) =
+                diff_equations(&old, &new, AGGREGATE_DOMAIN, None);
+            let dimensions =
+                diff_heterogeneous_equations(old_dimensions, new_dimensions, &mut input_counts);
+            (added, removed, changes, unmatched, dimensions)
+        };
     let mut diff = ModelDiff {
         input_counts,
-        added_endogenous: sorted_diff(&end_b, &end_a),
-        removed_endogenous: sorted_diff(&end_a, &end_b),
-        common_endogenous: sorted_intersect(&end_a, &end_b),
-        added_exogenous: sorted_diff(&exo_b, &exo_a),
-        removed_exogenous: sorted_diff(&exo_a, &exo_b),
-        common_exogenous: sorted_intersect(&exo_a, &exo_b),
-        added_parameters: sorted_diff(&par_b, &par_a),
-        removed_parameters: sorted_diff(&par_a, &par_b),
-        common_parameters: sorted_intersect(&par_a, &par_b),
+        added_endogenous: endogenous.added,
+        removed_endogenous: endogenous.removed,
+        common_endogenous: endogenous.common,
+        added_exogenous: exogenous.added,
+        removed_exogenous: exogenous.removed,
+        common_exogenous: exogenous.common,
+        added_parameters: parameters.added,
+        removed_parameters: parameters.removed,
+        common_parameters: parameters.common,
         changed_parameter_values,
-        symbols_changed: symbols_changed(model_a, model_b),
+        symbols_changed: changed,
         added_equations: added_eq,
         removed_equations: removed_eq,
         changed_equations: changed_eq,
@@ -507,10 +491,9 @@ fn compare_retained_models(
         coverage: ComparisonCoverage::default(),
     };
     crate::engine::comparison::semantic_diff::populate(
-        model_a,
-        model_b,
-        &values_a,
-        &values_b,
+        &before,
+        &after,
+        &symbols,
         &mut diff,
         compare_model_macro_records,
     );
@@ -588,19 +571,19 @@ impl ShockInstruction {
 
 struct VerifiedSource<'a> {
     text: &'a str,
-    index: LineIndex,
+    index: std::sync::Arc<LineIndex>,
     origin_uri: Option<String>,
 }
 
 impl<'a> VerifiedSource<'a> {
     fn new(model: &'a Model, supplied: Option<CompareSource<'_>>) -> Option<Self> {
         let supplied = supplied?;
-        if normalize_newlines(supplied.text) != model.source {
+        if normalized_source(supplied.text) != model.source {
             return None;
         }
         Some(Self {
             text: &model.source,
-            index: LineIndex::new(&model.source),
+            index: model.line_index(),
             origin_uri: supplied.origin_uri.map(str::to_string),
         })
     }
@@ -2163,61 +2146,258 @@ fn markdown_escape(value: &str) -> String {
     out
 }
 
-fn symbols_changed(before: &Model, after: &Model) -> Vec<SymbolChange> {
-    let old = symbol_index(before);
-    let new = symbol_index(after);
-    old.into_iter()
-        .filter_map(|(name, old_side)| {
-            let new_side = new.get(&name)?;
-            if &old_side == new_side {
-                None
+/// The structural changes, semantic fields and written token owners must
+/// agree on the first final declaration for each name on this side.
+struct SymbolTable<'a> {
+    model: &'a Model,
+    by_name: Vec<(&'a str, &'a Decl)>,
+    groups: Vec<Groups>,
+    values: AssignedNumbers<'a>,
+    timing: std::sync::Arc<TimingAnalysis>,
+    written: std::cell::OnceCell<Vec<&'a WrittenDeclaration>>,
+}
+
+#[cfg(test)]
+thread_local! {
+static NAME_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+static SYMBOL_SIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+static WRITTEN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+static SYMBOL_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
+impl<'a> SymbolTable<'a> {
+    fn collect(model: &'a Model) -> (Self, ComparisonCounts) {
+        #[cfg(test)]
+        SYMBOL_TABLES.update(|n| n + 1);
+        // Group selection has its own preference among written declarations.
+        // The broad view supplies provenance; it cannot pick every group.
+        let timing = TimingAnalysis::for_model(model);
+        let declarations = |kinds: &[&str]| {
+            if model.has_direct_declarations() {
+                model.final_decls(kinds)
             } else {
-                Some(SymbolChange {
-                    name,
-                    before: old_side,
-                    after: new_side.clone(),
-                })
+                timing.symbols.declarations(model, kinds)
             }
-        })
-        .collect()
-}
-
-fn symbol_index(model: &Model) -> BTreeMap<String, SymbolSide> {
-    final_symbol_declarations(model)
-        .into_iter()
-        .map(|(name, decl)| {
-            let kind = model
-                .final_kind_or_written_if_excluded(decl.name)
-                .expect("final declaration has a type");
-            (
-                name,
-                SymbolSide {
-                    kind: symbol_kind(model, kind, decl),
-                    long_name: decl.long_name.clone(),
-                    tex_name: decl.tex_name.clone(),
-                },
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn final_symbol_declarations(model: &Model) -> BTreeMap<String, &Decl> {
-    let mut decls = model.final_decls(&["var", "varexo", "varexo_det", "parameters"]);
-    decls.sort_by_key(|decl| (decl.span.start, decl.span.end));
-    let mut out = BTreeMap::new();
-    for decl in decls {
-        out.entry(model.name(decl.name).to_string()).or_insert(decl);
-    }
-    out
-}
-
-fn symbol_kind(model: &Model, command: &str, decl: &Decl) -> String {
-    match model.final_heterogeneity(decl) {
-        Some(dimension) => {
-            format!("{command}(heterogeneity={})", model.name(dimension))
+        };
+        let mut groups = vec![Groups::default(); model.intern.len()];
+        let mut aggregate = 0;
+        let mut by_dimension = HashMap::new();
+        for decl in declarations(&["var"]) {
+            groups[decl.name.index()].endogenous = true;
+            if let Some(name) = timing.symbols.heterogeneity(decl) {
+                *by_dimension.entry(name).or_default() += 1;
+            } else {
+                aggregate += 1;
+            }
         }
-        None => command.to_string(),
+        let counts = ComparisonCounts {
+            n_endogenous: aggregate,
+            n_equations: 0,
+            heterogeneity_dimensions: heterogeneous_dimension_names(model)
+                .into_iter()
+                .map(|name| ComparisonDimensionCounts {
+                    dimension: model.name(name).to_owned(),
+                    n_endogenous: by_dimension.remove(&name).unwrap_or_default(),
+                    n_equations: 0,
+                })
+                .collect(),
+        };
+        for decl in declarations(&["varexo", "varexo_det"]) {
+            groups[decl.name.index()].exogenous = true;
+        }
+        let parameters = declarations(&["parameters"]);
+        let values = if parameters.is_empty() {
+            AssignedNumbers::default()
+        } else {
+            assigned_numbers(model)
+        };
+        for decl in parameters {
+            groups[decl.name.index()].parameter = true;
+        }
+        // final_decls returns at most one declaration per interned spelling.
+        let mut by_name: Vec<_> = declarations(&["var", "varexo", "varexo_det", "parameters"])
+            .into_iter()
+            .map(|decl| (model.name(decl.name), decl))
+            .collect();
+        by_name.sort_unstable_by_key(|&(name, _)| name);
+        (
+            Self {
+                model,
+                by_name,
+                groups,
+                values,
+                timing,
+                written: std::cell::OnceCell::new(),
+            },
+            counts,
+        )
     }
+
+    fn contains(&self, name: Name) -> bool {
+        let groups = self.groups[name.index()];
+        groups.endogenous || groups.exogenous || groups.parameter
+    }
+
+    fn groups(&self, decl: Option<&Decl>) -> Groups {
+        decl.map(|d| self.groups[d.name.index()])
+            .unwrap_or_default()
+    }
+
+    /// Merge the two sorted sides in the same order for structural lists
+    /// and their semantic pointers, without building a third name table.
+    fn paired(
+        &self,
+        other: &Self,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a Decl>, Option<&'a Decl>)> {
+        let mut old = self.by_name.iter().copied().peekable();
+        let mut new = other.by_name.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            if crate::engine::control::cancelled() {
+                return None;
+            }
+            let name = match (old.peek(), new.peek()) {
+                (None, None) => return None,
+                (Some(&(name, _)), None) | (None, Some(&(name, _))) => name,
+                (Some(&(a, _)), Some(&(b, _))) => a.min(b),
+            };
+            let left = old.next_if(|&(n, _)| name == n).map(|(_, d)| d);
+            let right = new.next_if(|&(n, _)| name == n).map(|(_, d)| d);
+            Some((name, left, right))
+        })
+    }
+
+    /// Both the structural location and the semantic field proof need
+    /// the first matching record in execution order. Stable sorting keeps
+    /// ties in their original order even for edited public models.
+    fn written_at(&self, order: usize, name: Name) -> &[&'a WrittenDeclaration] {
+        let key =
+            |row: &&WrittenDeclaration| (row.declaration.parse_order, row.declaration.name.index());
+        let rows = self.written.get_or_init(|| {
+            let mut rows = self
+                .model
+                .written_declarations
+                .iter()
+                .take_while(|_| !crate::engine::control::cancelled())
+                .collect::<Vec<_>>();
+            #[cfg(test)]
+            WRITTEN_ROWS.update(|n| n + rows.len());
+            rows.sort_by_key(key);
+            rows
+        });
+        let target = (order, name.index());
+        let first = rows.partition_point(|row| key(row) < target);
+        let rest = &rows[first..];
+        &rest[..rest.partition_point(|row| key(row) == target)]
+    }
+
+    fn fields(&self, decl: &'a Decl) -> SymbolFields<'a> {
+        SymbolFields {
+            kind: self
+                .timing
+                .symbols
+                .kind(decl.name)
+                .or_else(|| self.model.final_kind_or_written_if_excluded(decl.name))
+                .expect("final declaration has a type"),
+            dimension: self
+                .timing
+                .symbols
+                .heterogeneity(decl)
+                .map(|d| self.model.name(d)),
+            long_name: decl.long_name.as_deref(),
+            tex_name: decl.tex_name.as_deref(),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct SymbolFields<'a> {
+    kind: &'static str,
+    dimension: Option<&'a str>,
+    long_name: Option<&'a str>,
+    tex_name: Option<&'a str>,
+}
+
+impl SymbolFields<'_> {
+    fn into_side(self) -> SymbolSide {
+        #[cfg(test)]
+        SYMBOL_SIDES.update(|n| n + 1);
+        SymbolSide {
+            kind: match self.dimension {
+                Some(name) => format!("{}(heterogeneity={name})", self.kind),
+                None => self.kind.to_owned(),
+            },
+            long_name: self.long_name.map(str::to_owned),
+            tex_name: self.tex_name.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Groups {
+    endogenous: bool,
+    exogenous: bool,
+    parameter: bool,
+}
+
+#[derive(Default)]
+struct NameChanges {
+    added: Vec<String>,
+    removed: Vec<String>,
+    common: Vec<String>,
+}
+
+impl NameChanges {
+    fn push(&mut self, name: &str, before: bool, after: bool) {
+        let list = match (before, after) {
+            (true, true) => &mut self.common,
+            (true, false) => &mut self.removed,
+            (false, true) => &mut self.added,
+            (false, false) => return,
+        };
+        #[cfg(test)]
+        NAME_COPIES.update(|n| n + 1);
+        list.push(name.to_owned());
+    }
+}
+
+#[derive(Default)]
+struct SymbolChanges {
+    endogenous: NameChanges,
+    exogenous: NameChanges,
+    parameters: NameChanges,
+    changed: Vec<SymbolChange>,
+    changed_parameter_values: Vec<ParameterChange>,
+}
+
+fn symbol_changes([old, new]: &[SymbolTable<'_>; 2]) -> SymbolChanges {
+    let mut changes = SymbolChanges::default();
+    for (name, left, right) in old.paired(new) {
+        let (a, b) = (old.groups(left), new.groups(right));
+        changes.endogenous.push(name, a.endogenous, b.endogenous);
+        changes.exogenous.push(name, a.exogenous, b.exogenous);
+        changes.parameters.push(name, a.parameter, b.parameter);
+        if let (Some(left), Some(right)) = (left, right) {
+            if a.parameter
+                && b.parameter
+                && let Some(change) = changed_parameter(
+                    name,
+                    old.values.calibration(left.name),
+                    new.values.calibration(right.name),
+                )
+            {
+                changes.changed_parameter_values.push(change);
+            }
+            let before = old.fields(left);
+            let after = new.fields(right);
+            if before != after {
+                changes.changed.push(SymbolChange {
+                    name: name.to_owned(),
+                    before: before.into_side(),
+                    after: after.into_side(),
+                });
+            }
+        }
+    }
+    changes
 }
 
 fn format_symbol_change(change: &SymbolChange) -> String {
@@ -2245,38 +2425,13 @@ fn format_metadata(value: Option<&str>) -> String {
     }
 }
 
-fn names(model: &Model, decls: &[&Decl]) -> HashSet<String> {
-    decls
-        .iter()
-        .map(|d| model.name(d.name).to_string())
-        .collect()
-}
-
-fn sorted_diff(have: &HashSet<String>, against: &HashSet<String>) -> Vec<String> {
-    let mut v: Vec<String> = have.difference(against).cloned().collect();
-    v.sort();
-    v
-}
-
-fn sorted_intersect(a: &HashSet<String>, b: &HashSet<String>) -> Vec<String> {
-    let mut v: Vec<String> = a.intersection(b).cloned().collect();
-    v.sort();
-    v
-}
-
-pub(crate) fn last_assignment<'a>(model: &'a Model, name: &str) -> Option<&'a Assignment> {
-    model
-        .param_assignments
-        .iter()
-        .rfind(|a| model.name(a.name) == name)
-}
-
-pub(crate) fn normalize_expr(raw: &str) -> String {
-    collapse_ws(raw).trim_end_matches(';').trim().to_string()
-}
-
-fn collapse_ws(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Compare whitespace-normalized expressions without building display
+/// strings. Only trailing semicolons after the last word are ignored.
+fn same_expression(a: &str, b: &str) -> bool {
+    fn words(s: &str) -> std::str::SplitWhitespace<'_> {
+        s.trim_end().trim_end_matches(';').split_whitespace()
+    }
+    a == b || words(a).eq(words(b))
 }
 
 pub(crate) fn parameter_value_changed(before: Option<f64>, after: Option<f64>) -> bool {
@@ -2287,95 +2442,97 @@ pub(crate) fn parameter_value_changed(before: Option<f64>, after: Option<f64>) -
     }
 }
 
-fn changed_params(
-    a: &Model,
-    b: &Model,
-    common: &HashSet<String>,
-    values_a: &AssignedNumbers<'_>,
-    values_b: &AssignedNumbers<'_>,
-) -> Vec<ParameterChange> {
-    let mut out = Vec::new();
-    let mut names: Vec<&String> = common.iter().collect();
-    names.sort();
-    for name in names {
-        if crate::engine::control::cancelled() {
-            break;
-        }
-        let old_raw = values_a
-            .assignment(a, name)
-            .map(|asg| asg.expression.clone())
-            .unwrap_or_default();
-        let new_raw = values_b
-            .assignment(b, name)
-            .map(|asg| asg.expression.clone())
-            .unwrap_or_default();
-        let old_value = values_a.value(a, name);
-        let new_value = values_b.value(b, name);
-        let num_changed = parameter_value_changed(old_value, new_value);
-        let expr_changed = normalize_expr(&old_raw) != normalize_expr(&new_raw);
-        if num_changed || expr_changed {
-            out.push(ParameterChange {
-                name: name.clone(),
-                old_value,
-                new_value,
-                old_raw,
-                new_raw,
-            });
-        }
-    }
-    out
+fn changed_parameter(
+    name: &str,
+    before: Calibration<'_>,
+    after: Calibration<'_>,
+) -> Option<ParameterChange> {
+    let old_raw = before
+        .assignment
+        .map(|a| a.expression.as_str())
+        .unwrap_or_default();
+    let new_raw = after
+        .assignment
+        .map(|a| a.expression.as_str())
+        .unwrap_or_default();
+    (parameter_value_changed(before.value, after.value) || !same_expression(old_raw, new_raw)).then(
+        || ParameterChange {
+            name: name.to_owned(),
+            old_value: before.value,
+            new_value: after.value,
+            old_raw: old_raw.into(),
+            new_raw: new_raw.into(),
+        },
+    )
 }
 
+#[cfg(test)]
+thread_local! {static NORMALIZED_EQUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
 pub(crate) fn normalize_equation(text: &str) -> String {
-    let mut s = String::new();
+    #[cfg(test)]
+    NORMALIZED_EQUATIONS.update(|n| n + 1);
+    let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        let cut = line.find("//").map(|i| &line[..i]).unwrap_or(line);
-        if !s.is_empty() {
-            s.push(' ');
+        let code = line.split_once("//").map_or(line, |(code, _)| code);
+        for word in code.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
         }
-        s.push_str(cut);
     }
-    let s = collapse_ws(&s);
-    s.trim_end_matches(';').trim().to_string()
+    out.truncate(out.trim_end_matches(';').trim_end().len());
+    out
 }
 
 const AGGREGATE_DOMAIN: &str = "aggregate";
 const HETEROGENEOUS_DOMAIN: &str = "heterogeneous";
 
-fn counted_equations(rows: Vec<EquationRow>) -> (Vec<EquationRow>, usize) {
-    let count = crate::engine::analysis::equations::collapsed_counted_rows(&rows);
-    (
-        rows.into_iter()
-            .filter(|row| !normalize_equation(&row.text).is_empty())
-            .collect(),
-        count,
-    )
+/// Normalize once per counted row. The catalog owns identifier, timing and
+/// origin data even for the rows that don't need to appear in a diff.
+struct PairingRow<'a> {
+    row: &'a EquationRow,
+    body: &'a str,
 }
 
-/// Counted rows of one dimension, concatenated in source order. Indexes already
-/// continue across blocks of that dimension.
-fn counted_heterogeneous(
-    blocks: Vec<HeterogeneousEquationBlockRows>,
-) -> BTreeMap<String, Vec<EquationRow>> {
-    let mut by_dimension: BTreeMap<String, Vec<EquationRow>> = BTreeMap::new();
-    for block in blocks {
-        let dimension = block.dimension;
-        let rows = block
-            .equations
-            .into_iter()
-            .filter(|row| !normalize_equation(&row.text).is_empty());
-        by_dimension.entry(dimension).or_default().extend(rows);
+impl PairingRow<'_> {
+    fn key(&self) -> (&str, &BTreeMap<String, String>) {
+        (self.body, &self.row.tags)
     }
-    by_dimension
+}
+
+type DimensionRows<'a> = BTreeMap<String, Vec<PairingRow<'a>>>;
+
+fn pairing_rows<'a>(
+    side: &'a EquationSide<'_>,
+    model: &Model,
+) -> (Vec<PairingRow<'a>>, DimensionRows<'a>) {
+    let mut aggregate = Vec::new();
+    // Empty heterogeneous blocks still have a dimension in the public diff.
+    let mut heterogeneous: DimensionRows<'_> = model
+        .heterogeneous_models
+        .iter()
+        .map(|block| (model.name(block.dimension).to_owned(), Vec::new()))
+        .collect();
+    for (dimension, row, body) in side.rows() {
+        if body.is_empty() {
+            continue;
+        }
+        let rows = match dimension {
+            Some(name) => heterogeneous.get_mut(name).expect("counted model block"),
+            None => &mut aggregate,
+        };
+        rows.push(PairingRow { row, body });
+    }
+    (aggregate, heterogeneous)
 }
 
 fn diff_heterogeneous_equations(
-    before: Vec<HeterogeneousEquationBlockRows>,
-    after: Vec<HeterogeneousEquationBlockRows>,
+    old: DimensionRows<'_>,
+    new: DimensionRows<'_>,
     counts: &mut (ComparisonCounts, ComparisonCounts),
 ) -> Vec<HeterogeneousEquationDiff> {
-    let old = counted_heterogeneous(before);
-    let new = counted_heterogeneous(after);
     for (counts, rows) in [(&mut counts.0, &old), (&mut counts.1, &new)] {
         for dimension in &mut counts.heterogeneity_dimensions {
             dimension.n_equations = rows.get(&dimension.dimension).map_or(0, Vec::len);
@@ -2408,28 +2565,6 @@ fn equation_name(row: &EquationRow) -> Option<&str> {
     } else {
         Some(row.name.as_str())
     }
-}
-
-fn name_counts(rows: &[EquationRow]) -> HashMap<&str, usize> {
-    let mut counts = HashMap::new();
-    for row in rows {
-        if let Some(name) = equation_name(row) {
-            *counts.entry(name).or_insert(0) += 1;
-        }
-    }
-    counts
-}
-
-fn indexes_named(rows: &[EquationRow], name: &str) -> Vec<usize> {
-    rows.iter()
-        .enumerate()
-        .filter(|(_, row)| equation_name(row) == Some(name))
-        .map(|(index, _)| index)
-        .collect()
-}
-
-fn same_body(left: &EquationRow, right: &EquationRow) -> bool {
-    normalize_equation(&left.text) == normalize_equation(&right.text) && left.tags == right.tags
 }
 
 /// Dynare's bind/relax tags distinguish regime variants of one name.
@@ -2481,8 +2616,8 @@ fn equation_change(
 }
 
 fn diff_equations(
-    old_rows: &[EquationRow],
-    new_rows: &[EquationRow],
+    old_rows: &[PairingRow<'_>],
+    new_rows: &[PairingRow<'_>],
     domain: &str,
     dimension: Option<&str>,
 ) -> (
@@ -2491,278 +2626,220 @@ fn diff_equations(
     Vec<EquationChange>,
     Vec<UnmatchedSameName>,
 ) {
-    let old_counts = name_counts(old_rows);
-    let new_counts = name_counts(new_rows);
-    let mut names: Vec<&str> = old_counts
-        .keys()
-        .copied()
-        .chain(new_counts.keys().copied())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-
-    let mut used_old = HashSet::new();
-    let mut used_new = HashSet::new();
-    let mut bypass_old = HashSet::new();
-    let mut bypass_new = HashSet::new();
+    // Index both sides together. Pairing by a name or role must use the
+    // original multiplicity, before any duplicate copies are cancelled.
+    let mut names: BTreeMap<&str, [Vec<usize>; 2]> = BTreeMap::new();
+    for (side, rows) in [old_rows, new_rows].into_iter().enumerate() {
+        for (index, item) in rows.iter().enumerate() {
+            if let Some(name) = equation_name(item.row) {
+                names.entry(name).or_default()[side].push(index);
+            }
+        }
+    }
+    let mut used_old = vec![false; old_rows.len()];
+    let mut used_new = vec![false; new_rows.len()];
+    let mut bypass_old = Vec::new();
+    let mut bypass_new = Vec::new();
     let mut changes = Vec::new();
-
-    for name in &names {
-        let old_n = old_counts.get(name).copied().unwrap_or(0);
-        let new_n = new_counts.get(name).copied().unwrap_or(0);
-        if old_n == 1 && new_n == 1 {
-            let i = indexes_named(old_rows, name)[0];
-            let j = indexes_named(new_rows, name)[0];
-            used_old.insert(i);
-            used_new.insert(j);
-            if !same_body(&old_rows[i], &new_rows[j]) {
+    for [old_idx, new_idx] in names.values() {
+        if let ([i], [j]) = (old_idx.as_slice(), new_idx.as_slice()) {
+            used_old[*i] = true;
+            used_new[*j] = true;
+            if old_rows[*i].key() != new_rows[*j].key() {
                 changes.push(equation_change(
-                    &old_rows[i],
-                    &new_rows[j],
+                    old_rows[*i].row,
+                    new_rows[*j].row,
                     domain,
                     dimension,
                 ));
             }
-        } else if old_n > 1 || new_n > 1 {
-            let old_idx = indexes_named(old_rows, name);
-            let new_idx = indexes_named(new_rows, name);
-            let mut old_roles = BTreeMap::new();
-            let mut new_roles = BTreeMap::new();
-            for &i in &old_idx {
-                old_roles
-                    .entry(equation_role(&old_rows[i]))
-                    .or_insert_with(Vec::new)
-                    .push(i);
+        } else if old_idx.len() > 1 || new_idx.len() > 1 {
+            let mut roles: BTreeMap<_, [Vec<usize>; 2]> = BTreeMap::new();
+            for &i in old_idx {
+                roles.entry(equation_role(old_rows[i].row)).or_default()[0].push(i);
             }
-            for &j in &new_idx {
-                new_roles
-                    .entry(equation_role(&new_rows[j]))
-                    .or_insert_with(Vec::new)
-                    .push(j);
+            for &j in new_idx {
+                roles.entry(equation_role(new_rows[j].row)).or_default()[1].push(j);
             }
-            // Uniqueness is measured before cancelling equal copies. A single
-            // leftover from a repeated role cannot manufacture a paired edit.
-            for (role, old) in &old_roles {
-                if let ([i], Some([j])) = (old.as_slice(), new_roles.get(role).map(Vec::as_slice)) {
-                    used_old.insert(*i);
-                    used_new.insert(*j);
-                    if !same_body(&old_rows[*i], &new_rows[*j]) {
+            for [old, new] in roles.values() {
+                if let ([i], [j]) = (old.as_slice(), new.as_slice()) {
+                    used_old[*i] = true;
+                    used_new[*j] = true;
+                    if old_rows[*i].key() != new_rows[*j].key() {
                         changes.push(equation_change(
-                            &old_rows[*i],
-                            &new_rows[*j],
+                            old_rows[*i].row,
+                            new_rows[*j].row,
                             domain,
                             dimension,
                         ));
                     }
                 }
             }
-            let mut taken_new = HashSet::new();
-            for i in &old_idx {
-                if used_old.contains(i) {
-                    continue;
-                }
-                if let Some(j) = new_idx.iter().copied().find(|j| {
-                    !used_new.contains(j)
-                        && !taken_new.contains(j)
-                        && same_body(&old_rows[*i], &new_rows[*j])
-                }) {
-                    taken_new.insert(j);
-                    used_old.insert(*i);
-                    used_new.insert(j);
+            let mut copies: HashMap<_, VecDeque<usize>> = HashMap::new();
+            for &j in new_idx {
+                if !used_new[j] {
+                    copies.entry(new_rows[j].key()).or_default().push_back(j);
                 }
             }
-            for i in old_idx {
-                if !used_old.contains(&i) {
-                    bypass_old.insert(i);
+            for &i in old_idx {
+                if !used_old[i] {
+                    if let Some(j) = copies
+                        .get_mut(&old_rows[i].key())
+                        .and_then(VecDeque::pop_front)
+                    {
+                        used_new[j] = true;
+                    } else {
+                        // A changed ambiguous copy cannot become a guessed pair.
+                        bypass_old.push(old_rows[i].row);
+                    }
+                    used_old[i] = true;
                 }
             }
-            for j in new_idx {
-                if !used_new.contains(&j) {
-                    bypass_new.insert(j);
-                }
-            }
-        }
-    }
-
-    let free_old: Vec<usize> = (0..old_rows.len())
-        .filter(|i| !used_old.contains(i) && !bypass_old.contains(i))
-        .collect();
-    let free_new: Vec<usize> = (0..new_rows.len())
-        .filter(|i| !used_new.contains(i) && !bypass_new.contains(i))
-        .collect();
-    let mut old_by_text: HashMap<String, Vec<usize>> = HashMap::new();
-    for i in &free_old {
-        old_by_text
-            .entry(normalize_equation(&old_rows[*i].text))
-            .or_default()
-            .push(*i);
-    }
-    let mut new_by_text: HashMap<String, Vec<usize>> = HashMap::new();
-    for j in &free_new {
-        new_by_text
-            .entry(normalize_equation(&new_rows[*j].text))
-            .or_default()
-            .push(*j);
-    }
-    let text_keys: HashSet<String> = old_by_text
-        .keys()
-        .cloned()
-        .chain(new_by_text.keys().cloned())
-        .collect();
-    for key in text_keys {
-        let olds = old_by_text.get(&key).cloned().unwrap_or_default();
-        let news = new_by_text.get(&key).cloned().unwrap_or_default();
-        let mut taken = HashSet::new();
-        for i in olds {
-            if let Some(j) = news
-                .iter()
-                .copied()
-                .find(|j| !taken.contains(j) && names_compatible(&old_rows[i], &new_rows[*j]))
-            {
-                taken.insert(j);
-                used_old.insert(i);
-                used_new.insert(j);
-                if old_rows[i].tags != new_rows[j].tags {
-                    changes.push(equation_change(
-                        &old_rows[i],
-                        &new_rows[j],
-                        domain,
-                        dimension,
-                    ));
+            for &j in new_idx {
+                if !used_new[j] {
+                    bypass_new.push(new_rows[j].row);
+                    used_new[j] = true;
                 }
             }
         }
     }
 
-    let left_old: Vec<EquationRow> = (0..old_rows.len())
-        .filter(|i| !used_old.contains(i) && !bypass_old.contains(i))
-        .map(|i| old_rows[i].clone())
+    // Remaining named rows have no matching name on the opposite side.
+    // An unnamed row can consume any next row of the same body, a named one
+    // only the next unnamed row. Both queues preserve the original order.
+    let mut by_body: HashMap<&str, [VecDeque<usize>; 2]> = HashMap::new();
+    for (j, item) in new_rows.iter().enumerate() {
+        if used_new[j] {
+            continue;
+        }
+        let queues = by_body.entry(item.body).or_default();
+        queues[0].push_back(j);
+        if item.row.name.is_empty() {
+            queues[1].push_back(j);
+        }
+    }
+    for (i, item) in old_rows.iter().enumerate() {
+        if used_old[i] {
+            continue;
+        }
+        let Some(queues) = by_body.get_mut(item.body) else {
+            continue;
+        };
+        let queue = &mut queues[usize::from(!item.row.name.is_empty())];
+        while let Some(j) = queue.pop_front() {
+            if used_new[j] {
+                continue;
+            }
+            used_old[i] = true;
+            used_new[j] = true;
+            if item.row.tags != new_rows[j].row.tags {
+                changes.push(equation_change(
+                    item.row,
+                    new_rows[j].row,
+                    domain,
+                    dimension,
+                ));
+            }
+            break;
+        }
+    }
+    let left_old = old_rows
+        .iter()
+        .zip(used_old)
+        .filter_map(|(item, used)| (!used).then_some(item))
         .collect();
-    let left_new: Vec<EquationRow> = (0..new_rows.len())
-        .filter(|i| !used_new.contains(i) && !bypass_new.contains(i))
-        .map(|i| new_rows[i].clone())
+    let left_new = new_rows
+        .iter()
+        .zip(used_new)
+        .filter_map(|(item, used)| (!used).then_some(item))
         .collect();
     let (near, left_old, left_new) = pair_changed(left_old, left_new, domain, dimension);
     changes.extend(near);
     changes.sort_by_key(|change| (change.index_old, change.index_new));
 
-    let mut removed_rows = left_old;
-    removed_rows.extend(bypass_old.iter().map(|i| old_rows[*i].clone()));
-    let mut added_rows = left_new;
-    added_rows.extend(bypass_new.iter().map(|i| new_rows[*i].clone()));
-
-    let mut removed: Vec<IndexedEquation> = removed_rows
-        .iter()
+    let mut removed: Vec<_> = left_old
+        .into_iter()
+        .chain(bypass_old)
+        .map(|row| indexed_equation(row, domain, dimension))
+        .collect();
+    let mut added: Vec<_> = left_new
+        .into_iter()
+        .chain(bypass_new)
         .map(|row| indexed_equation(row, domain, dimension))
         .collect();
     removed.sort_by_key(|row| row.index);
-    let mut added: Vec<IndexedEquation> = added_rows
-        .iter()
-        .map(|row| indexed_equation(row, domain, dimension))
-        .collect();
     added.sort_by_key(|row| row.index);
 
-    let unmatched = unmatched_same_name(old_rows, new_rows, &removed, &added, dimension);
+    let mut unmatched = BTreeMap::new();
+    for (append, rows) in [(false, &removed), (true, &added)] {
+        for row in rows {
+            let Some(name) = row.name.as_deref() else {
+                continue;
+            };
+            if names[name].iter().any(Vec::is_empty) {
+                continue;
+            }
+            let group = unmatched.entry(name).or_insert_with(|| UnmatchedSameName {
+                name: name.into(),
+                dimension: dimension.map(str::to_owned),
+                removed: Vec::new(),
+                added: Vec::new(),
+            });
+            if append {
+                group.added.push(row.clone());
+            } else {
+                group.removed.push(row.clone());
+            }
+        }
+    }
+    let unmatched = unmatched.into_values().collect();
     (added, removed, changes, unmatched)
 }
-
-fn unmatched_same_name(
-    old_rows: &[EquationRow],
-    new_rows: &[EquationRow],
-    removed: &[IndexedEquation],
-    added: &[IndexedEquation],
-    dimension: Option<&str>,
-) -> Vec<UnmatchedSameName> {
-    let old_counts = name_counts(old_rows);
-    let new_counts = name_counts(new_rows);
-    let mut names: Vec<&str> = old_counts
-        .keys()
-        .copied()
-        .filter(|name| new_counts.contains_key(name))
-        .collect();
-    names.sort_unstable();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let removed: Vec<IndexedEquation> = removed
-                .iter()
-                .filter(|row| row.name.as_deref() == Some(name))
-                .cloned()
-                .collect();
-            let added: Vec<IndexedEquation> = added
-                .iter()
-                .filter(|row| row.name.as_deref() == Some(name))
-                .cloned()
-                .collect();
-            if removed.is_empty() && added.is_empty() {
-                None
-            } else {
-                Some(UnmatchedSameName {
-                    name: name.to_string(),
-                    dimension: dimension.map(str::to_string),
-                    removed,
-                    added,
-                })
-            }
-        })
-        .collect()
-}
-
-struct PairingRow<'a> {
-    row: &'a EquationRow,
-    body: &'a str,
-}
-
-fn pair_changed(
-    removed: Vec<EquationRow>,
-    added: Vec<EquationRow>,
+fn pair_changed<'a>(
+    removed: Vec<&PairingRow<'a>>,
+    added: Vec<&PairingRow<'a>>,
     domain: &str,
     dimension: Option<&str>,
-) -> (Vec<EquationChange>, Vec<EquationRow>, Vec<EquationRow>) {
+) -> (
+    Vec<EquationChange>,
+    Vec<&'a EquationRow>,
+    Vec<&'a EquationRow>,
+) {
     if removed.is_empty() || added.is_empty() {
-        return (Vec::new(), removed, added);
+        return (
+            Vec::new(),
+            removed.iter().map(|item| item.row).collect(),
+            added.iter().map(|item| item.row).collect(),
+        );
     }
-    let old: Vec<_> = removed
-        .iter()
-        .map(|r| normalize_equation(&r.text))
-        .collect();
-    let new: Vec<_> = added.iter().map(|r| normalize_equation(&r.text)).collect();
-    let left: Vec<_> = removed
-        .iter()
-        .zip(&old)
-        .map(|(row, body)| PairingRow { row, body })
-        .collect();
-    let right: Vec<_> = added
-        .iter()
-        .zip(&new)
-        .map(|(row, body)| PairingRow { row, body })
-        .collect();
-    let mut used_r = HashSet::new();
-    let mut used_a = HashSet::new();
+    let mut used_r = vec![false; removed.len()];
+    let mut used_a = vec![false; added.len()];
     let mut changes = Vec::new();
-    let left: Vec<_> = left.iter().collect();
-    let right: Vec<_> = right.iter().collect();
-    for (i, j) in near_equations::matches(&left, &right) {
-        used_r.insert(i);
-        used_a.insert(j);
-        changes.push(equation_change(&removed[i], &added[j], domain, dimension));
+    for (i, j) in near_equations::matches(&removed, &added) {
+        used_r[i] = true;
+        used_a[j] = true;
+        changes.push(equation_change(
+            removed[i].row,
+            added[j].row,
+            domain,
+            dimension,
+        ));
     }
     changes.sort_by_key(|c| (c.index_old, c.index_new));
-    let leftover_removed: Vec<EquationRow> = removed
+    let leftover_removed: Vec<&'a EquationRow> = removed
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| !used_r.contains(i))
-        .map(|(_, e)| e)
+        .filter(|(i, _)| !used_r[*i])
+        .map(|(_, e)| e.row)
         .collect();
-    let leftover_added: Vec<EquationRow> = added
+    let leftover_added: Vec<&'a EquationRow> = added
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| !used_a.contains(i))
-        .map(|(_, e)| e)
+        .filter(|(i, _)| !used_a[*i])
+        .map(|(_, e)| e.row)
         .collect();
     (changes, leftover_removed, leftover_added)
 }
-
 fn push_equation_sections(
     lines: &mut Vec<String>,
     heading: &str,
@@ -2901,6 +2978,179 @@ mod tests {
     use super::*;
     use crate::engine::language::parser::parse;
 
+    #[test]
+    fn changed_symbols_select_their_own_written_rows_in_one_pass_per_side() {
+        // Both provenance and typed details must use the matching name
+        // and execution, even when an editable copy reorders its records.
+        for count in [1, 9, 67] {
+            let rows = |kind: &str| {
+                (0..count)
+                    .map(|n| format!("{kind} x{n};\n"))
+                    .collect::<String>()
+            };
+            for reverse in [false, true] {
+                let old = parse(&rows("var"));
+                let mut new = parse(&rows("parameters"));
+                if reverse {
+                    new.written_declarations.reverse();
+                }
+                WRITTEN_ROWS.set(0);
+                let diff = compare_models(&old, &new);
+                let inspected = WRITTEN_ROWS.get();
+                assert_eq!(diff.symbols_changed.len(), count);
+                for (index, change) in diff.symbols_changed.iter().enumerate() {
+                    let expected = change.name[1..].parse::<usize>().unwrap();
+                    let row = diff
+                        .semantic
+                        .rows
+                        .iter()
+                        .find(|row| row.pointer == format!("/symbols_changed/{index}"))
+                        .unwrap();
+                    for side in [&row.before, &row.after] {
+                        let proof = side.as_ref().unwrap().provenance.as_ref().unwrap();
+                        assert_eq!(proof.statement_id, Some(expected), "{index} {reverse}");
+                    }
+                    assert!(
+                        row.fields
+                            .iter()
+                            .any(|f| f.name == "written_kind" && f.changed)
+                    );
+                }
+                assert!(
+                    inspected <= old.written_declarations.len() + new.written_declarations.len(),
+                    "{inspected} declaration rows inspected for {count} changes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn type_changes_count_each_variable_only_in_its_final_dimension() {
+        use crate::engine::language::model::FINAL_TYPE_EVENT_VISITS;
+        // Rechecking type events per list and dimension was quadratic.
+        // A round trip through parameters removes the written dimension.
+        for count in [1, 4, 37] {
+            let dims: Vec<_> = (0..count).map(|i| format!("h{i}")).collect();
+            let mut source = format!("heterogeneity_dimension {}; var y; ", dims.join(","));
+            for d in dims.iter().rev() {
+                source.push_str(&format!("var(heterogeneity={d}) x{d} z{d}; "));
+            }
+            source.push_str("change_type(parameters) xh0; change_type(var) xh0;");
+            let model = crate::parse(&source);
+            FINAL_TYPE_EVENT_VISITS.set(0);
+            let (_, counts) = SymbolTable::collect(&model);
+            let visits = FINAL_TYPE_EVENT_VISITS.get();
+            assert_eq!(counts.n_endogenous, 2);
+            assert_eq!(counts.heterogeneity_dimensions.len(), count);
+            for (i, dimension) in counts.heterogeneity_dimensions.iter().enumerate() {
+                assert_eq!(dimension.dimension, dims[i]);
+                assert_eq!(dimension.n_endogenous, if i == 0 { 1 } else { 2 });
+            }
+            assert!(
+                visits <= model.symbol_type_events.len(),
+                "{visits} event visits for {count} dimensions"
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_keeps_each_names_memberships_on_edited_models() {
+        // Without an event, a public model can have the same spelling
+        // on several lists. Its primary kind must not hide another list.
+        for count in [1, 3, 16] {
+            let mut names: Vec<_> = (0..count).map(|n| format!("x{n}")).collect();
+            let vars = names.join(" ");
+            let mut left = parse(&format!("var {vars};"));
+            left.symbol_type_events.clear();
+            left.parameters = left.endogenous.clone();
+            names.reverse();
+            let mut right = parse(&format!("varexo {}; var {vars};", names.join(" ")));
+            right.symbol_type_events.clear();
+            NAME_COPIES.set(0);
+            let diff = compare_models(&left, &right);
+            names.sort();
+            assert_eq!(diff.common_endogenous, names);
+            assert_eq!(diff.added_exogenous, names);
+            assert_eq!(diff.removed_parameters, names);
+            assert!(diff.symbols_changed.is_empty());
+            assert_eq!(
+                NAME_COPIES.get(),
+                3 * count,
+                "one spelling per returned group"
+            );
+        }
+    }
+
+    #[test]
+    fn change_rows_share_the_same_final_symbol_table() {
+        // A sorted name is global to its side. Reindexing per change family
+        // wasted work and risks using a different declaration for a row.
+        for count in [1, 7, 80] {
+            let names: Vec<_> = (0..count).map(|i| format!("x{i}")).collect();
+            for change in ["same", "reorder", "rename", "retype"] {
+                let left = parse(&format!("var {}; parameters p;", names.join(" ")));
+                let mut after = names.clone();
+                let last = after.pop().unwrap();
+                let mut params = vec!["p".to_string()];
+                match change {
+                    "rename" => after.push("other".to_owned()),
+                    "retype" => params.push(last.clone()),
+                    "reorder" => after.insert(0, last.clone()),
+                    _ => after.push(last.clone()),
+                }
+                let vars = if after.is_empty() {
+                    String::new()
+                } else {
+                    format!("var {};", after.join(" "))
+                };
+                let right = parse(&format!("{vars} parameters {};", params.join(" ")));
+                SYMBOL_SIDES.set(0);
+                SYMBOL_TABLES.set(0);
+                let diff = compare_models(&left, &right);
+                assert_eq!(
+                    diff.added_endogenous,
+                    if change == "rename" {
+                        vec!["other"]
+                    } else {
+                        vec![]
+                    },
+                    "{count}: {change}"
+                );
+                let removed = matches!(change, "rename" | "retype");
+                assert_eq!(
+                    diff.removed_endogenous,
+                    if removed { vec![last.as_str()] } else { vec![] },
+                    "{count}: {change}"
+                );
+                assert_eq!(
+                    diff.symbols_changed.len(),
+                    usize::from(change == "retype"),
+                    "{count}: {change}"
+                );
+                if change == "retype" {
+                    let row = &diff.symbols_changed[0];
+                    assert_eq!(row.name, last);
+                    assert_eq!(row.before.kind, "var");
+                    assert_eq!(row.after.kind, "parameters");
+                    assert!(
+                        diff.semantic
+                            .rows
+                            .iter()
+                            .any(|r| r.name == last && r.pointer == "/symbols_changed/0")
+                    );
+                }
+                assert_eq!(SYMBOL_TABLES.get(), 2, "{count}: {change}");
+                // Equal labels and types used to allocate both presentation
+                // records for every common name on each comparison.
+                assert_eq!(
+                    SYMBOL_SIDES.get(),
+                    2 * diff.symbols_changed.len(),
+                    "{count}: {change}"
+                );
+            }
+        }
+    }
+
     const MODEL_A: &str = r#"
 var c k;
 varexo e;
@@ -2941,6 +3191,38 @@ end;
             }
         }
         walk(v)
+    }
+
+    #[test]
+    fn comparison_projects_each_sides_equations_once_including_local_references() {
+        // Pairing, timing and local references used to rebuild all rows for
+        // each projection, including on sides with no affected references.
+        use crate::engine::analysis::equations::EQUATION_FACT_BUILDS;
+        for size in [1, 7, 80] {
+            let make = |value| {
+                let mut text = format!("var y; model; #offset={value};");
+                for i in 0..size {
+                    text.push_str(&format!("[name='rule{i}'] y=offset+{i};"));
+                }
+                text.push_str("end;");
+                parse(&text)
+            };
+            let before = make(1);
+            for value in [1, 2] {
+                let after = make(value);
+                EQUATION_FACT_BUILDS.set(0);
+                let diff = compare_models(&before, &after);
+                assert_eq!(diff.input_counts.0.n_equations, size);
+                assert_eq!(diff.input_counts.1.n_equations, size);
+                assert!(diff.changed_equations.is_empty());
+                assert_eq!(diff.semantic.references.is_empty(), value == 1);
+                assert_eq!(
+                    EQUATION_FACT_BUILDS.get(),
+                    2,
+                    "{size} equations, local={value}"
+                );
+            }
+        }
     }
 
     #[test]

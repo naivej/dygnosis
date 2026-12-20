@@ -1,6 +1,7 @@
 //! Thin diagnostics. The pinned official Dynare preprocessor is the ground
 //! truth for language refusals and warnings before MATLAB or Octave.
 
+mod calibration;
 pub mod check_clash;
 pub mod check_context;
 pub mod check_d_block;
@@ -59,7 +60,7 @@ pub enum Severity {
     Hint = 4,
 }
 
-/// Suggested edit stored on a diagnostic (slice 07). Slice 20 applies it.
+/// Suggested edit in scalar line and column coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextEdit {
     pub start_line: u32,
@@ -67,6 +68,47 @@ pub struct TextEdit {
     pub end_line: u32,
     pub end_char: u32,
     pub new_text: String,
+}
+
+impl TextEdit {
+    /// Diagnostic producers see normalized LF. Keep inserted lines in the
+    /// local style, using the preceding break on an unterminated final line.
+    /// Explicit edits supplied to apply_fix are always taken literally.
+    pub(crate) fn adapt_stored_breaks(&mut self, index: &LineIndex, text: &str) {
+        if !self.new_text.contains('\n') || self.new_text.contains('\r') {
+            return;
+        }
+        let Some(end) = index
+            .line_start(self.start_line.saturating_add(1))
+            .or_else(|| index.line_start(self.start_line))
+        else {
+            return;
+        };
+        let before = &text[..end];
+        let newline = if before.ends_with("\r\n") {
+            "\r\n"
+        } else if before.ends_with('\r') {
+            "\r"
+        } else {
+            return;
+        };
+        self.new_text = self.new_text.replace('\n', newline);
+    }
+
+    pub(crate) fn span_in(&self, index: &LineIndex, text: &str) -> Option<Span> {
+        if !index.has_line(self.start_line) {
+            return None;
+        }
+        let at = |line, character| {
+            index.offset(
+                text,
+                crate::engine::language::span::Position { line, character },
+            )
+        };
+        let start = at(self.start_line, self.start_char);
+        let end = at(self.end_line, self.end_char);
+        (start <= end).then_some(Span { start, end })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,7 +246,58 @@ fn analyze_positions(model: &Model) -> Vec<Diagnostic> {
     if let Some(analysis) = &model.invocation_analysis {
         return analysis.diagnostics.as_ref().clone();
     }
-    analyze_positions_impl(model, None)
+    if !model.local_diagnostics.is_enabled() || model.analysis_context.is_some() {
+        return analyze_positions_impl(model, None);
+    }
+    // Keep the unprojected result only. Workspace checks, written origins,
+    // fixes and revision-bound writing notes still run on each fresh input.
+    Arc::unwrap_or_clone(model.local_diagnostics.get_or_compute_if(
+        || analyze_positions_impl(model, None),
+        small_local_diagnostics,
+    ))
+}
+
+/// Only equation text, equation operands and unchanged command flags may
+/// contribute. A transfer can change the value of a top-level parameter.
+fn equation_check(
+    model: &Model,
+    clean: &std::sync::OnceLock<()>,
+    check: impl FnOnce() -> Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    if clean.get().is_some() {
+        return Vec::new();
+    }
+    let rows = check();
+    if rows.is_empty()
+        && model.local_diagnostics.is_enabled()
+        && !crate::engine::control::cancelled()
+    {
+        let _ = clean.set(());
+    }
+    rows
+}
+
+const MAX_POSITION_BYTES: usize = 64 * 1024;
+
+pub(crate) fn small_local_diagnostics(rows: &Vec<Diagnostic>) -> bool {
+    let mut bytes = rows.capacity() * size_of::<Diagnostic>();
+    bytes <= MAX_POSITION_BYTES
+        && rows.iter().all(|row| {
+            if row.fix.is_some() || row.related.capacity() != 0 {
+                return false;
+            }
+            bytes += row.code.capacity()
+                + row.message.capacity()
+                + row.tags.capacity() * size_of::<i32>()
+                + row.model_dimension.as_ref().map_or(0, String::capacity);
+            if let Some(writing) = &row.writing {
+                let (WritingRows::Equations(ids) | WritingRows::Declarations(ids)) = &writing.rows;
+                bytes += writing.root.capacity()
+                    + writing.input_revision.capacity()
+                    + (ids.capacity() + writing.statement_ids.capacity()) * size_of::<usize>();
+            }
+            bytes <= MAX_POSITION_BYTES
+        })
 }
 
 /// Invocation selectors run after Parse and Check, before Transform.
@@ -215,10 +308,17 @@ pub(crate) fn before_equation_selection<'a>(
     analyze_positions_impl(model, Some(usage))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static POSITION_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn analyze_positions_impl<'a>(
     model: &'a Model,
     shared_usage: Option<&std::cell::OnceCell<usage::Usage<'a>>>,
 ) -> Vec<Diagnostic> {
+    #[cfg(test)]
+    POSITION_ANALYSES.update(|n| n + 1);
     let before_selection = shared_usage.is_some();
     // Macro processing runs before the .mod parser. A failed definition may
     // otherwise turn its later interpolation into a spurious equation error.
@@ -285,7 +385,8 @@ fn analyze_positions_impl<'a>(
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
-    let shape_diags = crate::engine::diagnostics::diag_shape::check_shape(model);
+    let calibration = calibration::Calibration::new(model);
+    let shape_diags = diag_shape::check_shape(model, &calibration);
     let shape_syntax: Vec<Diagnostic> = shape_diags
         .iter()
         .filter(|d| d.code == "E001")
@@ -355,7 +456,14 @@ fn analyze_positions_impl<'a>(
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
-    let equation_parse = crate::engine::diagnostics::check_e020::check_e020(model);
+    // The accepted-Parse gate already checks these equations in execution
+    // order. Keep the independent path for blocked or oversized results.
+    let accepted =
+        (!path_parse_incomplete).then(|| crate::engine::analysis::named_callbacks::collect(model));
+    let equation_parse = accepted
+        .as_ref()
+        .and_then(|facts| facts.equation_diagnostics.clone())
+        .unwrap_or_else(|| check_e020::check_e020(model));
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
@@ -386,7 +494,7 @@ fn analyze_positions_impl<'a>(
     let surgery_parse = crate::engine::diagnostics::check_d_surgery::check_d_surgery(model);
     // Parse-stage ownership lives with the refusal receipt producers. Check
     // and Transform diagnostics cannot terminate the accepted Parse prefix.
-    let parse_refused = path_parse_incomplete || parse_preflight::first_refusal(model).is_some();
+    let parse_refused = accepted.is_none_or(|facts| facts.refusal.is_some());
     let mut out = Vec::new();
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -418,9 +526,12 @@ fn analyze_positions_impl<'a>(
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
+    let local_usage = std::cell::OnceCell::new();
+    let usage = shared_usage.unwrap_or(&local_usage);
     out.extend(check_w010::check_w010_family_with_usage(
         model,
-        shared_usage.map(|usage| usage.get_or_init(|| usage::Usage::new(model))),
+        usage,
+        &calibration,
     ));
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -442,9 +553,7 @@ fn analyze_positions_impl<'a>(
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
-    out.extend(crate::engine::diagnostics::check_w120::check_w120_family(
-        model,
-    ));
+    out.extend(check_w120::check_family(model, &calibration));
     out.extend(steady_state_diags);
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -499,7 +608,7 @@ fn analyze_positions_impl<'a>(
         }
     }
     if !parse_refused {
-        out.extend(crate::engine::diagnostics::check_d_pac::check_check(model));
+        out.extend(check_d_pac::check_check_with_usage(model, usage));
     }
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -691,13 +800,18 @@ pub(crate) fn workspace_check(ws: &mut Workspace, abs_path: &str) -> WorkspaceCh
         );
         WorkspaceCheck::new(
             DiagnosticSet {
-                root: root_key(ws, abs_path),
+                root: ws.document_key(abs_path),
                 diagnostics: analyze(&model),
                 origins: Vec::new(),
             },
             None,
         )
     })
+}
+
+#[cfg(any(test, feature = "mcp-perf"))]
+thread_local! {
+    pub(crate) static ORIGIN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn check_in_workspace_with_origins_controlled(
@@ -707,13 +821,15 @@ pub(crate) fn check_in_workspace_with_origins_controlled(
 ) -> Result<DiagnosticSet, crate::engine::control::Cancelled> {
     ws.set_cancellation(Arc::clone(cancelled));
     crate::engine::control::run(Some(Arc::clone(cancelled)), || {
+        #[cfg(any(test, feature = "mcp-perf"))]
+        ORIGIN_CHECKS.with(|count| count.set(count.get() + 1));
         // No fallback parser should run after a stopped acquisition.
         try_workspace_check(ws, abs_path)
             .map(|check| check.set)
             .unwrap_or_else(|| {
                 if crate::engine::control::cancelled() {
                     return DiagnosticSet {
-                        root: root_key(ws, abs_path),
+                        root: ws.document_key(abs_path),
                         diagnostics: Vec::new(),
                         origins: Vec::new(),
                     };
@@ -727,7 +843,7 @@ pub(crate) fn check_in_workspace_with_origins_controlled(
                     ),
                 );
                 DiagnosticSet {
-                    root: root_key(ws, abs_path),
+                    root: ws.document_key(abs_path),
                     diagnostics: analyze(&model),
                     origins: Vec::new(),
                 }
@@ -743,7 +859,7 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
         ));
         return Some(WorkspaceCheck::new(
             DiagnosticSet {
-                root: root_key(ws, abs_path),
+                root: ws.document_key(abs_path),
                 diagnostics: vec![Diagnostic::new(span, Severity::Error, code, message)],
                 origins: vec![Some(DiagnosticOrigin { file, text, span })],
             },
@@ -776,7 +892,7 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
         );
         return Some(WorkspaceCheck::new(
             DiagnosticSet {
-                root: root_key(ws, abs_path),
+                root: ws.document_key(abs_path),
                 diagnostics,
                 origins: vec![Some(DiagnosticOrigin {
                     file: site.file,
@@ -787,7 +903,7 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
             Some(0),
         ));
     }
-    let model = ws.get_effective_model(abs_path)?.clone();
+    let model = ws.effective_model_snapshot(abs_path)?;
     let mut diags = analyze_positions(&model);
     let records = ws.include_records(abs_path).cloned().unwrap_or_default();
     // Missing includes own the status even when splicing removed the directive
@@ -815,7 +931,7 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
             .collect();
         return Some(WorkspaceCheck::new(
             DiagnosticSet {
-                root: root_key(ws, abs_path),
+                root: ws.document_key(abs_path),
                 diagnostics: diags,
                 origins,
             },
@@ -886,7 +1002,7 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
             ))
         },
     );
-    let root = root_key(ws, abs_path);
+    let root = ws.document_key(abs_path);
     for context in diags
         .iter_mut()
         .filter_map(|diagnostic| diagnostic.writing.as_mut())
@@ -932,12 +1048,36 @@ fn try_workspace_check(ws: &mut Workspace, abs_path: &str) -> Option<WorkspaceCh
             diagnostic.span = origin.span;
         }
     }
-    if !records.resolved.is_empty() {
-        for (diag, origin) in diags.iter_mut().zip(&origins) {
-            let Some(fix) = diag.fix.take() else { continue };
-            diag.fix = origin
-                .as_ref()
-                .and_then(|owner| remap_stored_fix(ws, abs_path, &model.source, &fix, owner));
+    let spliced = !records.resolved.is_empty();
+    let effective = std::cell::OnceCell::new();
+    let mut written = HashMap::new();
+    for (diag, origin) in diags.iter_mut().zip(&origins) {
+        let Some(fix) = &diag.fix else { continue };
+        if !spliced && !fix.new_text.contains('\n') {
+            continue;
+        }
+        let Some(owner) = origin else {
+            if spliced {
+                diag.fix = None;
+            }
+            continue;
+        };
+        let owner_index = written
+            .entry(owner.file.as_str())
+            .or_insert_with(|| ws.written_index(&owner.file, &owner.text));
+        if spliced {
+            diag.fix = remap_stored_fix(
+                ws,
+                abs_path,
+                &model.source,
+                effective.get_or_init(|| model.line_index()),
+                fix,
+                owner,
+                owner_index,
+            );
+        }
+        if let Some(fix) = &mut diag.fix {
+            fix.adapt_stored_breaks(owner_index, &owner.text);
         }
     }
     Some(WorkspaceCheck::new(
@@ -1030,27 +1170,12 @@ fn remap_stored_fix(
     ws: &mut Workspace,
     root: &str,
     effective: &str,
+    effective_index: &LineIndex,
     fix: &TextEdit,
     owner: &DiagnosticOrigin,
+    owner_index: &LineIndex,
 ) -> Option<TextEdit> {
-    let effective_index = LineIndex::new(effective);
-    let start = effective_index.offset(
-        effective,
-        crate::engine::language::span::Position {
-            line: fix.start_line,
-            character: fix.start_char,
-        },
-    );
-    let end = effective_index.offset(
-        effective,
-        crate::engine::language::span::Position {
-            line: fix.end_line,
-            character: fix.end_char,
-        },
-    );
-    if end < start {
-        return None;
-    }
+    let Span { start, end } = fix.span_in(effective_index, effective)?;
     let mapped = ws.map_effective_origin(root, Span { start, end: start });
     let (start_file, start_span) = match mapped {
         Some((file, span)) if file == owner.file => (file, span),
@@ -1096,7 +1221,6 @@ fn remap_stored_fix(
     if end_pos as usize > owner.text.len() {
         return None;
     }
-    let owner_index = LineIndex::new(&owner.text);
     let mapped_start = owner_index.position(&owner.text, start_span.start);
     let mapped_end = owner_index.position(&owner.text, end_pos);
     Some(TextEdit {
@@ -1108,18 +1232,275 @@ fn remap_stored_fix(
     })
 }
 
-fn root_key(ws: &Workspace, path: &str) -> String {
-    if ws.is_overlay_only() {
-        path.to_string()
-    } else {
-        crate::engine::workspace::include_resolver::normalize_uri(path)
-    }
-}
-
 #[cfg(test)]
 mod request_cancellation_tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn aborted_checks_and_public_model_clones_do_not_inherit_an_overlay_result() {
+        // A half check must never become the next edit's diagnostics. A
+        // caller can also directly mutate the public fields of an owned model.
+        let root = "check.mod";
+        let source = "var y; varexo e; model; y=e; end; stoch_simul(irf=1);";
+        let expected = analyze(&parse(source));
+        assert!(expected.iter().any(|d| d.code == "W060"));
+        for polls in [2, 4, 8, 16] {
+            let mut ws = Workspace::new();
+            ws.update_document(root, source);
+            let model = ws.get_model(root).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            crate::engine::control::cancel_after(&flag, polls);
+            assert_eq!(
+                analyze_controlled(model, &flag),
+                Err(crate::engine::control::Cancelled)
+            );
+            POSITION_ANALYSES.set(0);
+            assert_eq!(analyze(model), expected);
+            assert_eq!(POSITION_ANALYSES.get(), 1);
+            assert_eq!(analyze(model), expected);
+            assert_eq!(POSITION_ANALYSES.get(), 1);
+            let mut owned = model.clone();
+            owned.stoch_simul_requests.clear();
+            assert!(!analyze(&owned).iter().any(|d| d.code == "W060"));
+        }
+    }
+
+    #[test]
+    fn large_overlay_results_are_returned_without_keeping_an_extra_copy() {
+        // Never truncate diagnostic output to fit the reuse budget.
+        for count in [300, 512] {
+            let mut ws = Workspace::new();
+            let equations = (0..count)
+                .map(|i| format!("y=missing{i};\n"))
+                .collect::<String>();
+            let source = format!("var y; model;\n{equations}end;");
+            ws.update_document("large.mod", &source);
+            let model = ws.get_model("large.mod").unwrap();
+            let expected = analyze(&parse(&source));
+            assert!(std::mem::size_of_val(expected.as_slice()) > 64 * 1024);
+            POSITION_ANALYSES.set(0);
+            for n in 1..=2 {
+                assert_eq!(analyze(model), expected);
+                assert_eq!(POSITION_ANALYSES.get(), n);
+            }
+        }
+    }
+
+    #[test]
+    fn one_parameter_view_drives_usage_and_timing_after_type_changes() {
+        use crate::engine::language::model::PARAMETER_VIEWS;
+
+        // Rebuilding the final parameter list in each warning rescans the
+        // type events. The warnings must agree even when declarations swap.
+        for head in [
+            "var y p; parameters q unused;",
+            "var y q; parameters p unused; change_type(parameters) q; change_type(var) p;",
+        ] {
+            let text = format!("{head} model; y=q(-1)+p(-1); p=y; end; steady;");
+            let mut ws = Workspace::new();
+            ws.update_document("type.mod", text.clone());
+            for model in [&parse(&text), ws.get_model("type.mod").unwrap()] {
+                let request = calibration::Calibration::new(model);
+                PARAMETER_VIEWS.set(0);
+                let mut diagnostics = check_w010::check_w010_family_with_usage(
+                    model,
+                    &std::cell::OnceCell::new(),
+                    &request,
+                );
+                diagnostics.extend(check_w120::check_family(model, &request));
+                for (code, expected) in [("W010", "q"), ("W022", "unused"), ("W121", "q(-1)")] {
+                    let ranges: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.code == code)
+                        .map(|d| &text[d.span.start as usize..d.span.end as usize])
+                        .collect();
+                    assert!(ranges.contains(&expected), "{text} {code} {ranges:?}");
+                    assert!(
+                        !ranges.iter().any(|s| s.starts_with('p')),
+                        "{text} {code} {ranges:?}"
+                    );
+                }
+                assert_eq!(PARAMETER_VIEWS.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_visibility_starts_at_the_first_possible_warning() {
+        use super::calibration::VISIBILITY_ROWS;
+
+        // Checking a long clean prefix must not allocate an entry for every
+        // name. A good value after a bad one can still hide it before a run.
+        for n in [1, 17, 257] {
+            let prefix = "p=1;".repeat(n);
+            for (value, expected) in [
+                ("2", None),
+                ("missing", Some("W011")),
+                ("-iNF", Some("W122")),
+                ("NaN", Some("W122")),
+            ] {
+                for (tail, visible) in [("", true), ("p=3;", false), ("steady; p=3;", true)] {
+                    let source = format!(
+                        "var y; parameters p; {prefix} p={value}; {tail} model; y=p; end; steady;"
+                    );
+                    let model = parse(&source);
+                    VISIBILITY_ROWS.set(0);
+                    let mut rows = check_w010::check_w011(&model);
+                    rows.extend(check_w120::check_w122(&model));
+                    let codes: Vec<_> = rows.iter().map(|row| row.code.as_str()).collect();
+                    assert_eq!(codes, expected.filter(|_| visible).as_slice(), "{source}");
+                    assert!(
+                        VISIBILITY_ROWS.get() <= 2,
+                        "{} visibility rows for {source}",
+                        VISIBILITY_ROWS.get()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_edits_retain_only_matching_commands_and_clean_parameter_timing() {
+        use super::calibration::COMMAND_WALKS;
+        use super::check_w120::PARAMETER_TIMING_WALKS;
+
+        // Digits cannot change command positions or parameter timing.
+        // A renamed command or a lagged parameter must remain visible.
+        for nl in ["\n", "\r", "\r\n"] {
+            let mut ws = Workspace::new();
+            for (digit, rhs, run, walks) in [
+                (1, "p", "stoch_simul", (1, 1)),
+                (2, "p", "stoch_simul", (0, 0)),
+                (2, "p", "steady", (1, 1)),
+                (3, "p", "steady", (0, 0)),
+                (3, "p(-1)", "steady", (1, 1)),
+                (4, "p(-1)", "steady", (0, 1)),
+                (4, "p", "Stoch_SIMUL", (1, 1)),
+            ] {
+                let text = format!(
+                    "parameters p; p={digit};{nl}var y; model; y={rhs}*y(-1); end;{nl}{run};"
+                );
+                let expected = analyze(&parse(&text));
+                ws.update_document("run.mod", text.clone());
+                COMMAND_WALKS.set(0);
+                PARAMETER_TIMING_WALKS.set(0);
+                let actual = analyze(ws.get_effective_model("run.mod").unwrap());
+                assert_eq!(actual, expected, "{text:?}");
+                assert_eq!(
+                    actual.iter().any(|d| d.code == "W120"),
+                    run != "steady",
+                    "{text:?}"
+                );
+                assert_eq!(
+                    actual.iter().any(|d| d.code == "W121"),
+                    rhs != "p",
+                    "{text:?}"
+                );
+                assert_eq!(
+                    (COMMAND_WALKS.get(), PARAMETER_TIMING_WALKS.get()),
+                    walks,
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_retries_use_complete_current_command_and_timing_facts() {
+        use crate::engine::control::within_checks;
+
+        // Neither a scan cancelled before the last hit nor an editable
+        // copy can authorize reuse on the next independent request.
+        let text = format!(
+            "parameters p; p=1; var y; model;\n{}y=p(-1); end; stoch_simul; other_simul;",
+            "y=p;\n".repeat(512)
+        );
+        for polls in [1, 3, 9] {
+            let mut ws = Workspace::new();
+            ws.update_document("run.mod", text.clone());
+            let model = ws.get_model("run.mod").unwrap();
+            assert!(within_checks(polls, || check_w120::check_w120(model)).is_err());
+            assert!(within_checks(polls, || check_w120::check_w121(model)).is_err());
+            assert!(
+                check_w120::check_w120(model)
+                    .iter()
+                    .any(|d| d.code == "W120")
+            );
+            assert!(
+                check_w120::check_w121(model)
+                    .iter()
+                    .any(|d| d.code == "W121")
+            );
+            let mut editable = model.clone();
+            editable.source = text.replace("stoch_simul; other_simul", "other_simul; stoch_simul");
+            let rows = check_w120::check_w120(&editable);
+            assert_eq!(
+                rows[0].span.start as usize,
+                text.find("other_simul").unwrap()
+            );
+        }
+
+        // Large run lists must be complete but die with the request.
+        for n in [1023, 1024, 1025] {
+            let mut ws = Workspace::new();
+            ws.update_document("run.mod", format!("{}estimation;", "steady;".repeat(n - 1)));
+            let model = ws.get_model("run.mod").unwrap();
+            calibration::COMMAND_WALKS.set(0);
+            for _ in 0..2 {
+                assert!(
+                    check_w120::check_w120(model)
+                        .iter()
+                        .any(|d| d.code == "W120")
+                );
+            }
+            assert_eq!(
+                calibration::COMMAND_WALKS.get(),
+                if n > 1024 { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_equation_checks_cannot_authorize_an_empty_retry() {
+        use crate::engine::control::within_checks;
+
+        // Both walks return empty on cancellation, even after a hit.
+        // An independent retry still has to diagnose the original input.
+        let text = format!("var y; model(linear);\n{}end;", "y=log(y);\n".repeat(40));
+        for polls in [1, 3, 9, 31] {
+            let mut ws = Workspace::new();
+            ws.update_document("check.mod", text.clone());
+            let model = ws.get_model("check.mod").unwrap();
+            assert!(
+                within_checks(polls, || diag_shape::check_shape(
+                    model,
+                    &calibration::Calibration::new(model)
+                ))
+                .is_err()
+            );
+            assert!(within_checks(polls, || check_w130::check_w130(model)).is_err());
+            let rows = analyze(model);
+            assert!(rows.iter().any(|row| row.code == "W054"));
+            assert!(rows.iter().any(|row| row.code == "W140"));
+        }
+
+        // An editable copy can change both premises independently.
+        let mut ws = Workspace::new();
+        ws.update_document("check.mod", "var y; model; y=log(y); end;");
+        let model = ws.get_model("check.mod").unwrap();
+        assert!(
+            !analyze(model)
+                .iter()
+                .any(|d| matches!(d.code.as_str(), "W140" | "W054"))
+        );
+        let mut editable = model.clone();
+        editable.equations.push(editable.equations[0].clone());
+        editable.is_linear = true;
+        let rows = analyze(&editable);
+        assert!(rows.iter().any(|row| row.code == "W054"));
+        assert!(rows.iter().any(|row| row.code == "W140"));
+    }
 
     #[test]
     fn cancellation_exits_a_name_family_and_restores_the_default_scope() {

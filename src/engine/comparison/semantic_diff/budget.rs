@@ -47,11 +47,23 @@ fn charge(used: &mut usize, before: usize, after: usize, limit: usize) -> Availa
 }
 
 fn json_bytes<T: serde::Serialize>(value: &T) -> usize {
-    serde_json::to_vec(value)
-        .map(|value| value.len())
+    // Count the serializer's actual escaped bytes without materializing a
+    // JSON buffer for each row, hunk, reference or display-only projection.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Count(0);
+    serde_json::to_writer(&mut size, value)
+        .map(|_| size.0)
         .unwrap_or(usize::MAX)
 }
-
 fn detail_bytes(diff: &ModelDiff) -> usize {
     diff.semantic
         .rows
@@ -219,9 +231,12 @@ pub fn enforce_output_budget(diff: &mut ModelDiff) {
             "semantic_diff",
         ));
     }
-    repair_reference_links(diff);
-    // Link/limit repair changes row JSON sizes. Enforce the byte cap after it.
-    let mut final_bytes = detail_bytes(diff);
+    // Recount only when repair changes a serialized pointer, row or limit.
+    let mut final_bytes = if repair_reference_links(diff) {
+        detail_bytes(diff)
+    } else {
+        bytes
+    };
     let mut additional_rows = 0;
     while final_bytes > limit && !diff.semantic.rows.is_empty() {
         let row = diff.semantic.rows.pop().expect("nonempty");
@@ -241,7 +256,9 @@ pub fn enforce_output_budget(diff: &mut ModelDiff) {
         // References to a condition-only equation cannot outlive its optional
         // semantic row. Removing each reference frees more bytes than its
         // row-link omission notice requires.
-        repair_reference_links(diff);
+        if repair_reference_links(diff) {
+            final_bytes = detail_bytes(diff);
+        }
     }
     if diff
         .source_changes
@@ -253,7 +270,7 @@ pub fn enforce_output_budget(diff: &mut ModelDiff) {
         diff.source_changes.availability = Availability::Partial;
         diff.coverage.availability = Availability::Partial;
     }
-    restore_display_runs(diff, display, limit);
+    restore_display_runs(diff, display, limit.saturating_sub(final_bytes));
 }
 
 struct DisplayRuns {
@@ -285,13 +302,8 @@ fn take_display_runs(rows: &mut [SemanticRow]) -> Vec<DisplayRuns> {
     display
 }
 
-fn restore_display_runs(diff: &mut ModelDiff, display: Vec<DisplayRuns>, limit: usize) {
-    if display.is_empty() {
-        return;
-    }
-    // Reference repair can grow rows. Admit display data after the exact
-    // detail and its repaired links have settled.
-    let mut remaining = limit.saturating_sub(detail_bytes(diff));
+fn restore_display_runs(diff: &mut ModelDiff, display: Vec<DisplayRuns>, mut remaining: usize) {
+    // Repaired links and their explanations take precedence over display data.
     for display in display {
         let Some(detail) = diff
             .semantic
@@ -319,7 +331,13 @@ fn restore_display_runs(diff: &mut ModelDiff, display: Vec<DisplayRuns>, limit: 
     }
 }
 
-fn repair_reference_links(diff: &mut ModelDiff) {
+fn repair_reference_links(diff: &mut ModelDiff) -> bool {
+    if diff.semantic.references.is_empty()
+        && diff.semantic.rows.iter().all(|r| r.references.is_empty())
+    {
+        return false;
+    }
+    let mut changed = false;
     let retained_rows: HashSet<_> = diff
         .semantic
         .rows
@@ -333,6 +351,7 @@ fn repair_reference_links(diff: &mut ModelDiff) {
     });
     let omitted = old_count - diff.semantic.references.len();
     if omitted > 0 {
+        changed = true;
         diff.semantic.availability = Availability::Partial;
         diff.coverage.availability = Availability::Partial;
         for limits in [&mut diff.semantic.limits, &mut diff.coverage.limits] {
@@ -351,23 +370,33 @@ fn repair_reference_links(diff: &mut ModelDiff) {
         .iter_mut()
         .enumerate()
         .map(|(index, reference)| {
-            let old_pointer = reference.pointer.clone();
-            reference.pointer = format!("/semantic/references/{index}");
-            (old_pointer, reference.pointer.clone())
+            let pointer = format!("/semantic/references/{index}");
+            changed |= pointer != reference.pointer;
+            let old = std::mem::replace(&mut reference.pointer, pointer);
+            (old, reference.pointer.clone())
         })
         .collect();
     for reference in &mut diff.semantic.references {
-        if let Some(pointer) = retained.get(&reference.equation_pointer) {
-            reference.equation_pointer = pointer.clone();
+        if let Some(pointer) = retained.get(&reference.equation_pointer)
+            && *pointer != reference.equation_pointer
+        {
+            changed = true;
+            reference.equation_pointer.clone_from(pointer);
         }
     }
     for row in &mut diff.semantic.rows {
         let old_count = row.references.len();
-        row.references = row
-            .references
-            .iter()
-            .filter_map(|pointer| retained.get(pointer).cloned())
-            .collect();
+        row.references.retain_mut(|pointer| {
+            let Some(current) = retained.get(pointer) else {
+                changed = true;
+                return false;
+            };
+            if current != pointer {
+                changed = true;
+                pointer.clone_from(current);
+            }
+            true
+        });
         add_limit(
             &mut row.limits,
             "references_partial",
@@ -376,8 +405,8 @@ fn repair_reference_links(diff: &mut ModelDiff) {
             "semantic_equations",
         );
     }
+    changed
 }
-
 fn omit_hunks(file: &mut SourceFileChange, omitted: usize, code: &str) {
     if omitted == 0 {
         return;

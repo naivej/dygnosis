@@ -1,8 +1,8 @@
 //! Pinned Dynare macro scanning, syntax checks, and bounded text expansion.
 
 use crate::engine::analysis_configuration::{
-    AnalysisOverride, MacroAvailabilityRegion, MacroExecutionInputs, ResolvedAnalysis,
-    SourceLoopOccurrence,
+    AnalysisOverride, MacroAvailabilityRegion, MacroExecutionContext, MacroExecutionInputs,
+    ResolvedAnalysis, SourceLoopOccurrence,
 };
 use crate::engine::language::macro_source::MacroSource;
 use std::collections::{HashMap, HashSet};
@@ -22,14 +22,17 @@ type MacroTypeError = (Span, &'static str, String);
 type SubstitutionOrigins = Vec<(Span, Arc<[usize]>)>;
 type Interpolation = (String, Vec<Token>, Option<Arc<[usize]>>);
 type ConfiguredStatus = (
-    Vec<Token>,
+    Arc<Vec<Token>>,
     Vec<MacroTypeError>,
     Option<Span>,
     Vec<IncompleteReason>,
     Vec<Span>,
 );
+// The preview, companion scan and source lexer can observe the same
+// immutable offsets. Only the parser needs a mutable Vec for recovery.
+// A frame-free expansion may omit the parallel array of empty traces.
 type ConfiguredTrace = (
-    Vec<Token>,
+    Arc<Vec<Token>>,
     Vec<TokenTrace>,
     Vec<FrameRec>,
     bool,
@@ -45,21 +48,39 @@ pub(crate) struct CompletedMacroTrace {
 }
 
 impl CompletedMacroTrace {
-    pub(crate) fn replay(self, budget: &mut MacroBudget) -> Option<ConfiguredTrace> {
+    /// Only for an unconfigured standalone parse with no include replay.
+    /// Adding the original syntax check (including site collection) bounds
+    /// the work of a fresh default companion expansion from above.
+    pub(crate) fn companion_tokens(&self, source: &MacroSource) -> Option<&[Token]> {
+        let default = MacroBudget::new();
+        (self.work.saturating_add(source.work_used) <= default.remaining_work()
+            && self.output <= default.remaining_output())
+        .then_some(self.trace.0.as_slice())
+    }
+
+    /// A status reader needs the same work and output proof as a preview,
+    /// but leaves the completed trace available to the next reader.
+    pub(crate) fn checked_tokens(&self, budget: &mut MacroBudget) -> Option<&[Token]> {
         if self.work > budget.remaining_work() || self.output > budget.remaining_output() {
             return None;
         }
         budget.spend_work(self.work).ok()?;
         budget.spend_output(self.output).ok()?;
+        Some(&self.trace.0)
+    }
+
+    pub(crate) fn replay(self, budget: &mut MacroBudget) -> Option<ConfiguredTrace> {
+        self.checked_tokens(budget)?;
         Some(self.trace)
     }
 }
 #[cfg(test)]
 thread_local! {
+    pub(crate) static MODEL_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static CONFIGURED_REPORT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 type ExpandTracedFull = (
-    Vec<Token>,
+    Arc<Vec<Token>>,
     Vec<TokenTrace>,
     Vec<FrameRec>,
     Vec<MacroTypeError>,
@@ -786,32 +807,56 @@ impl MacroFileVisitor for MacroFiles<'_> {
                 },
             );
         budget.spend_work(bytes)?;
+        // Call numbers identify an invocation, including its inherited
+        // loops. Frame IDs are unique within that invocation even when two
+        // iterations bind equal values. Leave all work charges above intact.
+        let include_call = self.calls.last().copied().unwrap_or(0) as u64;
+        let prior = self
+            .availability
+            .last()
+            .map(|r| &r.context)
+            .filter(|p| p.include_call == include_call);
+        let local = frames.iter().filter_map(|&id| {
+            arena
+                .get(id)
+                .filter(|frame| frame.kind == "for")
+                .map(|frame| (id as u64, frame))
+        });
+        let context = match prior {
+            Some(previous)
+                if local.clone().map(|(id, _)| id).eq(previous
+                    .loops
+                    .iter()
+                    .skip(self.caller_loops.len())
+                    .map(|frame| frame.frame_id)) =>
+            {
+                Arc::clone(previous)
+            }
+            _ => Arc::new(MacroExecutionContext {
+                file: prior.map_or_else(|| Arc::from(file.as_str()), |p| Arc::clone(&p.file)),
+                include_call,
+                parent_include_call: self
+                    .calls
+                    .last()
+                    .map(|_| self.calls.iter().rev().nth(1).copied().unwrap_or(0) as u64),
+                loops: self
+                    .caller_loops
+                    .iter()
+                    .cloned()
+                    .chain(local.map(|(frame_id, frame)| SourceLoopOccurrence {
+                        frame_id,
+                        directive_span: frame.directive_span,
+                        variable: frame.variable.clone(),
+                        value: frame.value.clone(),
+                    }))
+                    .collect(),
+            }),
+        };
         self.availability.push(MacroAvailabilityRegion {
-            file: file.clone(),
             span,
             active,
             control_active,
-            include_call: self.calls.last().copied().unwrap_or(0) as u64,
-            parent_include_call: self
-                .calls
-                .last()
-                .map(|_| self.calls.iter().rev().nth(1).copied().unwrap_or(0) as u64),
-            loops: self
-                .caller_loops
-                .iter()
-                .cloned()
-                .chain(frames.iter().filter_map(|id| {
-                    arena
-                        .get(*id)
-                        .filter(|frame| frame.kind == "for")
-                        .map(|frame| SourceLoopOccurrence {
-                            frame_id: *id as u64,
-                            directive_span: frame.directive_span,
-                            variable: frame.variable.clone(),
-                            value: frame.value.clone(),
-                        })
-                }))
-                .collect(),
+            context,
         });
         Ok(())
     }
@@ -1175,7 +1220,8 @@ fn macro_file_complete(
             refusal.message.clone(),
         );
     }
-    expand_seq(&mut state, tokens);
+    let (tokens, traces) = expand_seq(&mut state, tokens);
+    debug_assert!(tokens.is_empty() && traces.is_empty());
     let stopped = state.stopped;
     let limit = state.limit;
     let complete = incomplete.is_none() && errors.is_empty();
@@ -1187,6 +1233,21 @@ fn macro_file_complete(
     }
 }
 
+/// Companion discovery evaluates its own default macro environment. Only
+/// the ordinary lexer may reuse the model's immutable written bytes.
+pub(crate) fn companion_tokens(src: &str, written: Option<&MacroSource>) -> Arc<Vec<Token>> {
+    expand_macros_traced_full_configured(
+        src,
+        written,
+        &[],
+        &[],
+        &mut MacroBudget::new(),
+        None,
+        None,
+    )
+    .0
+}
+
 pub fn expand_macros(src: &str, tokens: Vec<Token>) -> Vec<Token> {
     expand_macros_full(src, tokens).0
 }
@@ -1196,7 +1257,7 @@ pub fn expand_macros_full(
     tokens: Vec<Token>,
 ) -> (Vec<Token>, Vec<(Span, &'static str, String)>) {
     let (out, _, _, errors, _, _, _, _, _) = expand_macros_traced_full(src, tokens, &[]);
-    (out, errors)
+    (Arc::unwrap_or_clone(out), errors)
 }
 
 #[cfg(test)]
@@ -1220,7 +1281,7 @@ pub(crate) fn expand_macros_with_status_lines_and_evaluations_budget(
             evaluations,
             budget,
         );
-    (out, errors, incomplete, reasons)
+    (Arc::unwrap_or_clone(out), errors, incomplete, reasons)
 }
 
 pub(crate) fn expand_macros_with_status_configured(
@@ -1235,20 +1296,12 @@ pub(crate) fn expand_macros_with_status_configured(
     let starting_work = budget.remaining_work();
     let starting_output = budget.remaining_output();
     let (out, traces, arena, errors, discarded, incomplete, reasons, _, messages) =
-        expand_macros_traced_full_configured(
-            src,
-            Vec::new(),
-            lines,
-            evaluations,
-            budget,
-            inputs,
-            cached,
-        );
+        expand_macros_traced_full_configured(src, None, lines, evaluations, budget, inputs, cached);
     if let Some(capture) = capture
         && incomplete.is_none()
         && errors.is_empty()
         && reasons.is_empty()
-        && bounded_trace(&out, &traces, &arena, &messages, &discarded)
+        && bounded_trace(&out, &traces, &arena, &messages, &discarded, cached)
     {
         *capture = Some(CompletedMacroTrace {
             trace: (
@@ -1270,14 +1323,17 @@ pub(crate) fn expand_macros_with_status_configured(
 /// Limit the single pending workspace trace, including the emitted source it
 /// can keep alive. A trace with multiple emitted buffers uses the normal path.
 fn bounded_trace(
-    tokens: &[Token],
+    tokens: &Arc<Vec<Token>>,
     traces: &Vec<TokenTrace>,
     arena: &Vec<FrameRec>,
     messages: &Vec<MacroMessage>,
     discarded: &[Span],
+    cached: Option<&MacroSource>,
 ) -> bool {
     const LIMIT: usize = 4 * 1024 * 1024;
-    let mut bytes = std::mem::size_of_val(tokens)
+    let mut bytes = tokens
+        .capacity()
+        .saturating_mul(size_of::<Token>())
         .saturating_add(traces.capacity().saturating_mul(size_of::<TokenTrace>()))
         .saturating_add(arena.capacity().saturating_mul(size_of::<FrameRec>()))
         .saturating_add(
@@ -1287,13 +1343,24 @@ fn bounded_trace(
         )
         .saturating_add(std::mem::size_of_val(discarded));
     let mut emitted_source = None;
-    for (index, (token, trace)) in tokens.iter().zip(traces).enumerate() {
+    if traces.len() != tokens.len() && !(traces.is_empty() && arena.is_empty()) {
+        return false;
+    }
+    // The raw lexer never owns a spelling or emitted source. The exact
+    // same buffer with no frame stacks costs only the capacity above.
+    let raw = traces.is_empty() && cached.is_some_and(|s| s.shares_normalized_tokens(tokens));
+    let inspect = if raw { &[][..] } else { tokens.as_slice() };
+    for (index, token) in inspect.iter().enumerate() {
+        #[cfg(test)]
+        TRACE_TOKENS_SIZED.update(|n| n + 1);
         if bytes > LIMIT || index % 256 == 0 && crate::engine::control::cancelled() {
             return false;
         }
         bytes = bytes
-            .saturating_add(token.lexeme.as_ref().map_or(0, String::len))
-            .saturating_add(trace.frames.capacity().saturating_mul(size_of::<usize>()));
+            .saturating_add(token.lexeme.as_ref().map_or(0, String::capacity))
+            .saturating_add(traces.get(index).map_or(0, |trace| {
+                trace.frames.capacity().saturating_mul(size_of::<usize>())
+            }));
         if let Some(emitted) = &token.emitted {
             match emitted_source {
                 Some(source) if !Arc::ptr_eq(source, &emitted.source) => return false,
@@ -1306,12 +1373,7 @@ fn bounded_trace(
         bytes =
             bytes
                 .saturating_add(source.text.capacity())
-                .saturating_add(
-                    source
-                        .comment_checkpoints
-                        .capacity()
-                        .saturating_mul(size_of::<usize>()),
-                )
+                .saturating_add(source.comment_index_bound())
                 .saturating_add(source.origins.capacity().saturating_mul(size_of::<
                     crate::engine::language::native_line::EmittedOrigin,
                 >()));
@@ -1338,7 +1400,6 @@ fn bounded_trace(
 
 pub(crate) fn expand_macros_traced_configured(
     src: &str,
-    tokens: Vec<Token>,
     lines: &[(Span, u32)],
     evaluations: &[MacroReplay],
     budget: &mut MacroBudget,
@@ -1348,15 +1409,7 @@ pub(crate) fn expand_macros_traced_configured(
     #[cfg(test)]
     CONFIGURED_REPORT_RUNS.with(|runs| runs.set(runs.get() + 1));
     let (out, traces, arena, errors, discarded, incomplete, _, _, messages) =
-        expand_macros_traced_full_configured(
-            src,
-            tokens,
-            lines,
-            evaluations,
-            budget,
-            inputs,
-            cached,
-        );
+        expand_macros_traced_full_configured(src, None, lines, evaluations, budget, inputs, cached);
     (
         out,
         traces,
@@ -1504,7 +1557,7 @@ pub(crate) fn expand_macros_traced_with_lines_and_evaluations_budget(
     // Some existing macro checks record an error while still unrolling. Keep
     // legacy incomplete unchanged, but consume that same error proof for jumps.
     (
-        out,
+        Arc::unwrap_or_clone(out),
         traces,
         arena,
         incomplete.is_some(),
@@ -1519,10 +1572,8 @@ pub(crate) fn expand_macros_traced_with_lines_and_evaluations_budget(
 /// `gaps` marks leftover include-directive indent and line endings in an
 /// already spliced `src`. Pass an empty slice when there are no active includes.
 // Keep the source-layout entry point aligned with traced expansion inputs.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_macros_with_source_layout_configured(
     src: &str,
-    _tokens: Vec<Token>,
     gaps: &[SourceLayoutGap],
     line_segments: &[(Span, u32)],
     evaluations: &[MacroReplay],
@@ -1602,8 +1653,15 @@ pub(crate) fn expand_macros_with_source_layout_configured(
             }
         }
         let (provisional, traces) = expand_seq(&mut state, &scanned);
-        let out = match realize_model_tokens(src, &provisional, &traces, state.budget) {
-            Ok((out, _)) => out,
+        let out = match realize_model_tokens(
+            src,
+            &provisional,
+            &traces,
+            state.budget,
+            cached_tokens,
+            false,
+        ) {
+            Ok((out, _)) => Arc::unwrap_or_clone(out),
             Err(error) => {
                 let span = provisional
                     .first()
@@ -1697,11 +1755,8 @@ pub(crate) fn required_includes_complete(src: &str) -> bool {
     if !has_include_directives(&source) {
         return true;
     }
-    let (_, _, _, _, _, incomplete, _, include_seen, _) = expand_macros_traced_full(
-        &source,
-        crate::engine::language::lexer::tokenize(&source),
-        &[],
-    );
+    let (_, _, _, _, _, incomplete, _, include_seen, _) =
+        expand_macros_traced_full(&source, Vec::new(), &[]);
     !include_seen && incomplete.is_none()
 }
 
@@ -1730,32 +1785,25 @@ fn expand_macros_traced_full_and_evaluations(
 
 fn expand_macros_traced_full_and_evaluations_budget(
     src: &str,
-    tokens: Vec<Token>,
+    _tokens: Vec<Token>,
     line_segments: &[(Span, u32)],
     evaluations: &[MacroReplay],
     budget: &mut MacroBudget,
 ) -> ExpandTracedFull {
-    expand_macros_traced_full_configured(
-        src,
-        tokens,
-        line_segments,
-        evaluations,
-        budget,
-        None,
-        None,
-    )
+    expand_macros_traced_full_configured(src, None, line_segments, evaluations, budget, None, None)
 }
 
 fn expand_macros_traced_full_configured(
     src: &str,
-    tokens: Vec<Token>,
+    written: Option<&MacroSource>,
     line_segments: &[(Span, u32)],
     evaluations: &[MacroReplay],
     budget: &mut MacroBudget,
     inputs: Option<Arc<MacroExecutionInputs>>,
     cached_tokens: Option<&MacroSource>,
 ) -> ExpandTracedFull {
-    let _ = tokens;
+    #[cfg(test)]
+    MODEL_EXPANSIONS.update(|n| n + 1);
     let mut defines = HashMap::new();
     let mut arena = Vec::new();
     let mut type_errors = Vec::new();
@@ -1821,7 +1869,14 @@ fn expand_macros_traced_full_configured(
             }
         }
         let (provisional, provisional_traces) = expand_seq(&mut state, &scanned);
-        let realized = realize_model_tokens(src, &provisional, &provisional_traces, state.budget);
+        let realized = realize_model_tokens(
+            src,
+            &provisional,
+            &provisional_traces,
+            state.budget,
+            cached_tokens.or(written),
+            !state.arena.is_empty(),
+        );
         match realized {
             Ok((out, traces)) => (out, traces, state.include_seen),
             Err(error) => {
@@ -1830,7 +1885,11 @@ fn expand_macros_traced_full_configured(
                     .map(|token| token.span)
                     .unwrap_or(Span::new(0, 0));
                 note_eval_failure(&mut state, span, error, "");
-                (provisional, provisional_traces, state.include_seen)
+                (
+                    Arc::new(provisional),
+                    provisional_traces,
+                    state.include_seen,
+                )
             }
         }
     };
@@ -1852,60 +1911,44 @@ fn expand_macros_traced_full_configured(
 /// outside a directive, including inside comments and quotes. A directive's
 /// trailing newline belongs to the directive so it is not copied twice.
 pub(crate) fn scan_macro_tokens(src: &str) -> Vec<Token> {
+    let bytes = src.as_bytes();
     let mut tokens = Vec::new();
-    let mut i = 0usize;
-    let mut bol = true;
-    let mut text_start: Option<usize> = None;
-    let flush = |tokens: &mut Vec<Token>, text_start: &mut Option<usize>, i: usize| {
-        if let Some(start) = text_start.take()
-            && i > start
-        {
-            tokens.push(Token::new(TokenKind::Ident, Span::new(start, i)));
-        }
-    };
-    while i < src.len() {
-        if bol {
-            let bytes = src.as_bytes();
-            let mut j = i;
-            while j < src.len() && matches!(bytes[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if src[j..].starts_with("@#") {
-                flush(&mut tokens, &mut text_start, i);
-                let end = scan_directive_end(src, j);
-                let raw = &src[j..end];
-                let prefix = directive_prefix(raw);
-                if !prefix.is_empty() {
-                    let offset = directive_keyword_offset(raw).expect("matched macro keyword");
-                    let mut token = Token::with_lexeme(
-                        TokenKind::MacroPrefix,
-                        Span::new(j, j + offset),
-                        prefix,
-                    );
-                    token.glue_left = true;
-                    tokens.push(token);
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(offset) = src[search..].find('@') {
+        let at = search + offset;
+        search = at + 1;
+        match bytes.get(search) {
+            Some(b'#') => {
+                // Only spaces and tabs between the preceding LF and this
+                // marker are part of the directive line. A mid-line @#
+                // stays in the copied run, including after interpolation.
+                let mut start = at;
+                while start > copied && matches!(bytes[start - 1], b' ' | b'\t') {
+                    start -= 1;
                 }
-                i = push_directive(&mut tokens, src, j);
-                bol = true;
-                continue;
+                if start != 0 && bytes[start - 1] != b'\n' {
+                    continue;
+                }
+                if copied < start {
+                    tokens.push(Token::new(TokenKind::Ident, Span::new(copied, start)));
+                }
+                search = push_directive(&mut tokens, src, at);
             }
+            Some(b'{') => {
+                if copied < at {
+                    tokens.push(Token::new(TokenKind::Ident, Span::new(copied, at)));
+                }
+                search = scan_interp_end(src, at);
+                tokens.push(Token::new(TokenKind::MacroInterp, Span::new(at, search)));
+            }
+            _ => continue,
         }
-        if src[i..].starts_with("@{") {
-            flush(&mut tokens, &mut text_start, i);
-            let end = scan_interp_end(src, i);
-            tokens.push(Token::new(TokenKind::MacroInterp, Span::new(i, end)));
-            i = end;
-            bol = false;
-            continue;
-        }
-        if text_start.is_none() {
-            text_start = Some(i);
-        }
-        let ch = src[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        bol = ch == '\n';
+        copied = search;
     }
-    flush(&mut tokens, &mut text_start, i);
+    if copied < src.len() {
+        tokens.push(Token::new(TokenKind::Ident, Span::new(copied, src.len())));
+    }
     tokens.push(Token::new(TokenKind::Eof, Span::new(src.len(), src.len())));
     tokens
 }
@@ -1991,10 +2034,16 @@ fn scan_macro_tokens_and_evaluations_cached(
 /// The directive token stops before its terminating newline. That newline is
 /// skipped so it is not copied as model text and is not part of the span.
 fn push_directive(tokens: &mut Vec<Token>, src: &str, at: usize) -> usize {
-    let end = scan_directive_end(src, at);
+    let (end, keyword) = directive_extent(src, at);
     let raw = &src[at..end];
-    let token = if !directive_prefix(raw).is_empty() {
-        let offset = directive_keyword_offset(raw).expect("matched macro keyword");
+    let token = if let Some(offset) = keyword
+        && let prefix = directive_prefix_at(raw, offset)
+        && !prefix.is_empty()
+    {
+        let mut token =
+            Token::with_lexeme(TokenKind::MacroPrefix, Span::new(at, at + offset), prefix);
+        token.glue_left = true;
+        tokens.push(token);
         Token::with_lexeme(
             TokenKind::MacroDir,
             Span::new(at, end),
@@ -2013,13 +2062,25 @@ fn push_directive(tokens: &mut Vec<Token>, src: &str, at: usize) -> usize {
     next
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTIVE_SCANS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
 pub(crate) fn scan_directive_end(src: &str, at_mark: usize) -> usize {
+    directive_extent(src, at_mark).0
+}
+
+fn directive_extent(src: &str, at_mark: usize) -> (usize, Option<usize>) {
+    #[cfg(test)]
+    DIRECTIVE_SCANS.update(|n| n + 1);
     let bytes = src.as_bytes();
     let mut i = at_mark;
     let mut line_start = at_mark;
     let mut in_string = false;
     let mut comment_start = None;
-    let expression_start = directive_keyword_offset(&src[at_mark..])
+    let keyword = directive_keyword_offset(&src[at_mark..]);
+    let expression_start = keyword
         .map(|offset| {
             let keyword =
                 directive_keyword_at(&src[at_mark + offset..]).expect("matched macro keyword");
@@ -2056,11 +2117,12 @@ pub(crate) fn scan_directive_end(src: &str, at_mark: usize) -> usize {
                 .trim_end_matches([' ', '\t', '\r'])
                 .ends_with("\\\\");
             if !continued {
-                return if bytes.get(i.wrapping_sub(1)) == Some(&b'\r') {
+                let end = if bytes.get(i.wrapping_sub(1)) == Some(&b'\r') {
                     i - 1
                 } else {
                     i
                 };
+                return (end, keyword);
             }
             i += 1;
             line_start = i;
@@ -2070,7 +2132,7 @@ pub(crate) fn scan_directive_end(src: &str, at_mark: usize) -> usize {
         let ch = src[i..].chars().next().unwrap_or('\0');
         i += ch.len_utf8().max(1);
     }
-    i
+    (i, keyword)
 }
 
 pub(crate) fn scan_interp_end(src: &str, at: usize) -> usize {
@@ -2104,6 +2166,18 @@ struct EmitContrib {
     span: Span,
     frames: Vec<usize>,
     exact: bool,
+    copied: bool,
+}
+#[cfg(test)]
+thread_local! {
+    static TRACE_TOKENS_SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ORIGIN_BYTES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn same_written_piece(src: &str, span: Span, text: &str) -> bool {
+    #[cfg(test)]
+    ORIGIN_BYTES_CHECKED.update(|n| n + text.len());
+    src.get(span.start as usize..span.end as usize) == Some(text)
 }
 
 /// Lex the concatenated macro output in .mod context. Comment and quote state
@@ -2114,10 +2188,15 @@ fn realize_model_tokens(
     tokens: &[Token],
     traces: &[TokenTrace],
     budget: &mut MacroBudget,
-) -> Result<(Vec<Token>, Vec<TokenTrace>), MacroEvalError> {
+    written: Option<&MacroSource>,
+    retain_frames: bool,
+) -> Result<(Arc<Vec<Token>>, Vec<TokenTrace>), MacroEvalError> {
     if tokens.iter().all(|token| token.kind == TokenKind::Eof) {
         return Ok((
-            vec![Token::new(TokenKind::Eof, Span::new(src.len(), src.len()))],
+            Arc::new(vec![Token::new(
+                TokenKind::Eof,
+                Span::new(src.len(), src.len()),
+            )]),
             vec![TokenTrace { frames: Vec::new() }],
         ));
     }
@@ -2147,6 +2226,9 @@ fn realize_model_tokens(
             span: tok.span,
             frames: trace.frames.clone(),
             exact: tok.glue_left,
+            // A same-length replacement (e.g. @{a} -> beta) is not a copy.
+            // The whole piece is immutable for every overlapping token.
+            copied: !tok.glue_left && same_written_piece(src, tok.span, text),
         });
     }
     // One byte is an upper bound on one lexer token. Charge the scan before
@@ -2157,9 +2239,50 @@ fn realize_model_tokens(
             .saturating_add(emitted.len().saturating_mul(2))
             .saturating_add(1),
     )?;
+    if let [only] = contribs.as_slice()
+        && only.copied
+        && only.frames.is_empty()
+        && only.span == Span::new(0, src.len())
+    {
+        // One unmodified piece covers every byte, including trivia. No
+        // generated spelling, joins or adjacency overrides are possible.
+        let mut out = match written {
+            Some(source) => source.raw_tokens(src),
+            None => Arc::new(crate::engine::language::lexer::tokenize(src)),
+        };
+        let mut may_rewrite = false;
+        for token in out.iter() {
+            if token.kind != TokenKind::Eof {
+                budget.spend_work(1)?;
+            }
+            // Multiline strings and VERBATIM can splice new spellings into
+            // the parser stream. These need the copied origin to distinguish
+            // their replacement lexemes from generated macro output.
+            may_rewrite |= token.comment_context
+                || token.kind == TokenKind::String
+                || (token.kind == TokenKind::Ident
+                    && token.text(src).eq_ignore_ascii_case("verbatim"));
+        }
+        if may_rewrite {
+            let source = emitted_source(emitted, contribs);
+            for token in Arc::make_mut(&mut out) {
+                token.comment_context = false;
+                token.emitted = Some(crate::engine::language::native_line::EmittedToken {
+                    source: Arc::clone(&source),
+                    span: token.span,
+                });
+            }
+        }
+        let traces = if retain_frames {
+            vec![TokenTrace { frames: Vec::new() }; out.len()]
+        } else {
+            Vec::new()
+        };
+        return Ok((out, traces));
+    }
     let lexed = crate::engine::language::lexer::tokenize(&emitted);
-    let mut out: Vec<Token> = Vec::new();
-    let mut out_traces = Vec::new();
+    let mut out: Vec<Token> = Vec::with_capacity(lexed.len());
+    let mut out_traces = Vec::with_capacity(lexed.len());
     let mut prev_end: Option<usize> = None;
     let mut cursor = 0usize;
     for tok in &lexed {
@@ -2181,41 +2304,36 @@ fn realize_model_tokens(
         }
         let first = &overlapping[0];
         let last = &overlapping[overlapping.len() - 1];
-        let piece = tok.text(&emitted).to_string();
-        let (span, mut lexeme) = if overlapping.len() == 1 {
-            if let Some(mapped) = copy_subspan(&emitted, src, first, a, b) {
-                (mapped, None)
-            } else {
-                (first.span, Some(piece.clone()))
-            }
+        let mut token = if overlapping.len() == 1 && first.copied {
+            // The token is contained in this exact copy. Both offsets use
+            // byte positions, including inside comments and UTF-8 strings.
+            Token::new(
+                tok.kind,
+                Span {
+                    start: source_offset(first, a),
+                    end: source_offset(first, b),
+                },
+            )
         } else {
-            let start = if a <= first.emit_start {
-                first.span.start
+            let span = if overlapping.len() == 1 {
+                first.span
             } else {
-                source_offset(first, a)
-            };
-            let end = if b >= last.emit_end {
-                last.span.end
-            } else {
-                source_offset(last, b)
-            };
-            (
+                let start = if a <= first.emit_start {
+                    first.span.start
+                } else {
+                    source_offset(first, a)
+                };
+                let end = if b >= last.emit_end {
+                    last.span.end
+                } else {
+                    source_offset(last, b)
+                };
                 Span {
                     start,
                     end: end.max(start),
-                },
-                Some(piece.clone()),
-            )
-        };
-        if matches!(tok.kind, TokenKind::MacroDir | TokenKind::MacroInterp)
-            && overlapping.iter().any(|contrib| contrib.exact)
-        {
-            lexeme = Some(piece.clone());
-        }
-        let mut token = if let Some(lexeme) = lexeme {
-            Token::with_lexeme(tok.kind, span, lexeme)
-        } else {
-            Token::new(tok.kind, span)
+                }
+            };
+            Token::with_lexeme(tok.kind, span, tok.text(&emitted))
         };
         if let Some(prev) = prev_end {
             let gap_empty = emitted.get(prev..a).is_some_and(str::is_empty);
@@ -2248,12 +2366,22 @@ fn realize_model_tokens(
             sum.saturating_add(contrib.frames.len())
         });
         budget.spend_work(frame_count.max(1))?;
-        let mut frames = Vec::new();
-        let mut seen_frames = HashSet::new();
-        for contrib in overlapping {
-            for id in &contrib.frames {
-                if seen_frames.insert(*id) {
-                    frames.push(*id);
+        // Most tokens see a single loop frame, often repeated across
+        // the pieces of an interpolated name. Preserve encounter order
+        // without building a hash table for those short sequences.
+        let mut frames = Vec::with_capacity(first.frames.len());
+        if frame_count != 0 {
+            let mut seen_frames = HashSet::new();
+            for contrib in overlapping {
+                for &id in &contrib.frames {
+                    let new = if frame_count <= 8 {
+                        !frames.contains(&id)
+                    } else {
+                        seen_frames.insert(id)
+                    };
+                    if new {
+                        frames.push(id);
+                    }
                 }
             }
         }
@@ -2263,32 +2391,36 @@ fn realize_model_tokens(
     }
     out.push(Token::new(TokenKind::Eof, Span::new(src.len(), src.len())));
     out_traces.push(TokenTrace { frames: Vec::new() });
-    let comment_checkpoints = crate::engine::language::lexer::comment_checkpoints(&emitted);
-    let origins = contribs
-        .into_iter()
-        .map(
-            |contrib| crate::engine::language::native_line::EmittedOrigin {
-                emitted: Span::new(contrib.emit_start, contrib.emit_end),
-                written: contrib.span,
-                copied: !contrib.exact
-                    && emitted.get(contrib.emit_start..contrib.emit_end)
-                        == src.get(contrib.span.start as usize..contrib.span.end as usize),
-                frames: contrib.frames,
-            },
-        )
-        .collect();
-    let emitted = std::sync::Arc::new(crate::engine::language::native_line::EmittedSource {
-        text: emitted,
-        origins,
-        comment_checkpoints,
-    });
+    let emitted = emitted_source(emitted, contribs);
     for (token, lexed) in out.iter_mut().zip(&lexed) {
         token.emitted = Some(crate::engine::language::native_line::EmittedToken {
             source: emitted.clone(),
             span: lexed.span,
         });
     }
-    Ok((out, out_traces))
+    Ok((Arc::new(out), out_traces))
+}
+
+fn emitted_source(
+    emitted: String,
+    contribs: Vec<EmitContrib>,
+) -> Arc<crate::engine::language::native_line::EmittedSource> {
+    let origins = contribs
+        .into_iter()
+        .map(
+            |contrib| crate::engine::language::native_line::EmittedOrigin {
+                emitted: Span::new(contrib.emit_start, contrib.emit_end),
+                written: contrib.span,
+                copied: contrib.copied,
+                frames: contrib.frames,
+            },
+        )
+        .collect();
+    Arc::new(crate::engine::language::native_line::EmittedSource {
+        text: emitted,
+        origins,
+        comment_checkpoints: Default::default(),
+    })
 }
 
 /// The official macro parser reads a complete file before it executes any
@@ -2512,6 +2644,113 @@ impl DirectiveSites<'_> {
 mod directive_site_tests {
     use super::*;
     use crate::engine::analysis_configuration::{DirectiveKind, source_revision};
+
+    #[test]
+    fn file_walk_keeps_each_loop_and_call_without_a_second_token_stream() {
+        // Repeated calls with equal loop values still need distinct written
+        // origins. The visitor must receive each output fragment exactly once.
+        for outer in [1usize, 2, 5] {
+            for inner in [1usize, 3, 9] {
+                let root = format!("@#for i in 1:{outer}\n@#include \"eq.inc\"\n@#endfor\n");
+                let child = Arc::new(format!(
+                    "@#for j in 1:{inner}\ny=@{{i}}+@{{j}};\n@#endfor\n"
+                ));
+                let proof =
+                    walk_macro_files_with_budget("model.mod", &root, MacroBudget::new(), |event| {
+                        Some(MacroFileLoad::Source {
+                            file: "eq.inc".to_string(),
+                            source: MacroSource::build(Arc::clone(&child), event.budget).unwrap(),
+                        })
+                    });
+                assert!(proof.complete, "{:?}", proof.refusal);
+                let mut expected = String::new();
+                for i in 1..=outer {
+                    for j in 1..=inner {
+                        expected.push_str(&format!("y={i}+{j};"));
+                    }
+                }
+                assert_eq!(
+                    proof.output.split_whitespace().collect::<String>(),
+                    expected
+                );
+                let mut seen = HashSet::new();
+                for region in &proof.availability {
+                    if region.context.loops.len() == 2
+                        && region.span.start as usize == child.find("y=").unwrap()
+                    {
+                        assert!(region.active);
+                        assert_eq!(region.context.loops[0].variable.as_deref(), Some("i"));
+                        assert_eq!(region.context.loops[1].variable.as_deref(), Some("j"));
+                        assert!(seen.insert((
+                            region.context.include_call,
+                            region.context.loops[1].frame_id
+                        )));
+                    }
+                }
+                assert_eq!(seen.len(), outer * inner);
+                // A generated equation should keep one copy of its call
+                // path and loop labels, regardless of the token count.
+                for pair in proof.availability.windows(2) {
+                    let [a, b] = pair else { unreachable!() };
+                    if a.context.include_call == b.context.include_call
+                        && a.context.loops.len() == 2
+                        && b.context.loops.len() == 2
+                        && a.context.loops[1].frame_id == b.context.loops[1].frame_id
+                    {
+                        assert!(Arc::ptr_eq(&a.context, &b.context));
+                    }
+                }
+            }
+        }
+    }
+
+    // The scanner must not re-read a directive to emit it. A marker at
+    // mid-line is text, whereas an interpolation still executes in a
+    // comment. Leading indentation and directive terminators emit no text.
+    #[test]
+    fn written_macro_markers_keep_their_extent_in_one_scan() {
+        for nl in ["\n", "\r\n"] {
+            for indent in ["", " \t  "] {
+                for prefix in ["", "?"] {
+                    for repeat in [1, 17] {
+                        let copied = format!("{}% mail@host @#if ignored ", "λ😀 ".repeat(repeat));
+                        let directive = format!("@#{prefix}define X = 1 \\\\{nl} + 2 // @{{skip}}");
+                        let tail = format!(" + @#else{nl}");
+                        let unit = format!("{copied}@{{i}}{tail}{indent}{directive}{nl}");
+                        let source = unit.repeat(repeat);
+                        DIRECTIVE_SCANS.set(0);
+                        let tokens = scan_macro_tokens(&source);
+                        let mut actual = tokens.iter();
+                        for start in (0..source.len()).step_by(unit.len()) {
+                            let mut check = |kind, at, raw: &str, value: &str| {
+                                let token = actual.next().unwrap();
+                                assert_eq!(token.kind, kind, "{unit:?}");
+                                assert_eq!(token.span, Span::new(at, at + raw.len()));
+                                assert_eq!(token.text(&source), value);
+                            };
+                            check(TokenKind::Ident, start, &copied, &copied);
+                            let interp = start + copied.len();
+                            check(TokenKind::MacroInterp, interp, "@{i}", "@{i}");
+                            check(TokenKind::Ident, interp + 4, &tail, &tail);
+                            let at = interp + 4 + tail.len() + indent.len();
+                            if !prefix.is_empty() {
+                                check(TokenKind::MacroPrefix, at, "@#?", prefix);
+                            }
+                            check(
+                                TokenKind::MacroDir,
+                                at,
+                                &directive,
+                                &directive.replace("@#?", "@#"),
+                            );
+                        }
+                        assert_eq!(actual.next().unwrap().kind, TokenKind::Eof);
+                        assert!(actual.next().is_none());
+                        assert_eq!(DIRECTIVE_SCANS.get(), repeat, "{unit:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn discovery_keeps_original_bytes_and_inert_nested_branch_targets() {
@@ -2817,33 +3056,6 @@ fn closing_argument(argument: &str, budget: &mut MacroBudget) -> Result<(), Macr
 fn source_offset(contrib: &EmitContrib, emit_at: usize) -> u32 {
     let delta = emit_at.saturating_sub(contrib.emit_start);
     contrib.span.start.saturating_add(delta as u32)
-}
-
-fn copy_subspan(
-    emitted: &str,
-    src: &str,
-    contrib: &EmitContrib,
-    emit_from: usize,
-    emit_to: usize,
-) -> Option<Span> {
-    if contrib.exact {
-        return None;
-    }
-    let slice = src.get(contrib.span.start as usize..contrib.span.end as usize)?;
-    let contributed = emitted.get(contrib.emit_start..contrib.emit_end)?;
-    // Same length is not enough: `@{a}` and `beta` are both four bytes.
-    if slice != contributed {
-        return None;
-    }
-    let delta = emit_from.checked_sub(contrib.emit_start)?;
-    let len = emit_to.checked_sub(emit_from)?;
-    if delta.saturating_add(len) > slice.len() {
-        return None;
-    }
-    Some(Span::new(
-        contrib.span.start as usize + delta,
-        contrib.span.start as usize + delta + len,
-    ))
 }
 
 fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>, Vec<TokenTrace>) {
@@ -3453,6 +3665,11 @@ fn emit(
     }
     if let Err(error) = record_source_emit(state, &tok) {
         note_eval_failure(state, tok.span, error, "");
+        return;
+    }
+    // Include discovery consumes the text and availability above. Only
+    // parsing and expansion reports need a second, traced token stream.
+    if state.file_visitor.is_some() {
         return;
     }
     traces.push(TokenTrace {
@@ -4386,9 +4603,10 @@ pub(crate) fn directive_name(text: &str) -> &str {
 
 /// Pinned `<directive>` TEXT before the first recognized command keyword.
 pub(crate) fn directive_prefix(text: &str) -> &str {
-    let Some(offset) = directive_keyword_offset(text) else {
-        return "";
-    };
+    directive_keyword_offset(text).map_or("", |offset| directive_prefix_at(text, offset))
+}
+
+fn directive_prefix_at(text: &str, offset: usize) -> &str {
     let trimmed = trim_macro_start(text);
     let rest = trim_macro_start(trimmed.strip_prefix("@#").unwrap_or(""));
     let begin = text.len().saturating_sub(rest.len());
@@ -5406,6 +5624,156 @@ mod budget_regressions {
             .map(|token| token.text(&expected))
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn plain_preview_respects_capacity_without_sizing_each_raw_token_again() {
+        // A buffer near the trace limit may have substantial spare capacity.
+        // Plain tokens contain offsets only. Never lose the size bound or
+        // inspect every offset again to establish that fact.
+        let limit = 4 * 1024 * 1024;
+        let slots = limit / size_of::<Token>();
+        for count in [slots / 2 + 1, slots, slots + 1] {
+            let source = Arc::new(";".repeat(count - 1)); // plus EOF
+            let scan = MacroSource::build(source.clone(), &mut MacroBudget::new()).unwrap();
+            let raw = scan.raw_tokens(&source);
+            let mut capture = None;
+            TRACE_TOKENS_SIZED.set(0);
+            let (tokens, errors, incomplete, ..) = expand_macros_with_status_configured(
+                &source,
+                &[],
+                &[],
+                &mut MacroBudget::new(),
+                None,
+                Some(&scan),
+                Some(&mut capture),
+            );
+            assert!(errors.is_empty() && incomplete.is_none());
+            assert_eq!(tokens.len(), count);
+            let fits = raw.capacity() * size_of::<Token>() <= limit;
+            assert_eq!(
+                capture.is_some(),
+                fits,
+                "tokens={count} capacity={}",
+                raw.capacity()
+            );
+            if fits {
+                assert_eq!(TRACE_TOKENS_SIZED.get(), 0, "{count} offsets");
+            }
+        }
+    }
+
+    #[test]
+    fn completed_preview_shares_plain_offsets_and_charges_the_original_work() {
+        // A pending expansion used to copy the full written token buffer.
+        // A changed parser stream and a macro substitution need independent
+        // storage. Replay must still charge the same expansion limits.
+        for end in ["\n", "\r\n", "\r"] {
+            for (head, shared) in [
+                ("", true),
+                ("@#define k = 1\nparameters p; p=@{k};\n", false),
+                ("verbatim;\n% end; var z;\n", false),
+            ] {
+                let text = format!("{head}var y;\nmodel; y=y(-1); end;\n").replace('\n', end);
+                let scan = MacroSource::build(Arc::new(text), &mut MacroBudget::new()).unwrap();
+                let source = scan.normalized.as_str();
+                let raw = scan.raw_tokens(source);
+                let mut budget = MacroBudget::new();
+                let mut capture = None;
+                let (parsed, errors, incomplete, _, _) = expand_macros_with_status_configured(
+                    source,
+                    &[],
+                    &[],
+                    &mut budget,
+                    None,
+                    Some(&scan),
+                    Some(&mut capture),
+                );
+                assert!(errors.is_empty() && incomplete.is_none());
+                let mut parsed = Arc::unwrap_or_clone(parsed);
+                let first = parsed[0].kind;
+                parsed[0].kind = TokenKind::Eof;
+                let mut replay = MacroBudget::new();
+                let (tokens, traces, arena, ..) = capture.unwrap().replay(&mut replay).unwrap();
+                assert_eq!(tokens.as_ptr() == raw.as_ptr(), shared, "{source}");
+                assert_eq!(tokens[0].kind, first);
+                assert_ne!(first, TokenKind::Eof);
+                if shared {
+                    // A plain preview has no macro stack to store per token.
+                    assert!(arena.is_empty());
+                    assert_eq!(traces.capacity(), 0, "{source}");
+                } else if !arena.is_empty() {
+                    assert_eq!(traces.len(), tokens.len());
+                }
+                assert_eq!(budget.remaining_work(), replay.remaining_work());
+                assert_eq!(budget.remaining_output(), replay.remaining_output());
+            }
+        }
+    }
+
+    #[test]
+    fn origin_proof_checks_each_piece_once_even_when_it_supplies_many_tokens() {
+        // Comparing a whole copied segment once per token made a plain model
+        // quadratic. Same-size substitutions still need the generated lexeme.
+        for rows in [1, 16, 128] {
+            for end in ["\n", "\r\n"] {
+                let text = format!("/* 界 */{end}{}", format!("x=x(-1)+1;{end}").repeat(rows));
+                ORIGIN_BYTES_CHECKED.set(0);
+                let tokens = expand_macros(&text, Vec::new());
+                let bytes = ORIGIN_BYTES_CHECKED.get();
+                // Tokens that are already complete written slices should
+                // not each retain a handle to another copy of the file.
+                assert_eq!(
+                    tokens.iter().filter(|t| t.emitted.is_some()).count(),
+                    0,
+                    "duplicate source handles for {rows} plain rows"
+                );
+                assert!(
+                    bytes <= text.len(),
+                    "{bytes} compared for {} source bytes",
+                    text.len()
+                );
+                let expected = crate::engine::language::lexer::tokenize(&text);
+                assert_eq!(tokens.len(), expected.len());
+                for (token, raw) in tokens.iter().zip(&expected) {
+                    assert_eq!(
+                        (token.kind, token.span, token.text(&text)),
+                        (raw.kind, raw.span, raw.text(&text))
+                    );
+                    assert!(token.lexeme.is_none());
+                }
+            }
+        }
+        for replacement in ["beta", "abcd", "z000"] {
+            let text = format!("@#define a=\"{replacement}\"\nvar @{{a}};\n");
+            let tokens = expand_macros(&text, Vec::new());
+            let token = tokens
+                .iter()
+                .find(|t| t.text(&text) == replacement)
+                .unwrap();
+            let at = text.find("@{a}").unwrap();
+            assert_eq!(token.span, Span::new(at, at + 4));
+            assert_eq!(token.lexeme.as_deref(), Some(replacement));
+            assert!(token.emitted.as_ref().is_some_and(|e| {
+                e.source
+                    .origins
+                    .iter()
+                    .any(|o| o.written == token.span && !o.copied)
+            }));
+        }
+        // Multiline quotes and restored native tokens can acquire a
+        // lexeme during parsing. Keep their exact emitted input.
+        for raw in [
+            "var y (long_name='one\ntwo');",
+            "VeRbAtIm;\n% end; var x;\n",
+        ] {
+            let tokens = expand_macros(raw, Vec::new());
+            assert!(
+                tokens
+                    .iter()
+                    .all(|t| t.emitted.as_ref().is_some_and(|e| e.source.text == raw))
+            );
+        }
     }
 
     #[test]

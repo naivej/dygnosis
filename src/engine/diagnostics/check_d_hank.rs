@@ -5,7 +5,7 @@
 //! `mcp` warning. `W207` is ours: it stays on an accepted two-dimension file
 //! and beside check-stage errors.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::diagnostics::{Diagnostic, Severity};
 use crate::engine::language::expr::{BinOp, ExprId, ExprKind};
@@ -126,102 +126,69 @@ pub fn check_second_dimension(model: &Model) -> Vec<Diagnostic> {
 /// reports the duplicate. An unresolved include or expansion withholds the
 /// count, because the missing text may change it.
 pub fn check_square(model: &Model) -> Vec<Diagnostic> {
-    if crate::engine::diagnostics::check_writing::model_structure_incomplete(model) {
+    if model.heterogeneous_models.is_empty() && model.has_direct_declarations()
+        || crate::engine::diagnostics::check_writing::model_structure_incomplete(model)
+    {
         return Vec::new();
     }
-    struct Side {
-        count: usize,
-        span: Span,
+    #[derive(Default)]
+    struct Counts {
+        endogenous: usize,
+        equations: usize,
+        declaration: Option<Span>,
+        block: Option<Span>,
     }
-    let mut seen = HashSet::new();
-    let mut endogenous: Vec<(String, Side)> = Vec::new();
+    // Keep first declaration order, followed by any block-only dimensions.
+    // final_decls has already selected one declaration per final name.
+    let mut counts = HashMap::<Name, Counts>::new();
+    let mut dimensions = Vec::new();
     for decl in model.final_decls(&["var"]) {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        let Some(dim) = model.final_heterogeneity(decl) else {
-            continue;
-        };
-        if !seen.insert((dim, decl.name)) {
-            continue;
-        }
-        let name = model.name(dim).to_string();
-        if let Some((_, side)) = endogenous.iter_mut().find(|(key, _)| key == &name) {
-            side.count += 1;
-        } else {
-            endogenous.push((
-                name,
-                Side {
-                    count: 1,
-                    span: decl.span,
-                },
-            ));
+        if let Some(dim) = model.final_heterogeneity(decl) {
+            let row = counts.entry(dim).or_insert_with(|| {
+                dimensions.push(dim);
+                Counts::default()
+            });
+            row.endogenous += 1;
+            row.declaration.get_or_insert(decl.span);
         }
     }
-    let mut equations: Vec<(String, Side)> = Vec::new();
     for block in &model.heterogeneous_models {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        let name = model.name(block.dimension).to_string();
-        let n = block
+        let row = counts.entry(block.dimension).or_insert_with(|| {
+            dimensions.push(block.dimension);
+            Counts::default()
+        });
+        row.block.get_or_insert(block.span);
+        row.equations += block
             .equations
             .iter()
             .filter(|eq| !eq.is_local && !eq.static_tag)
             .count();
-        if let Some((_, side)) = equations.iter_mut().find(|(key, _)| key == &name) {
-            side.count += n;
-        } else {
-            equations.push((
-                name,
-                Side {
-                    count: n,
-                    span: block.span,
-                },
-            ));
-        }
-    }
-    let mut names: Vec<String> = endogenous.iter().map(|(name, _)| name.clone()).collect();
-    for (name, _) in &equations {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        if !names.iter().any(|have| have == name) {
-            names.push(name.clone());
-        }
     }
     let mut out = Vec::new();
-    for name in names {
+    for dimension in dimensions {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        let n_endo = endogenous
-            .iter()
-            .find(|(key, _)| key == &name)
-            .map(|(_, side)| side.count)
-            .unwrap_or(0);
-        let eq_side = equations.iter().find(|(key, _)| key == &name);
-        let n_eq = eq_side.map(|(_, side)| side.count).unwrap_or(0);
+        let row = &counts[&dimension];
+        let (n_eq, n_endo) = (row.equations, row.endogenous);
         if n_eq == n_endo {
             continue;
         }
-        let span = eq_side
-            .map(|(_, side)| side.span)
-            .or_else(|| {
-                endogenous
-                    .iter()
-                    .find(|(key, _)| key == &name)
-                    .map(|(_, side)| side.span)
-            })
-            .unwrap_or(Span::new(0, 0));
+        let name = model.name(dimension);
         out.push(Diagnostic::new(
-            span,
+            row.block.or(row.declaration).unwrap_or_default(),
             Severity::Warning,
             "W208",
             format!(
                 "Equation count mismatch: {n_eq} equation(s) but {n_endo} endogenous variable(s) in heterogeneity dimension '{name}'."
             ),
-        ).with_model_dimension(name));
+        ).with_model_dimension(name.to_owned()));
     }
     out
 }
@@ -333,9 +300,9 @@ fn heterogeneous_shock_row_refusal(
                 .symbol_kind_in_context(name, stmt.symbol_type_context)
                 .is_some();
             if !declared {
-                let order = model.expanded_token_origins.iter().position(|origin| {
-                    origin.start <= stmt.parse_order && stmt.parse_order < origin.end
-                })?;
+                let order = model
+                    .expanded_token_origins
+                    .parser_index(stmt.parse_order)?;
                 let callback = model
                     .fact_receipts
                     .get("shock_instruction")
@@ -478,20 +445,20 @@ fn sum_operators(model: &Model, out: &mut Vec<(Diagnostic, usize)>, all: bool) {
             if !model.name(*callee).eq_ignore_ascii_case("sum") {
                 continue;
             }
-            let diagnostic = match model.constructor_scopes.get(&id) {
-                Some(DataTreeScope::Heterogeneous(_)) => Some(error(
+            let Some(receipt) = model.constructor_receipts.get(&id) else {
+                continue;
+            };
+            let diagnostic = match receipt.scope {
+                DataTreeScope::Heterogeneous(_) => Some(error(
                     expr.span,
                     "E475",
                     "The SUM() operator cannot be used inside a model(heterogeneity=...) block",
                 )),
-                Some(DataTreeScope::Dynamic) => aggregate_sum_call(model, id),
+                DataTreeScope::Dynamic => aggregate_sum_call(model, id),
                 _ => None,
             };
             if let Some(diagnostic) = diagnostic {
-                out.push((
-                    diagnostic,
-                    model.constructor_orders.get(&id).copied().unwrap_or(0),
-                ));
+                out.push((diagnostic, receipt.order));
             }
         }
         return;
@@ -754,7 +721,7 @@ const COVAR_TAIL: &str =
     "is not allowed; covariances can only be specified for heterogeneous exogenous variables";
 
 fn equation_timing(model: &Model, out: &mut Vec<Diagnostic>) {
-    let lines = LineIndex::new(&model.source);
+    let lines = model.line_index();
     for block in &model.heterogeneous_models {
         if crate::engine::control::cancelled() {
             return Default::default();
@@ -1025,17 +992,17 @@ fn first_het_ident(model: &Model, id: ExprId) -> Option<(Span, String, usize)> {
             timing_span,
             ..
         } => model
-            .constructor_contexts
+            .constructor_receipts
             .get(&id)
-            .is_some_and(|context| model.heterogeneous_in_context(*name, *context))
-            .then(|| {
+            .filter(|receipt| model.heterogeneous_in_context(*name, receipt.symbols))
+            .map(|receipt| {
                 (
                     Span {
                         start: ident_span.start,
                         end: timing_span.map_or(ident_span.end, |span| span.end),
                     },
                     model.name(*name).into(),
-                    model.constructor_orders.get(&id).copied().unwrap_or(0),
+                    receipt.order,
                 )
             }),
         ExprKind::Unary { arg, .. }

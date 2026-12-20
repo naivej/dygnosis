@@ -1,8 +1,9 @@
 //! Source-context projections of the shared pinned syntax reference.
 
 use crate::engine::analysis::source_inventory::{SourceInventory, SourceItem, SourceItemKind};
-use crate::engine::catalog::syntax::{self, SyntaxRecord};
-use crate::engine::language::lexer::{Token, TokenKind, tokenize};
+pub(crate) use crate::engine::catalog::syntax::options;
+use crate::engine::catalog::syntax::{self, Heading};
+use crate::engine::language::lexer::{Token, TokenKind};
 use crate::engine::language::model::{ExecutionStep, Model, StatementKind};
 use crate::engine::language::span::Span;
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation};
@@ -45,7 +46,26 @@ pub(crate) fn word_at_with_macros(
     byte: u32,
     tokens: &[Token],
 ) -> Option<(String, Span)> {
-    if let Some(token) = tokens.iter().find(|token| {
+    word_or_macro(text, byte, tokens, || {
+        crate::engine::editing::refs::ident_at(text, byte)
+    })
+}
+
+pub(super) fn word_at_cursor(
+    cursor: super::SourceCursor<'_>,
+    tokens: &[Token],
+) -> Option<(String, Span)> {
+    word_or_macro(cursor.text, cursor.byte, tokens, || cursor.ident())
+}
+
+fn word_or_macro(
+    text: &str,
+    byte: u32,
+    tokens: &[Token],
+    fallback: impl FnOnce() -> Option<(String, Span)>,
+) -> Option<(String, Span)> {
+    let at = tokens.partition_point(|token| token.span.end <= byte);
+    if let Some(token) = tokens.get(at).filter(|token| {
         matches!(token.kind, TokenKind::MacroDir | TokenKind::MacroInterp)
             && token.span.start <= byte
             && byte < token.span.end
@@ -64,15 +84,7 @@ pub(crate) fn word_at_with_macros(
             },
         ));
     }
-    crate::engine::editing::refs::ident_at(text, byte)
-}
-
-pub(crate) fn context(model: &Model, text: &str, byte: u32) -> Option<Context> {
-    context_impl(model, text, byte, false)
-}
-
-pub(crate) fn signature_context(model: &Model, text: &str, byte: u32) -> Option<Context> {
-    context_impl(model, text, byte, true)
+    fallback()
 }
 
 /// Written context is shared with folding and Outline, including dormant code.
@@ -257,19 +269,50 @@ fn macro_at(tokens: &[Token], byte: u32) -> bool {
     })
 }
 
-fn context_impl(model: &Model, text: &str, byte: u32, allow_literals: bool) -> Option<Context> {
-    if macro_at(
-        &crate::engine::language::macro_expand::scan_macro_tokens(text),
-        byte,
-    ) {
+pub(super) fn context(
+    model: &Model,
+    byte: u32,
+    allow_literals: bool,
+    written: Option<&[Token]>,
+) -> Option<Context> {
+    let text = model.source.as_str();
+    // A matching original inventory excludes masked macro text. Expanded
+    // source and included fragments still need their own lexical context.
+    let source = model
+        .macro_source
+        .as_ref()
+        .filter(|source| source.normalized.as_str() == text);
+    if written.is_none()
+        && source.map_or_else(
+            || {
+                macro_at(
+                    &crate::engine::language::macro_expand::scan_macro_tokens(text),
+                    byte,
+                )
+            },
+            |source| macro_at(&source.tokens, byte),
+        )
+    {
         return Some(Context {
             language: "macro_expression",
             parent: None,
         });
     }
-    let tokens = tokenize(text);
-    if !lexical_context(&tokens, text, byte, allow_literals) {
-        return None;
+    if !allow_literals {
+        let raw;
+        let tokens = match written {
+            Some(tokens) => tokens,
+            None => {
+                raw = source.map_or_else(
+                    || std::sync::Arc::new(crate::engine::language::lexer::tokenize(text)),
+                    |source| source.raw_tokens(text),
+                );
+                &raw
+            }
+        };
+        if !lexical_context(tokens, text, byte, false) {
+            return None;
+        }
     }
     let statement = model
         .statements
@@ -301,9 +344,9 @@ fn context_impl(model: &Model, text: &str, byte: u32, allow_literals: bool) -> O
             .filter(|(_, expression)| expression.span.start <= byte && byte <= expression.span.end)
             .filter_map(|(id, expression)| {
                 model
-                    .constructor_scopes
+                    .constructor_receipts
                     .get(&id)
-                    .map(|scope| (expression, scope))
+                    .map(|receipt| (expression, receipt.scope))
             })
             .min_by_key(|(expression, _)| expression.span.end - expression.span.start)
             .map(|(_, scope)| scope);
@@ -387,20 +430,15 @@ fn head_recovery(text: &str, byte: u32) -> Option<Context> {
     {
         return None;
     }
-    syntax::in_context("top_level", None, None)
-        .any(|record| {
-            record
-                .name
-                .to_ascii_lowercase()
-                .starts_with(&prefix.to_ascii_lowercase())
-        })
+    syntax::editor_reference()
+        .top_level_prefix(prefix)
         .then_some(Context {
             language: "top_level",
             parent: None,
         })
 }
 
-pub(crate) fn documentation(record: &SyntaxRecord, hovered: Option<&str>) -> String {
+pub(crate) fn documentation(record: &Heading, hovered: Option<&str>) -> String {
     let mut text = record.summary.clone();
     let mut signatures = record.signatures.iter().filter(|signature| {
         let signature = signature.trim();
@@ -561,18 +599,9 @@ pub(crate) fn written_syntax_help(
     (!docs.is_empty()).then(|| docs.join("\n\n"))
 }
 
-pub(crate) fn options(command: &str) -> impl Iterator<Item = &'static SyntaxRecord> + '_ {
-    syntax::records().iter().filter(move |record| {
-        record.kind == "option"
-            && record
-                .parent
-                .as_deref()
-                .is_some_and(|parent| parent.eq_ignore_ascii_case(command))
-    })
-}
-
-pub(crate) fn records(context: &Context) -> Vec<&'static SyntaxRecord> {
-    syntax::records()
+pub(crate) fn records(context: &Context) -> Vec<&'static Heading> {
+    syntax::editor_reference()
+        .headings
         .iter()
         .filter(|record| {
             (record
@@ -625,9 +654,19 @@ pub(crate) fn completions(context: &Context) -> Vec<CompletionItem> {
 
 /// Literal written macro targets are useful even in inactive source branches.
 /// This supplies source navigation/completion, not an executed macro binding.
-pub(crate) fn macro_definitions(text: &str) -> Vec<(String, Span, Span, bool)> {
-    crate::engine::language::macro_expand::scan_macro_tokens(text)
-        .into_iter()
+pub(crate) fn macro_definitions(
+    text: &str,
+    source: Option<&crate::engine::language::macro_source::MacroSource>,
+) -> Vec<(String, Span, Span, bool)> {
+    let fallback;
+    let tokens = if let Some(source) = source.filter(|source| source.normalized.as_str() == text) {
+        &source.tokens[..]
+    } else {
+        fallback = crate::engine::language::macro_expand::scan_macro_tokens(text);
+        &fallback
+    };
+    tokens
+        .iter()
         .filter(|token| token.kind == TokenKind::MacroDir)
         .filter_map(|token| {
             let source = token.text(text);

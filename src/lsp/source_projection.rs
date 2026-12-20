@@ -17,7 +17,7 @@ pub(super) fn selection_tokens(text: &str) -> Vec<Token> {
     tokenize(text)
 }
 
-pub(super) fn color_tokens<'a>(text: &str, retained: Option<&'a [Token]>) -> Cow<'a, [Token]> {
+pub(super) fn lexical_tokens<'a>(text: &str, retained: Option<&'a [Token]>) -> Cow<'a, [Token]> {
     retained
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(tokenize(text)))
@@ -26,11 +26,13 @@ pub(super) fn color_tokens<'a>(text: &str, retained: Option<&'a [Token]>) -> Cow
 pub(super) fn color_timing(
     model: &Model,
     mapping: &SemanticMapping,
-) -> HashMap<String, crate::engine::analysis::timing::TimingInfo> {
+) -> Option<std::sync::Arc<crate::engine::analysis::timing::TimingAnalysis>> {
     if mapping.forward == 0 && mapping.predetermined == 0 {
-        return HashMap::new();
+        return None;
     }
     #[cfg(test)]
     COLOR_TIMING_ANALYSES.with(|analyses| analyses.set(analyses.get() + 1));
-    classify_variable_timing(model)
+    Some(crate::engine::analysis::timing::TimingAnalysis::for_model(
+        model,
+    ))
 }

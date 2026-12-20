@@ -9,13 +9,19 @@ pub fn parser_complete(model: &crate::engine::language::model::Model) -> bool {
         .invocation_analysis
         .as_ref()
         .is_none_or(|analysis| analysis.failure.is_none())
-        && source_parser_complete(model)
+        && matches!(source_parse(model), SourceParse::Complete)
 }
 
-/// Physical parser-input proof is independent of invocation selection. Source
-/// expansion can reuse it while withholding unavailable selected model facts.
-pub(crate) fn source_parser_complete(model: &crate::engine::language::model::Model) -> bool {
-    model.parse_issues.is_empty()
+pub(crate) enum SourceParse {
+    Recovered,
+    Refused,
+    Complete,
+}
+
+/// A refused callback can leave an intact written structure. Keeping it
+/// separate from syntax recovery lets expansion project a partial map.
+pub(crate) fn source_parse(model: &crate::engine::language::model::Model) -> SourceParse {
+    let intact = model.parse_issues.is_empty()
         && model.mom_syntax.is_empty()
         && model.shape_refuses.is_empty()
         && model.conditional_forecast_paths.iter().all(|block| {
@@ -26,8 +32,14 @@ pub(crate) fn source_parser_complete(model: &crate::engine::language::model::Mod
         && model
             .statements
             .iter()
-            .all(|statement| statement.native || statement.complete)
-        && crate::engine::analysis::named_callbacks::collect(model).complete
+            .all(|statement| statement.native || statement.complete);
+    if !intact {
+        SourceParse::Recovered
+    } else if crate::engine::analysis::named_callbacks::collect(model).complete {
+        SourceParse::Complete
+    } else {
+        SourceParse::Refused
+    }
 }
 
 /// A verified portion in one written file. Separate include segments never
@@ -98,11 +110,31 @@ pub(crate) fn outline_occurrences(
     source: impl Fn(&std::ops::Range<usize>, &std::ops::Range<usize>) -> SourceOccurrence,
 ) -> (Vec<OutlineOccurrence>, Vec<OutlineOccurrence>) {
     use crate::engine::language::model::{NamedSlotOwner, PacTargetInfoRow};
-    let statements: std::collections::HashMap<_, _> = model
-        .statements
-        .iter()
-        .map(|statement| (statement.token_range.start, statement.id))
-        .collect();
+    let unordered = std::cell::OnceCell::<std::collections::HashMap<_, _>>::new();
+    let statement_at = |start: usize| {
+        if model.ordered_statement_steps().is_some() {
+            let end = model
+                .statements
+                .partition_point(|s| s.token_range.start <= start);
+            return model
+                .statements
+                .get(end.checked_sub(1)?)
+                .filter(|s| s.token_range.start == start)
+                .map(|s| s.id);
+        }
+        // Public edits or overlapping rows can break parse order. Retain
+        // last-start precedence and build the index only on first use.
+        unordered
+            .get_or_init(|| {
+                model
+                    .statements
+                    .iter()
+                    .map(|s| (s.token_range.start, s.id))
+                    .collect()
+            })
+            .get(&start)
+            .copied()
+    };
     let mut objects = Vec::new();
     let mut children = Vec::new();
     let statement_by_span_start = |start: u32| {
@@ -132,7 +164,7 @@ pub(crate) fn outline_occurrences(
             continue;
         };
         let command = &model.semi_structural_commands[index];
-        let Some(&statement_id) = statements.get(&command.parse_order) else {
+        let Some(statement_id) = statement_at(command.parse_order) else {
             continue;
         };
         if command.callback_completed {
@@ -145,7 +177,7 @@ pub(crate) fn outline_occurrences(
         }
     }
     for block in &model.pac_target_info {
-        let Some(&statement_id) = statements.get(&block.parse_order) else {
+        let Some(statement_id) = statement_at(block.parse_order) else {
             continue;
         };
         if let Some(index) = block
@@ -243,6 +275,9 @@ pub(crate) fn outline_occurrences(
             });
         }
     }
+    if model.occbin_constraints.is_empty() {
+        return (objects, children);
+    }
     for statement in model
         .statements
         .iter()
@@ -267,6 +302,43 @@ pub(crate) fn outline_occurrences(
         }
     }
     (objects, children)
+}
+
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn outline_statement_lookup_only_tracks_named_owners() {
+    use crate::engine::workspace::Workspace;
+    use crate::retained_memory::{Owner, Scope};
+
+    // Looking for named objects on every open used to allocate one hash
+    // entry per ordinary statement, even when no object was present.
+    for n in [1, 37, 1001] {
+        let mut ws = Workspace::new();
+        let plain = format!("var y; parameters b; {}model; y=b; end;", "b=1;".repeat(n));
+        ws.update_document("plain.mod", &plain);
+        let model = ws.get_model("plain.mod").unwrap();
+        let owner = Owner::new();
+        let empty = owner.peak_bytes();
+        {
+            let _scope = Scope::enter(owner.clone());
+            let (objects, children) = outline_occurrences(model, |_, _| unreachable!());
+            assert!(objects.is_empty() && children.is_empty());
+        }
+        assert_eq!(owner.peak_bytes(), empty);
+
+        // The parse order, including repeated commands, must still choose
+        // the same owner on immutable and publicly editable models.
+        let command = "pac_model(model_name=pm,discount=b);";
+        ws.update_document("named.mod", format!("{plain} {command}"));
+        let model = ws.get_model("named.mod").unwrap();
+        let mut editable = model.clone();
+        editable.statements.reverse();
+        for view in [model, &editable] {
+            let (objects, _) = outline_occurrences(view, |_, _| SourceOccurrence::default());
+            let object = objects.iter().find(|row| row.name == "pm").unwrap();
+            assert_eq!(model.statements[object.statement_id].name, "pac_model");
+        }
+    }
 }
 
 /// Complete inventory of block branches the parser already recognizes.

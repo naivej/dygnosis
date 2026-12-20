@@ -246,6 +246,7 @@ fn plan(
 thread_local! { static DECLARATION_VISITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
 
 fn commit(model: &mut Model, plan: SelectionPlan) {
+    model.history.model_names = None;
     // All failure and work checks precede mutation. Each list is partitioned
     // once; no declaration scan is nested inside the change loop.
     let mut index = 0;
@@ -267,7 +268,7 @@ fn commit(model: &mut Model, plan: SelectionPlan) {
         } else {
             model.excluded_endogenous.push(declaration);
         }
-        model.symbol_type_events.push(SymbolTypeEvent {
+        model.push_symbol_event(SymbolTypeEvent {
             name,
             span,
             kind,
@@ -304,6 +305,43 @@ mod tests {
         }
         text.push_str("end;");
         text
+    }
+
+    #[test]
+    fn selected_roots_replace_the_names_of_an_intact_snapshot() {
+        // Removing an equation must release the model use of its sole
+        // endogenous, even when the original parse retained that name.
+        use crate::engine::workspace::Workspace;
+        for count in [3, 17] {
+            let mut workspace = Workspace::new();
+            workspace.update_document("model.mod", source(count));
+            let parsed = workspace.effective_model_snapshot("model.mod").unwrap();
+            drop(workspace);
+            let mut model = Arc::try_unwrap(parsed).unwrap();
+            let x0 = model.intern.lookup("x0").unwrap();
+            let x1 = model.intern.lookup("x1").unwrap();
+            assert!(Usage::new(&model).model_names().contains(&x0));
+            let selection = EquationSelection {
+                mode: EquationSelectionMode::Exclude,
+                tag: "name".into(),
+                values: vec!["e0".into()],
+            };
+            let mut stopped = MacroBudget::with_limit(
+                crate::engine::macro_work::MacroWorkLimit::new(2).unwrap(),
+                None,
+            );
+            assert_eq!(
+                select(&mut model, &selection, &mut stopped)
+                    .unwrap_err()
+                    .code,
+                "I211"
+            );
+            assert!(Usage::new(&model).model_names().contains(&x0));
+            select(&mut model, &selection, &mut MacroBudget::new()).unwrap();
+            let usage = Usage::new(&model);
+            assert!(!usage.model_names().contains(&x0));
+            assert!(usage.model_names().contains(&x1));
+        }
     }
 
     #[test]

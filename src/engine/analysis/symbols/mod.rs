@@ -9,19 +9,25 @@ use crate::engine::analysis_configuration::SourceAvailability;
 use crate::engine::editing::refs::is_legal_ident;
 use crate::engine::language::expr::ExprId;
 use crate::engine::language::intern::Name;
-use crate::engine::language::lexer::{Token, TokenKind, tokenize};
+use crate::engine::language::lexer::{Token, TokenKind};
 use crate::engine::language::model::Model;
 use crate::engine::language::span::Span;
 use crate::engine::workspace::{SourceDocument, Workspace};
 
+mod bindings;
 mod named;
 mod ordinary;
 mod tags;
 
 #[cfg(test)]
 thread_local! {
-    static REFERENCE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REFERENCE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BINDING_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACCEPTED_CALL_COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static OWNED_ORIGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ORDINARY_SITE_BUILDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(crate) static HASHED_SITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
 
 pub(crate) const SOURCE: Refusal = Refusal::new(
@@ -161,6 +167,58 @@ pub(crate) struct Reference {
     pub declaration: bool,
 }
 
+/// An accepted execution site borrows its written file from the captured
+/// model. Only projected results need owned paths or dimension names.
+#[derive(Debug)]
+pub(crate) struct OrdinarySite {
+    name: Name,
+    next: usize,
+    pub order: usize,
+    pub span: Span,
+    pub declaration: bool,
+    tag: Option<std::num::NonZeroUsize>,
+}
+
+impl OrdinarySite {
+    fn tag_index(&self) -> Option<usize> {
+        self.tag.map(|index| index.get() - 1)
+    }
+
+    pub(crate) fn written<'a>(&self, view: &'a SemanticModel) -> Option<(&'a str, Span)> {
+        if let Some(index) = self.tag_index() {
+            return view.tags[index]
+                .written
+                .as_ref()
+                .map(|(file, span)| (file.as_str(), *span));
+        }
+        view.written_ref(self.span)
+    }
+
+    fn reference(&self, view: &SemanticModel) -> Reference {
+        let (written, dimension) = match self.tag_index() {
+            Some(index) => (view.tags[index].written.clone(), None),
+            None => (
+                view.written(self.span),
+                view.reference_dimension(self.order),
+            ),
+        };
+        Reference {
+            order: self.order,
+            span: self.span,
+            written,
+            role: if self.declaration {
+                "declaration"
+            } else if self.tag.is_some() {
+                "tag_reference"
+            } else {
+                "use"
+            },
+            dimension,
+            declaration: self.declaration,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Edit {
     pub file: String,
@@ -175,6 +233,70 @@ pub(crate) struct Rename {
     pub roots: Vec<String>,
 }
 
+/// One shared vector for occurrences. Prepending in reverse execution order
+/// makes each name's chain follow the original tokens. Tags follow ordinary
+/// tokens at equal order, as required by the stable reference sort.
+#[derive(Debug)]
+struct OrdinarySites {
+    rows: Vec<OrdinarySite>,
+    heads: Vec<usize>,
+    sparse: HashMap<Name, usize>,
+}
+
+impl OrdinarySites {
+    fn new(model: &Model, expected: usize) -> Self {
+        let names = model.intern.len();
+        let dense = names <= expected.saturating_mul(2).clamp(64, 131_072);
+        Self {
+            rows: Vec::with_capacity(expected),
+            heads: vec![usize::MAX; if dense { names } else { 0 }],
+            sparse: HashMap::new(),
+        }
+    }
+
+    fn prepend(
+        &mut self,
+        name: Name,
+        order: usize,
+        span: Span,
+        declaration: bool,
+        tag: Option<usize>,
+    ) {
+        let index = self.rows.len();
+        let next = if let Some(head) = self.heads.get_mut(name.index()) {
+            std::mem::replace(head, index)
+        } else {
+            self.sparse.insert(name, index).unwrap_or(usize::MAX)
+        };
+        // Store a one-based tag ID to leave zero available for plain sites.
+        let tag = tag.and_then(|i| std::num::NonZeroUsize::new(i + 1));
+        self.rows.push(OrdinarySite {
+            name,
+            order,
+            span,
+            declaration,
+            tag,
+            next,
+        });
+    }
+
+    fn for_name(&self, name: Name) -> impl Iterator<Item = &OrdinarySite> {
+        let head = self
+            .heads
+            .get(name.index())
+            .or_else(|| self.sparse.get(&name));
+        std::iter::successors(head.and_then(|&i| self.rows.get(i)), |site| {
+            self.rows.get(site.next)
+        })
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct OrdinaryFacts {
+    declarations: OnceLock<ordinary::DeclarationFacts>,
+    sites: OnceLock<OrdinarySites>,
+}
+
 /// One analyzed owner and its captured source identities. Acquisition,
 /// coordinate conversion and validation of current inputs stay with callers.
 pub(crate) struct SemanticModel {
@@ -187,27 +309,32 @@ pub(crate) struct SemanticModel {
     source_tokens: HashMap<String, OnceLock<SourceTokens>>,
     facts: ModelLocals,
     named: Vec<named::Fact>,
-    mappings: HashMap<Span, (String, Span)>,
+    direct_file: Option<String>,
+    mappings: HashMap<Span, (usize, Span)>,
+    mapping_files: Vec<String>,
+    token_bounds: Vec<Span>,
+    unique_starts: bool,
     tags: Vec<tags::Reference>,
-    bindings: OnceLock<Vec<Binding>>,
-    ordinary_declarations: OnceLock<ordinary::DeclarationFacts>,
-    ordinary_sites: OnceLock<HashMap<Name, Vec<Reference>>>,
-    accepted_calls: HashMap<ExprId, (usize, Span)>,
+    bindings: OnceLock<bindings::Inventory>,
+    ordinary: OrdinaryFacts,
+    accepted_calls: Vec<(ExprId, (usize, Span))>,
     call_sites: OnceLock<HashMap<String, Vec<Reference>>>,
     hover_values: OnceLock<HashMap<Name, f64>>,
-    hover_timing: OnceLock<HashMap<String, super::timing::TimingInfo>>,
+    hover_timing: OnceLock<Arc<super::timing::TimingAnalysis>>,
     parse_stop: Option<usize>,
-    accepted_events: HashSet<usize>,
+    accepted_events: crate::engine::diagnostics::parse_preflight::AcceptedEvents,
 }
+
+const TOKEN_BLOCK: usize = 64;
 
 enum SourceTokens {
     Inventory {
         inventory: Arc<SourceInventory>,
-        raw_targets: Option<OnceLock<Vec<Token>>>,
+        raw_targets: Option<OnceLock<Arc<Vec<Token>>>>,
         context_may_change_from: Option<u32>,
     },
     Lexed {
-        tokens: Vec<Token>,
+        tokens: Arc<Vec<Token>>,
         context_may_change_from: Option<u32>,
     },
 }
@@ -236,23 +363,28 @@ impl SourceTokens {
         context_may_change_from.is_some_and(|start| start <= byte)
     }
 
-    fn target_tokens(&self, source: &str) -> Option<&[Token]> {
+    fn target_tokens(&self, doc: Option<&SourceDocument>) -> Option<&[Token]> {
         if let Self::Inventory {
             raw_targets: Some(cache),
             ..
         } = self
         {
             if cache.get().is_none() {
-                let tokens = tokenize(source);
+                let tokens = doc?.written_tokens();
                 if crate::engine::control::cancelled() {
                     return None;
                 }
                 let _ = cache.set(tokens);
             }
-            return cache.get().map(Vec::as_slice);
+            return cache.get().map(|tokens| tokens.as_slice());
         }
         self.tokens()
     }
+}
+
+#[cfg(any(test, feature = "mcp-perf"))]
+thread_local! {
+    pub(crate) static SEMANTIC_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl SemanticModel {
@@ -261,53 +393,124 @@ impl SemanticModel {
         root: &str,
         revision: String,
     ) -> Result<Self, Refusal> {
+        Self::capture_with_documents(workspace, root, revision, std::convert::identity)
+    }
+
+    pub(crate) fn capture_with_documents(
+        workspace: &mut Workspace,
+        root: &str,
+        revision: String,
+        prepare_document: fn(SourceDocument) -> SourceDocument,
+    ) -> Result<Self, Refusal> {
         check_cancelled()?;
+        #[cfg(any(test, feature = "mcp-perf"))]
+        SEMANTIC_CAPTURES.with(|count| count.set(count.get() + 1));
         let model = workspace.effective_model_snapshot(root).ok_or(SOURCE)?;
         let includes_complete = workspace.includes_complete(root);
-        let report = workspace.expand_report(root).ok_or(SOURCE)?;
-        let complete = includes_complete && report.complete && report.model_map.complete;
-        let mut spans: HashSet<_> = model
-            .expanded_tokens
-            .iter()
-            .take_while(|_| !crate::engine::control::cancelled())
-            .map(|token| token.span)
-            .collect();
-        let mut emitted_sources = HashSet::new();
-        for token in &model.expanded_tokens {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            if let Some(emitted) = &token.emitted
-                && emitted_sources.insert(std::sync::Arc::as_ptr(&emitted.source) as usize)
-            {
-                spans.extend(
-                    emitted
-                        .source
-                        .origins
-                        .iter()
-                        .take_while(|_| !crate::engine::control::cancelled())
-                        .map(|origin| origin.written),
-                );
-            }
-        }
-        spans.extend(model.symbol_type_events.iter().map(|event| event.span));
-        let parse_stop = crate::engine::diagnostics::parse_preflight::first_refusal(&model)
-            .map(|stop| stop.order);
-        let facts = ModelLocals::collect_before(&model, parse_stop);
+        let map_complete = workspace.expansion_complete(root, true).ok_or(SOURCE)?;
+        let complete = includes_complete && map_complete;
         let accepted = crate::engine::analysis::named_callbacks::collect(&model);
+        let parse_stop = accepted.refusal.as_ref().map(|stop| stop.order);
+        let accepted_events =
+            crate::engine::diagnostics::parse_preflight::accepted_symbol_events(&model, parse_stop);
+        let facts = ModelLocals::collect_accepted(&model, parse_stop, &accepted_events);
         let named = named::collect(&model, &accepted);
         let accepted_calls = Self::collect_accepted_calls(&model, &accepted);
         check_cancelled()?;
-        spans.extend(facts.declarations.iter().map(|row| row.span));
-        spans.extend(facts.definitions.iter().map(|row| row.target_span));
-        spans.extend(facts.uses.iter().map(|row| row.span));
         let origins = workspace.effective_origins(root).ok_or(SOURCE)?;
-        let mappings: HashMap<_, _> = spans
-            .into_iter()
-            .take_while(|_| !crate::engine::control::cancelled())
-            .filter_map(|span| origins.map(span).map(|written| (span, written)))
-            .collect();
-        let mut files: HashSet<_> = mappings.values().map(|(file, _)| file.clone()).collect();
+        // A copied full-file origin already covers every contained span,
+        // including comments and EOF. Require agreement from both expansion
+        // and splicing before omitting the per-token mappings.
+        let full = Span::new(0, model.source.len());
+        let direct_file = model
+            .expanded_tokens
+            .first()
+            .filter(|token| match &token.emitted {
+                Some(token) => matches!(token.source.origins.as_slice(),
+                [only] if only.copied && only.frames.is_empty()
+                    && only.written == full && only.emitted == full),
+                None => {
+                    model.parse_completed
+                        && !model.macro_incomplete()
+                        && model
+                            .macro_source
+                            .as_ref()
+                            .is_some_and(|s| s.is_plain() && *s.normalized == model.source)
+                }
+            })
+            .and_then(|_| origins.identity_file(full))
+            .map(str::to_owned);
+        // Map each span once and own the path once per file. The bounds are
+        // deliberately conservative: any unmapped token keeps its block
+        // eligible for the enclosing-origin fallback in written_ref.
+        let mut mapping_files = Vec::new();
+        let mut file_ids = HashMap::new();
+        let mut mappings: HashMap<Span, (usize, Span)> = HashMap::new();
+        let mut capture = |span: Span| -> Option<Span> {
+            use std::collections::hash_map::Entry;
+            if direct_file.is_some() && span.start <= span.end && span.end <= full.end {
+                return Some(span);
+            }
+            Some(match mappings.entry(span) {
+                Entry::Occupied(entry) => entry.get().1,
+                Entry::Vacant(entry) => {
+                    let (file, written) = origins.map_borrowed(span)?;
+                    let id = file_ids.entry(file).or_insert_with(|| {
+                        mapping_files.push(file.to_owned());
+                        mapping_files.len() - 1
+                    });
+                    entry.insert((*id, written));
+                    written
+                }
+            })
+        };
+        let mut token_bounds =
+            Vec::with_capacity(model.expanded_tokens.len().div_ceil(TOKEN_BLOCK));
+        let mut emitted_sources = HashSet::new();
+        let mut previous = None;
+        let mut unique_starts = true;
+        for tokens in model.expanded_tokens.chunks(TOKEN_BLOCK) {
+            let mut bounds = Span {
+                start: u32::MAX,
+                end: 0,
+            };
+            for token in tokens {
+                check_cancelled()?;
+                unique_starts &= previous.is_none_or(|start| start < token.span.start);
+                previous = Some(token.span.start);
+                if let Some(written) = capture(token.span) {
+                    bounds.start = bounds.start.min(written.start);
+                    bounds.end = bounds.end.max(written.end);
+                } else {
+                    bounds = Span {
+                        start: 0,
+                        end: u32::MAX,
+                    };
+                }
+                if direct_file.is_none()
+                    && let Some(emitted) = &token.emitted
+                    && emitted_sources.insert(Arc::as_ptr(&emitted.source) as usize)
+                {
+                    for origin in emitted.source.origins.iter() {
+                        check_cancelled()?;
+                        capture(origin.written);
+                    }
+                }
+            }
+            token_bounds.push(bounds);
+        }
+        for span in model
+            .symbol_type_events
+            .iter()
+            .map(|event| event.span)
+            .chain(facts.declarations.iter().map(|row| row.span))
+            .chain(facts.definitions.iter().map(|row| row.target_span))
+            .chain(facts.uses.iter().map(|row| row.span))
+        {
+            check_cancelled()?;
+            capture(span);
+        }
+        let mut files: HashSet<_> = mapping_files.iter().chain(&direct_file).cloned().collect();
         files.extend(workspace.input_stamps(root).into_keys());
         let source_documents = files
             .iter()
@@ -315,7 +518,7 @@ impl SemanticModel {
             .filter_map(|file| {
                 workspace
                     .source_document(root, file)
-                    .map(|document| (file.clone(), document))
+                    .map(|document| (file.clone(), prepare_document(document)))
             })
             .collect();
         let sources: HashMap<_, _> = files
@@ -331,8 +534,6 @@ impl SemanticModel {
             .keys()
             .map(|file| (file.clone(), OnceLock::new()))
             .collect();
-        let accepted_events =
-            crate::engine::diagnostics::parse_preflight::accepted_symbol_events(&model, parse_stop);
         let mut result = Self {
             root: root.into(),
             revision,
@@ -343,11 +544,14 @@ impl SemanticModel {
             source_tokens,
             facts,
             named,
+            direct_file,
             mappings,
+            mapping_files,
+            token_bounds,
+            unique_starts,
             tags: Vec::new(),
             bindings: OnceLock::new(),
-            ordinary_declarations: OnceLock::new(),
-            ordinary_sites: OnceLock::new(),
+            ordinary: OrdinaryFacts::default(),
             accepted_calls,
             call_sites: OnceLock::new(),
             hover_values: OnceLock::new(),
@@ -364,16 +568,51 @@ impl SemanticModel {
         &self.facts
     }
 
-    /// Original-source lexer facts for this captured file. Inert inventories
-    /// are borrowed only when their tokens match original lexical boundaries.
+    pub(crate) fn source_index(
+        &self,
+        file: &str,
+    ) -> Option<Arc<crate::engine::language::span::LineIndex>> {
+        self.source_documents
+            .get(file)
+            .map(SourceDocument::source_index)
+    }
+
+    /// Expansion order need not be source order. Skip only whole blocks
+    /// outside the inclusive cursor interval, then check exact file and span.
+    pub(crate) fn token_candidates(&self, range: Span) -> impl Iterator<Item = usize> {
+        self.token_bounds
+            .iter()
+            .enumerate()
+            .filter(move |(_, bounds)| bounds.start <= range.end && range.start <= bounds.end)
+            .flat_map(|(i, _)| {
+                let start = i * TOKEN_BLOCK;
+                start..(start + TOKEN_BLOCK).min(self.model.expanded_tokens.len())
+            })
+    }
+
+    /// Written spans use parser line endings and the original byte offsets.
+    /// Inert inventories are borrowed only when no masking changes them.
     pub(crate) fn raw_source_tokens(&self, file: &str) -> Option<&[Token]> {
         self.source_tokens(file)?
-            .target_tokens(self.sources.get(file)?)
+            .target_tokens(self.source_documents.get(file))
     }
 
     pub fn written(&self, span: Span) -> Option<(String, Span)> {
-        if let Some(written) = self.mappings.get(&span) {
-            return Some(written.clone());
+        #[cfg(test)]
+        OWNED_ORIGINS.set(OWNED_ORIGINS.get() + 1);
+        self.written_ref(span)
+            .map(|(file, span)| (file.to_owned(), span))
+    }
+
+    pub(crate) fn written_ref(&self, span: Span) -> Option<(&str, Span)> {
+        if let Some(file) = self.direct_file.as_deref()
+            && span.start <= span.end
+            && span.end as usize <= self.model.source.len()
+        {
+            return Some((file, span));
+        }
+        if let Some(&(file, written)) = self.mappings.get(&span) {
+            return Some((&self.mapping_files[file], written));
         }
         let (origin, (file, written)) = self
             .mappings
@@ -382,7 +621,7 @@ impl SemanticModel {
             .filter(|(origin, _)| origin.start <= span.start && span.end <= origin.end)
             .min_by_key(|(origin, _)| origin.end - origin.start)?;
         Some((
-            file.clone(),
+            &self.mapping_files[*file],
             Span {
                 start: written.start + span.start - origin.start,
                 end: written.start + span.end - origin.start,
@@ -430,196 +669,37 @@ impl SemanticModel {
         )
     }
 
-    pub fn bindings(&self) -> Vec<Binding> {
-        self.binding_inventory().to_vec()
-    }
-
-    pub(crate) fn binding_inventory(&self) -> &[Binding] {
-        if crate::engine::control::cancelled() {
-            return &[];
+    /// Plain overlays can transfer this syntax across a checked literal
+    /// edit. Keep any partial callback decisions or view-specific tag
+    /// positions local. Bindings, paths and values always belong to the view.
+    fn ordinary_facts(&self) -> &OrdinaryFacts {
+        let model = &self.model;
+        if self.direct_file.is_some()
+            && model.local_diagnostics.is_enabled()
+            && self.complete
+            && self.parse_stop.is_none()
+            && self.tags.is_empty()
+            && model.dotted_statements.is_empty()
+            && model.semi_structural_commands.is_empty()
+            && model.expanded_tokens.len() <= 65_536
+            && model.source.len() <= 256 * 1024
+        {
+            return model.history.ordinary.get_or_init(Arc::default);
         }
-        if self.bindings.get().is_none() {
-            let bindings = self.collect_bindings();
-            if crate::engine::control::cancelled() {
-                return &[];
-            }
-            let _ = self.bindings.set(bindings);
-        }
-        self.bindings.get().unwrap()
+        &self.ordinary
     }
 
     fn ordinary_declarations(&self) -> Option<&ordinary::DeclarationFacts> {
         if crate::engine::control::cancelled() {
             return None;
         }
-        if self.ordinary_declarations.get().is_none() {
+        let declarations = &self.ordinary_facts().declarations;
+        if declarations.get().is_none() {
             let facts = ordinary::DeclarationFacts::collect(self);
             check_cancelled().ok()?;
-            let _ = self.ordinary_declarations.set(facts);
+            let _ = declarations.set(facts);
         }
-        self.ordinary_declarations.get()
-    }
-
-    fn collect_bindings(&self) -> Vec<Binding> {
-        let mut result = Vec::new();
-        let mut names = HashSet::new();
-        let Some(declarations) = self.ordinary_declarations() else {
-            return result;
-        };
-        for (index, event) in self.model.symbol_type_events.iter().enumerate() {
-            if !self.accepted_events.contains(&index) {
-                continue;
-            }
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            let name = self.model.name(event.name);
-            if !names.insert(name.to_owned())
-                || declarations
-                    .accepted_kind(event.name)
-                    .is_some_and(|kind| kind.as_str() == "model_local_variable")
-            {
-                continue;
-            }
-            let kind = declarations
-                .accepted_kind(event.name)
-                .unwrap_or(event.kind)
-                .as_str();
-            let declaration = declarations
-                .declaration(self, name)
-                .ok()
-                .map(|(target, _)| target)
-                .filter(|(file, span)| {
-                    self.sources
-                        .get(file)
-                        .and_then(|source| source.get(span.start as usize..span.end as usize))
-                        == Some(name)
-                });
-            result.push(Binding {
-                id: format!("{}:{}:ordinary:{name}", self.revision, self.root),
-                name: name.into(),
-                kind: kind.into(),
-                namespace: None,
-                dimension: declarations
-                    .dimension(event.name)
-                    .map(|dimension| self.model.name(dimension).into()),
-                declaration,
-                definition: None,
-                identity: Identity::Ordinary,
-            });
-        }
-        for tag in &self.tags {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            if tag.declaration && names.insert(tag.name.clone()) {
-                result.push(Binding {
-                    id: format!("{}:{}:ordinary:{}", self.revision, self.root, tag.name),
-                    name: tag.name.clone(),
-                    kind: "var".into(),
-                    namespace: None,
-                    dimension: None,
-                    declaration: tag.written.clone(),
-                    definition: None,
-                    identity: Identity::Ordinary,
-                });
-            }
-        }
-        let mut local_keys = HashSet::new();
-        let mut defined_names = HashSet::new();
-        for (id, definition) in self.facts.definitions.iter().enumerate() {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            defined_names.insert(definition.name);
-            let key = LocalIdentity {
-                name: definition.name,
-                dimension: definition.dimension,
-                declaration: definition.declaration,
-                definition: Some(id),
-            };
-            local_keys.insert(key);
-            result.push(self.local_binding(key));
-        }
-        for (id, declaration) in self.facts.declarations.iter().enumerate() {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            if !defined_names.contains(&declaration.name) {
-                let key = LocalIdentity {
-                    name: declaration.name,
-                    dimension: None,
-                    declaration: Some(id),
-                    definition: None,
-                };
-                local_keys.insert(key);
-                result.push(self.local_binding(key));
-            }
-        }
-        for usage in &self.facts.uses {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            let key = LocalIdentity {
-                name: usage.name,
-                dimension: usage.dimension,
-                declaration: usage.declaration,
-                definition: usage.definition,
-            };
-            if local_keys.insert(key) {
-                result.push(self.local_binding(key));
-            }
-        }
-        // Calls are retained expression facts, including valid built-in names.
-        let accepted_calls = &self.accepted_calls;
-        let mut builtin_names = HashSet::new();
-        for (id, expr) in self.model.exprs.iter() {
-            if crate::engine::control::cancelled() {
-                break;
-            }
-            if matches!(
-                expr.kind,
-                crate::engine::language::expr::ExprKind::Call { .. }
-                    | crate::engine::language::expr::ExprKind::Expectation { .. }
-                    | crate::engine::language::expr::ExprKind::SteadyState { .. }
-            ) && !accepted_calls.contains_key(&id)
-            {
-                continue;
-            }
-            let name = match expr.kind {
-                crate::engine::language::expr::ExprKind::Call { callee, .. }
-                    if declarations.accepted_kind(callee).is_none() =>
-                {
-                    Some(self.model.name(callee))
-                }
-                crate::engine::language::expr::ExprKind::Expectation { .. } => Some("EXPECTATION"),
-                crate::engine::language::expr::ExprKind::SteadyState { .. } => Some("STEADY_STATE"),
-                _ => None,
-            };
-            if let Some(name) = name {
-                let name = match name.to_ascii_lowercase().as_str() {
-                    "expectation" => "EXPECTATION".to_string(),
-                    "steady_state" => "STEADY_STATE".to_string(),
-                    "sum" => "SUM".to_string(),
-                    _ => name.to_ascii_lowercase(),
-                };
-                if !builtin_names.insert(name.clone()) {
-                    continue;
-                }
-                result.push(Binding {
-                    id: format!("{}:{}:builtin:{name}", self.revision, self.root),
-                    name,
-                    kind: "builtin_function".into(),
-                    namespace: None,
-                    dimension: None,
-                    declaration: None,
-                    definition: None,
-                    identity: Identity::Builtin,
-                });
-            }
-        }
-        result.extend((0..self.named.len()).map(|id| named::binding(self, id)));
-        result
+        declarations.get()
     }
 
     pub fn select(&self, selector: Selector<'_>) -> Result<Option<Binding>, SelectionError> {
@@ -637,27 +717,38 @@ impl SemanticModel {
             }
             _ => None,
         };
+        let name = match &selector {
+            Selector::Target { .. } => target_name.as_deref(),
+            Selector::Name(name) => Some(*name),
+            Selector::Id(_) => None,
+        };
         let candidates: Vec<_> = self
-            .binding_inventory()
-            .iter()
+            .binding_candidates(name, matches!(selector, Selector::Target { .. }))
             .filter(|binding| match &selector {
-                Selector::Name(name) => {
-                    binding.name == *name
-                        || binding.identity == Identity::Builtin
-                            && binding.name.eq_ignore_ascii_case(name)
-                }
+                Selector::Name(_) => true,
                 Selector::Id(id) => binding.id == *id,
                 Selector::Target { file, byte } => {
-                    if target_name.as_ref().is_some_and(|name| {
-                        name != &binding.name
-                            && binding.kind != "external_function"
-                            && !(binding.identity == Identity::Builtin
-                                && binding.name.eq_ignore_ascii_case(name))
-                    }) {
-                        return false;
-                    }
                     if let Identity::Named(id) = binding.identity {
                         return named::owns_target(self, id, file, *byte);
+                    }
+                    if binding.identity == Identity::Ordinary && binding.kind != "external_function"
+                    {
+                        let contains = |(target, span): (&str, Span)| {
+                            target == *file && span.start <= *byte && *byte < span.end
+                        };
+                        return self
+                            .ordinary_references(binding)
+                            .any(|site| site.written(self).is_some_and(contains))
+                            || self
+                                .call_site_inventory()
+                                .and_then(|calls| calls.get(&binding.name))
+                                .is_some_and(|sites| {
+                                    sites.iter().any(|site| {
+                                        site.written
+                                            .as_ref()
+                                            .is_some_and(|(target, span)| contains((target, *span)))
+                                    })
+                                });
                     }
                     self.references(binding, true).iter().any(|site| {
                         site.written.as_ref().is_some_and(|(target, span)| {
@@ -721,6 +812,19 @@ impl SemanticModel {
             .map(|(_, event)| self.model.name(event.name).into())
     }
 
+    fn ordinary_references(&self, binding: &Binding) -> impl Iterator<Item = &OrdinarySite> {
+        self.model
+            .intern
+            .lookup(&binding.name)
+            .and_then(|name| {
+                self.ordinary_site_inventory()
+                    .map(|sites| sites.for_name(name))
+            })
+            .into_iter()
+            .flatten()
+            .take_while(|_| !crate::engine::control::cancelled())
+    }
+
     pub fn references(&self, binding: &Binding, include_declaration: bool) -> Vec<Reference> {
         #[cfg(test)]
         REFERENCE_LOOKUPS.with(|count| count.set(count.get() + 1));
@@ -735,14 +839,9 @@ impl SemanticModel {
                     return self.external_sites(binding, include_declaration);
                 }
                 let mut result = self
-                    .model
-                    .intern
-                    .lookup(&binding.name)
-                    .and_then(|name| self.ordinary_site_inventory().get(&name))
-                    .into_iter()
-                    .flatten()
+                    .ordinary_references(binding)
                     .filter(|site| include_declaration || !site.declaration)
-                    .cloned()
+                    .map(|site| site.reference(self))
                     .collect::<Vec<_>>();
                 result.extend(self.call_sites(binding));
                 result.sort_by_key(|site| site.order);
@@ -754,11 +853,11 @@ impl SemanticModel {
 
     pub(crate) fn hover_timing(&self, word: &str) -> Option<&super::timing::TimingInfo> {
         if self.hover_timing.get().is_none() {
-            let values = super::timing::classify_variable_timing(&self.model);
+            let values = super::timing::TimingAnalysis::for_model(&self.model);
             check_cancelled().ok()?;
             let _ = self.hover_timing.set(values);
         }
-        self.hover_timing.get()?.get(word)
+        self.hover_timing.get()?.lookup(word)
     }
 
     pub(crate) fn hover_value(&self, word: &str) -> Option<f64> {
@@ -803,6 +902,14 @@ impl SemanticModel {
         (start <= byte && byte < end).then_some(Span { start, end })
     }
 
+    /// The typed roles come from accepted named callbacks, trend declarations
+    /// and external functions (including derivative and implicit names).
+    pub(crate) fn may_have_typed_names(&self) -> bool {
+        !self.named.is_empty()
+            || !self.model.trend_vars.is_empty()
+            || !self.model.external_function_names.is_empty()
+    }
+
     /// A selected display token proves an execution occurrence, even when
     /// another copy maps to the same written bytes.
     pub(crate) fn typed_at_order(&self, order: usize, spelling: &str) -> Option<Option<Binding>> {
@@ -820,11 +927,13 @@ impl SemanticModel {
         if !matches!(kind, "external_function" | "trend_var" | "log_trend_var") {
             return None;
         }
-        let binding = self.binding_inventory().iter().find(|binding| {
-            binding.identity == Identity::Ordinary
-                && binding.name == spelling
-                && binding.kind == kind
-        })?;
+        let binding = self
+            .binding_candidates(Some(spelling), false)
+            .find(|binding| {
+                binding.identity == Identity::Ordinary
+                    && binding.name == spelling
+                    && binding.kind == kind
+            })?;
         self.references(binding, true)
             .iter()
             .any(|reference| reference.order == order)
@@ -833,113 +942,88 @@ impl SemanticModel {
 
     /// All parser-owned ordinary-family sites in one cached traversal. Names
     /// are keys for joining binding metadata; equal text is never site proof.
-    pub fn accepted_ordinary_sites(&self) -> impl Iterator<Item = (&str, &Reference)> {
+    pub fn accepted_ordinary_sites(&self) -> impl Iterator<Item = (&str, &OrdinarySite)> {
         self.ordinary_site_inventory()
-            .iter()
-            .flat_map(move |(name, sites)| {
-                sites.iter().map(move |site| (self.model.name(*name), site))
-            })
+            .into_iter()
+            .flat_map(|sites| sites.rows.iter().rev())
+            .map(move |site| (self.model.name(site.name), site))
             .take_while(|_| !crate::engine::control::cancelled())
     }
 
-    fn ordinary_site_inventory(&self) -> &HashMap<Name, Vec<Reference>> {
-        self.ordinary_sites.get_or_init(|| {
-            let sites = ordinary::binding_site_inventory(&self.model);
-            let native = ordinary::native_orders(&self.model);
-            let excluded_nonordinary = ordinary::excluded_nonordinary_orders(&self.model);
-            let refused_events: HashSet<_> = self
-                .model
-                .type_event_occurrences
-                .iter()
-                .filter(|(index, _)| !self.accepted_events.contains(index))
-                .flat_map(|(_, range)| range.clone())
-                .collect();
-            let mut declarations = HashMap::<Name, HashSet<usize>>::new();
-            for (index, range) in &self.model.type_event_occurrences {
-                let event = &self.model.symbol_type_events[*index];
-                if self.accepted_events.contains(index) && !event.changed {
-                    declarations
-                        .entry(event.name)
-                        .or_default()
-                        .insert(range.start);
-                }
-            }
-            let mut result = HashMap::<Name, Vec<Reference>>::new();
-            for (order, token) in self.model.expanded_tokens.iter().enumerate() {
+    fn reference_dimension(&self, order: usize) -> Option<String> {
+        // Both an aggregate body and a use outside a model have no dimension.
+        if self.model.heterogeneous_models.is_empty() {
+            return None;
+        }
+        super::model_locals::scope_at_order(&self.model, order)
+            .flatten()
+            .map(|name| self.model.name(name).into())
+    }
+
+    fn ordinary_site_inventory(&self) -> Option<&OrdinarySites> {
+        check_cancelled().ok()?;
+        let inventory = &self.ordinary_facts().sites;
+        if inventory.get().is_none() {
+            #[cfg(test)]
+            ORDINARY_SITE_BUILDS.update(|n| n + 1);
+            let roles = ordinary::site_roles(self);
+            check_cancelled().ok()?;
+            let tokens = &self.model.expanded_tokens;
+            let through = self.parse_stop.unwrap_or(tokens.len()).min(tokens.len());
+            let (sites, expected) = ordinary::SiteNames::collect(self, &roles[..through]);
+            check_cancelled().ok()?;
+            let mut result = OrdinarySites::new(&self.model, expected + self.tags.len());
+            for (index, tag) in self.tags.iter().enumerate().rev() {
                 if crate::engine::control::cancelled() {
-                    return HashMap::new();
+                    return None;
                 }
-                if self.parse_stop.is_some_and(|stop| order >= stop)
-                    || token.kind != TokenKind::Ident
-                    || native.contains(&order)
-                    || excluded_nonordinary.contains(&order)
-                    || refused_events.contains(&order)
-                {
-                    continue;
-                }
-                let Some(name) = self.model.intern.lookup(token.text(&self.model.source)) else {
-                    continue;
-                };
-                if !sites
-                    .get(&name)
-                    .is_some_and(|sites| sites.contains(&token.span))
-                {
-                    continue;
-                }
-                let declaration = declarations
-                    .get(&name)
-                    .is_some_and(|sites| sites.contains(&order));
-                result.entry(name).or_default().push(Reference {
-                    order,
-                    span: token.span,
-                    written: self.written(token.span),
-                    role: if declaration { "declaration" } else { "use" },
-                    dimension: super::model_locals::scope_at_order(&self.model, order)
-                        .flatten()
-                        .map(|name| self.model.name(name).into()),
-                    declaration,
-                });
-            }
-            for tag in &self.tags {
                 if self
                     .parse_stop
                     .is_some_and(|stop| tag.declaration_order > stop)
                 {
                     continue;
                 }
-                if crate::engine::control::cancelled() {
-                    return HashMap::new();
-                }
                 let Some(name) = self.model.intern.lookup(&tag.name) else {
                     continue;
                 };
-                result.entry(name).or_default().push(Reference {
-                    order: tag.order.unwrap_or(tag.declaration_order),
-                    span: tag
-                        .order
+                result.prepend(
+                    name,
+                    tag.order.unwrap_or(tag.declaration_order),
+                    tag.order
                         .map(|order| self.model.expanded_tokens[order].span)
                         .unwrap_or_default(),
-                    written: tag.written.clone(),
-                    role: if tag.declaration {
-                        "declaration"
-                    } else {
-                        "tag_reference"
-                    },
-                    dimension: None,
-                    declaration: tag.declaration,
-                });
+                    tag.declaration,
+                    Some(index),
+                );
             }
-            for sites in result.values_mut() {
-                sites.sort_by_key(|site| site.order);
+            for (order, token) in tokens[..through].iter().enumerate().rev() {
+                if crate::engine::control::cancelled() {
+                    return None;
+                }
+                if token.kind != TokenKind::Ident || roles[order] == ordinary::TokenRole::Excluded {
+                    continue;
+                }
+                if let Some(name) = sites.name(&self.model, order) {
+                    result.prepend(
+                        name,
+                        order,
+                        token.span,
+                        roles[order] == ordinary::TokenRole::Declaration,
+                        None,
+                    );
+                }
             }
-            result
-        })
+            // Never publish an interrupted traversal into the shared view.
+            check_cancelled().ok()?;
+            let _ = inventory.set(result);
+        }
+        inventory.get()
     }
 
     fn collect_accepted_calls(
         model: &Model,
         accepted: &crate::engine::analysis::named_callbacks::Accepted,
-    ) -> HashMap<ExprId, (usize, Span)> {
+    ) -> Vec<(ExprId, (usize, Span))> {
         #[cfg(test)]
         ACCEPTED_CALL_COLLECTIONS.with(|count| count.set(count.get() + 1));
         let owners: HashSet<_> = accepted
@@ -951,7 +1035,7 @@ impl SemanticModel {
                 _ => None,
             })
             .collect();
-        let mut result: HashMap<_, _> = model
+        let mut result: Vec<_> = model
             .function_calls
             .iter()
             .take_while(|_| !crate::engine::control::cancelled())
@@ -974,6 +1058,19 @@ impl SemanticModel {
                     (*id, (row.keyword_order, row.operator_span))
                 }),
         );
+        // The binding inventory follows expression allocation order, not
+        // keyword order (the arguments of an outer call come first). As
+        // with the original keyed collection, the last receipt owns a call.
+        if !crate::engine::control::cancelled() {
+            result.sort_by_key(|(id, _)| id.allocation_order());
+            result.dedup_by(|later, prior| {
+                if later.0 != prior.0 {
+                    return false;
+                }
+                prior.1 = later.1;
+                true
+            });
+        }
         result
     }
 
@@ -999,12 +1096,12 @@ impl SemanticModel {
         }
         if self.call_sites.get().is_none() {
             let mut result = HashMap::<String, Vec<Reference>>::new();
-            for (id, &(order, span)) in &self.accepted_calls {
+            for &(id, (order, span)) in &self.accepted_calls {
                 if crate::engine::control::cancelled() {
                     return None;
                 }
                 use crate::engine::language::expr::ExprKind;
-                let name = match self.model.exprs.get(*id).kind {
+                let name = match self.model.exprs.get(id).kind {
                     ExprKind::Call { callee, .. } => self.model.name(callee),
                     ExprKind::Expectation { .. } => "EXPECTATION",
                     ExprKind::SteadyState { .. } => "STEADY_STATE",
@@ -1015,9 +1112,7 @@ impl SemanticModel {
                     span,
                     written: self.written(span),
                     role: "call",
-                    dimension: super::model_locals::scope_at_order(&self.model, order)
-                        .flatten()
-                        .map(|name| self.model.name(name).into()),
+                    dimension: self.reference_dimension(order),
                     declaration: false,
                 });
             }
@@ -1314,13 +1409,7 @@ impl SemanticModel {
             .and_then(SourceDocument::cached_inventory)
             .map(|inventory| {
                 let raw_targets = (!inventory.structure_complete()
-                    || inventory.macro_tokens.iter().any(|token| {
-                        matches!(
-                            token.kind,
-                            TokenKind::MacroDir | TokenKind::MacroInterp | TokenKind::MacroPrefix
-                        )
-                    })
-                    || source.contains('\r'))
+                    || inventory.original_tokens().is_none())
                 .then(OnceLock::new);
                 SourceTokens::Inventory {
                     inventory,
@@ -1329,7 +1418,10 @@ impl SemanticModel {
                 }
             })
             .unwrap_or_else(|| SourceTokens::Lexed {
-                tokens: tokenize(source),
+                tokens: self.source_documents.get(file).map_or_else(
+                    || SourceDocument::uncached_written_tokens(source),
+                    SourceDocument::written_tokens,
+                ),
                 context_may_change_from,
             });
         if crate::engine::control::cancelled() {
@@ -1416,16 +1508,15 @@ mod tests;
 /// The caller supplies exactly the owners it checked. This closes over edited
 /// sources within that set; equal spelling in an unrelated owner adds no edit.
 pub(crate) fn rename(
-    owners: &[SemanticModel],
+    owners: &[impl std::borrow::Borrow<SemanticModel>],
     selected_owner: usize,
     binding: &Binding,
     replacement: &str,
 ) -> Result<Rename, Refusal> {
     check_cancelled()?;
-    let selected = owners.get(selected_owner).ok_or(SOURCE)?;
+    let selected = owners.get(selected_owner).ok_or(SOURCE)?.borrow();
     if !selected
-        .binding_inventory()
-        .iter()
+        .binding_candidates(Some(&binding.name), false)
         .any(|current| current.id == binding.id)
     {
         return Err(Refusal::new(
@@ -1473,6 +1564,7 @@ pub(crate) fn rename(
     loop {
         let mut added = false;
         for (index, owner) in owners.iter().enumerate() {
+            let owner = owner.borrow();
             if crate::engine::control::cancelled() {
                 break;
             }
@@ -1489,8 +1581,7 @@ pub(crate) fn rename(
             owner.prove_conditional_edit(&binding.name, replacement)?;
             let owner_targets = if binding.is_local() {
                 let compatible: Vec<_> = owner
-                    .binding_inventory()
-                    .iter()
+                    .binding_candidates(Some(&binding.name), false)
                     .filter(|other| {
                         other.is_local()
                             && other.name == binding.name
@@ -1509,8 +1600,7 @@ pub(crate) fn rename(
                 targets
             } else if matches!(binding.identity, Identity::Named(_)) {
                 let mut compatible: Vec<_> = owner
-                    .binding_inventory()
-                    .iter()
+                    .binding_candidates(Some(&binding.name), false)
                     .filter(|other| {
                         matches!(other.identity, Identity::Named(_))
                             && other.name == binding.name
@@ -1558,7 +1648,7 @@ pub(crate) fn rename(
         if crate::engine::control::cancelled() {
             break;
         }
-        let owner = &owners[*index];
+        let owner = owners[*index].borrow();
         if let Some(other) = affected_bindings.get(index)
             && let Identity::Local(key) = other.identity
             && owner
@@ -1605,7 +1695,7 @@ pub(crate) fn rename(
         edits,
         roots: affected
             .into_iter()
-            .map(|index| owners[index].root.clone())
+            .map(|index| owners[index].borrow().root.clone())
             .collect(),
     })
 }

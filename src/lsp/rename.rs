@@ -4,20 +4,24 @@ use super::*;
 use crate::engine::analysis::symbols::{self, Selector, SemanticModel};
 use crate::engine::workspace::include_resolver::normalize_uri;
 
-fn source_index(text: &str) -> LineIndex {
-    LineIndex::new(&crate::engine::language::parser::normalize_newlines(text))
-}
-
 #[cfg(test)]
 thread_local! {
     static CAPTURE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REFERENCE_SOURCE_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn reference_source_index(text: &str) -> LineIndex {
+fn reference_source_index(view: &SemanticModel, file: &str, text: &str) -> Arc<LineIndex> {
     #[cfg(test)]
     REFERENCE_SOURCE_INDEXES.with(|indexes| indexes.set(indexes.get() + 1));
-    source_index(text)
+    view.source_index(file)
+        .unwrap_or_else(|| Arc::new(LineIndex::written(text)))
+}
+
+fn cursor_byte(inner: &Inner, pos: &TextDocumentPositionParams) -> Option<u32> {
+    let uri = &pos.text_document.uri;
+    let text = &inner.document(uri)?.text;
+    let index = inner.written_index(uri, text);
+    Some(index.offset_utf16(text, span_pos(pos.position)))
 }
 
 pub(super) const SOURCE: &str = symbols::SOURCE.message;
@@ -55,7 +59,8 @@ pub(super) fn decide(
     let doc = inner.document(uri).ok_or(SOURCE)?;
     let text = doc.text.clone();
     let version = doc.version;
-    let byte = source_index(&text).offset_utf16(&text, span_pos(pos.position));
+    let index = inner.written_index(uri, &text);
+    let byte = index.offset_utf16(&text, span_pos(pos.position));
     if inner.context_ambiguous(uri) {
         return Err("Choose a model owner before requesting Rename for this file.".into());
     }
@@ -190,11 +195,14 @@ pub(super) fn decide(
             let source = inner
                 .workspace
                 .source_for_normalized_key(&edit.file)
-                .ok_or(MAPPING)?
-                .to_owned();
+                .ok_or(MAPPING)?;
             sources.insert(
                 edit.file.clone(),
-                (target_uri, source_index(&source), source),
+                (
+                    target_uri,
+                    inner.workspace.written_index(&edit.file, source),
+                    source,
+                ),
             );
         }
         let (target_uri, index, source) = sources.get(&edit.file).ok_or(MAPPING)?;
@@ -229,7 +237,7 @@ pub(super) fn decide(
         }
     }
     Ok(Decision {
-        range: span_range(&source_index(&text), &text, selected_span),
+        range: span_range(&index, &text, selected_span),
         edit: versioned_workspace_edit(inner, changes),
         roots,
     })
@@ -240,8 +248,7 @@ pub(super) fn decide(
 /// get a target when every known owner agrees on its written declaration.
 pub(super) fn definition(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Option<Location> {
     let uri = &pos.text_document.uri;
-    let text = inner.document(uri)?.text.clone();
-    let byte = source_index(&text).offset_utf16(&text, span_pos(pos.position));
+    let byte = cursor_byte(inner, pos)?;
     let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
     let roots = inner.context_roots(uri);
     let mut agreed = None;
@@ -252,7 +259,8 @@ pub(super) fn definition(inner: &mut Inner, pos: &TextDocumentPositionParams) ->
         let target = naming_edit_url(inner, &root, &file)?;
         let source = view.sources.get(&file)?;
         source.get(span.start as usize..span.end as usize)?;
-        let location = Location::new(target, span_range(&source_index(source), source, span));
+        let index = reference_source_index(&view, &file, source);
+        let location = Location::new(target, span_range(&index, source, span));
         if agreed.as_ref().is_some_and(|prior| prior != &location) {
             return None;
         }
@@ -266,8 +274,7 @@ pub(super) fn references(
     pos: &TextDocumentPositionParams,
     include_declaration: bool,
 ) -> Option<Vec<Location>> {
-    let text = inner.document(&pos.text_document.uri)?.text.clone();
-    let byte = source_index(&text).offset_utf16(&text, span_pos(pos.position));
+    let byte = cursor_byte(inner, pos)?;
     let file =
         crate::engine::workspace::include_resolver::normalize_uri(pos.text_document.uri.as_str());
     let mut roots = inner.context_roots(&pos.text_document.uri);
@@ -278,6 +285,7 @@ pub(super) fn references(
         roots.push(pos.text_document.uri.clone());
     }
     let mut locations = Vec::new();
+    let mut seen = HashSet::new();
     for root in roots {
         let view = typed_names::root_view(inner, &root)?;
         let binding = view.select(Selector::Target { file: &file, byte }).ok()??;
@@ -297,7 +305,7 @@ pub(super) fn references(
                 .or_insert_with(|| {
                     Some((
                         naming_edit_url(inner, &root, file)?,
-                        reference_source_index(source),
+                        reference_source_index(&view, file, source),
                     ))
                 })
                 .as_ref()
@@ -305,7 +313,7 @@ pub(super) fn references(
                 continue;
             };
             let location = Location::new(uri.clone(), span_range(index, source, span));
-            if !locations.contains(&location) {
+            if seen.insert((location.uri.clone(), model_map::range_key(location.range))) {
                 locations.push(location);
             }
         }
@@ -441,7 +449,7 @@ mod read_tests {
         assert_eq!(
             REFERENCE_SOURCE_INDEXES.with(std::cell::Cell::get),
             2,
-            "references must build one source index per captured written file"
+            "references must acquire the index once per captured written file"
         );
         assert_eq!(
             CAPTURE_COUNT.with(std::cell::Cell::get),

@@ -613,6 +613,40 @@ mod tests {
             ])
         );
         assert_eq!(tint, json!([[3, 4]]));
+
+        // Every possible file boundary around the substitution must be
+        // respected. Losing one location cannot move any other ID or tint.
+        for mask in 0..32 {
+            let cuts: Vec<u32> = [1, 2, 3, 7, 8]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, cut)| (mask & (1 << i) != 0).then_some(cut))
+                .collect();
+            let (all, tint) = project(&cuts, None);
+            let start = if cuts.contains(&3) { 3 } else { 2 };
+            assert_eq!(tint, json!([[start, 4]]), "cuts={cuts:?}");
+            let rows = all.as_array().unwrap();
+            let mut end = 0;
+            for (i, row) in rows.iter().enumerate() {
+                let span = &row["written_location"];
+                let written = Span::new(
+                    span[0].as_u64().unwrap() as usize,
+                    span[1].as_u64().unwrap() as usize,
+                );
+                assert_eq!(written.start, end, "cuts={cuts:?} row={row}");
+                end = written.end;
+                assert!(
+                    cuts.iter().all(|&cut| cut <= written.start || end <= cut),
+                    "cuts={cuts:?} row={row}"
+                );
+                let mut expected = rows.clone();
+                expected.remove(i);
+                let (rest, after) = project(&cuts, Some(written));
+                assert_eq!(rest, Value::Array(expected), "cuts={cuts:?} skipped={i}");
+                assert_eq!(after, tint, "cuts={cuts:?} skipped={i}");
+            }
+            assert_eq!(end, 9, "cuts={cuts:?}");
+        }
     }
 
     #[test]

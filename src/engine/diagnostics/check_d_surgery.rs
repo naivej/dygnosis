@@ -122,7 +122,7 @@ fn check_not_found(surgery: &EquationSurgery, out: &mut Vec<Diagnostic>) {
 /// at the loop index, so it can name a symbol that was not excluded; the editor names
 /// the variable that was excluded twice.
 fn check_excluded_twice(surgery: &EquationSurgery, out: &mut Vec<Diagnostic>) {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
     for row in &surgery.removed {
         if crate::engine::control::cancelled() {
             return Default::default();
@@ -130,7 +130,7 @@ fn check_excluded_twice(surgery: &EquationSurgery, out: &mut Vec<Diagnostic>) {
         let Some(name) = row.endogenous.as_deref() else {
             continue;
         };
-        if seen.contains(&name) {
+        if !seen.insert(name) {
             push(
                 out,
                 surgery.span,
@@ -141,7 +141,6 @@ fn check_excluded_twice(surgery: &EquationSurgery, out: &mut Vec<Diagnostic>) {
                 ),
             );
         }
-        seen.push(name);
     }
 }
 

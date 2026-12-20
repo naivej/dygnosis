@@ -189,19 +189,6 @@ fn warn(span: Span, code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(span, Severity::Warning, code, message)
 }
 
-/// Interned declarations of any symbol type, with their identifier spans.
-fn declared_names(model: &Model) -> Vec<(Name, Span)> {
-    model
-        .endogenous
-        .iter()
-        .chain(&model.exogenous)
-        .chain(&model.deterministic_exogenous)
-        .chain(&model.parameters)
-        .chain(&model.retyped_trend_decls)
-        .map(|d| (d.name, d.span))
-        .collect()
-}
-
 /// Expression ids parsed in model context: model equations, `var(deflator=…)`
 /// and `ramsey_constraints` bodies. Trend names are legal here.
 fn model_context_expr_ids(model: &Model) -> Vec<ExprId> {
@@ -413,10 +400,8 @@ fn epilogue_parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
             callback_order(model, "epilogue_unknown_call", index),
         ));
     }
-    for (&id, &order) in &model.constructor_orders {
-        if model.constructor_scopes.get(&id)
-            != Some(&crate::engine::language::constructor::DataTreeScope::Epilogue)
-        {
+    for (id, receipt) in model.constructor_receipts.iter() {
+        if receipt.scope != crate::engine::language::constructor::DataTreeScope::Epilogue {
             continue;
         }
         let expression = model.exprs.get(id);
@@ -434,7 +419,7 @@ fn epilogue_parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
             }
             _ => continue,
         };
-        out.push((err(expression.span, code, message), order));
+        out.push((err(expression.span, code, message), receipt.order));
     }
     out.sort_by_key(|(_, order)| *order);
     out
@@ -613,77 +598,90 @@ fn check_load_params(ws: &Workspace, model: &Model, abs_path: &str) -> Vec<Diagn
         return vec![err(*span, "E306", format!("Can't open {file}"))];
     };
     let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for name in load_file_names(&text) {
+    // The loader reads the symbol table at this statement. Classify each
+    // declaration once, using the parser's dense Name IDs. An ordinary
+    // declaration takes precedence over a trend or other unsupported slot.
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Unknown,
+        Unsupported,
+        Accepted,
+    }
+    let mut slots = vec![Slot::Unknown; model.intern.len()];
+    let mut unsupported = |name: Name, declaration: Span| {
+        if declaration.start < span.start {
+            slots[name.index()] = Slot::Unsupported;
+        }
+    };
+    for assignment in &model.epilogue {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        if !seen.insert(name.clone()) {
+        unsupported(assignment.name, assignment.span);
+    }
+    for stmt in &model.external_functions {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        if let Some((id, location)) = stmt.name {
+            unsupported(id, location);
+        }
+        for derivative in [stmt.first_deriv, stmt.second_deriv] {
+            if let Some(DerivSpec::Named(id, location)) = derivative {
+                unsupported(id, location);
+            }
+        }
+    }
+    for trend in &model.trend_vars {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        unsupported(trend.name, trend.span);
+    }
+    for declaration in model
+        .endogenous
+        .iter()
+        .chain(&model.exogenous)
+        .chain(&model.deterministic_exogenous)
+        .chain(&model.parameters)
+        .chain(&model.retyped_trend_decls)
+    {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        if declaration.span.start < span.start {
+            slots[declaration.name.index()] = Slot::Accepted;
+        }
+    }
+    let mut seen = HashSet::new();
+    // The file contains whitespace-separated name/value pairs. Only
+    // refusals and warnings need deduplication, in order of first appearance.
+    for name in text.split_whitespace().step_by(2) {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        let slot = model
+            .intern
+            .lookup(name)
+            .map_or(Slot::Unknown, |id| slots[id.index()]);
+        if matches!(slot, Slot::Accepted) || !seen.insert(name) {
             continue;
         }
-        let declared = declared_names(model)
-            .into_iter()
-            .any(|(id, decl_span)| model.name(id) == name && decl_span.start < span.start);
-        if declared {
-            continue;
-        }
-        if is_unsupported_slot(model, &name, span.start) {
+        if matches!(slot, Slot::Unsupported) {
             out.push(err(
                 *span,
                 "E380",
                 format!("Unsupported variable type for {name} in load_params_and_steady_state"),
             ));
-            continue;
+        } else {
+            out.push(warn(
+                *span,
+                "W204",
+                format!("Unknown symbol {name} in {file}"),
+            ));
         }
-        out.push(warn(
-            *span,
-            "W204",
-            format!("Unknown symbol {name} in {file}"),
-        ));
     }
     out
-}
-
-/// True when a declared name sits in a slot the loader's four-way type switch
-/// does not accept: an `epilogue` helper, an `external_function` name (the
-/// `name=` value or a value named by `first_deriv_provided` /
-/// `second_deriv_provided`), or a trend variable.
-///
-/// All three are positional, like `declared_names`: the loader's constructor
-/// reads the symbol table as parsing reaches the statement, so a name declared
-/// only *after* it is still unknown and 7.1 warns `Unknown symbol` (probed on
-/// the epilogue and the `external_function` shapes).
-fn is_unsupported_slot(model: &Model, name: &str, pos: u32) -> bool {
-    if model
-        .epilogue
-        .iter()
-        .any(|a| model.name(a.name) == name && a.span.start < pos)
-    {
-        return true;
-    }
-    if model.external_functions.iter().any(|stmt| {
-        let own = stmt
-            .name
-            .is_some_and(|(id, span)| model.name(id) == name && span.start < pos);
-        let derived = [stmt.first_deriv, stmt.second_deriv].iter().any(|spec| {
-            matches!(spec, Some(DerivSpec::Named(id, span)) if model.name(*id) == name && span.start < pos)
-        });
-        own || derived
-    }) {
-        return true;
-    }
-    model
-        .trend_vars
-        .iter()
-        .any(|t| model.name(t.name) == name && t.span.start < pos)
-}
-
-/// `name value` pairs, whitespace separated: `f >> symb_name >> value` reads both.
-fn load_file_names(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .step_by(2)
-        .map(str::to_string)
-        .collect()
 }
 
 fn resolve_beside(abs_path: &str, name: &str) -> std::path::PathBuf {
@@ -1377,31 +1375,32 @@ fn check_pair_lists_with_orders(model: &Model) -> Vec<(Diagnostic, usize)> {
 fn check_shock_group_labels(model: &Model) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let rows = &model.shock_groups;
-    let mut bounds = model.shock_group_block_starts.clone();
-    bounds.push(rows.len());
-    for window in bounds.windows(2) {
+    // The last row for a label wins within one block. Walk backwards to
+    // see it first and put emitted warnings back in written order once.
+    let mut end = rows.len();
+    for &start in model.shock_group_block_starts.iter().rev() {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        let (start, end) = (window[0], window[1]);
-        for (i, group) in rows[start..end].iter().enumerate() {
+        let mut seen = HashSet::new();
+        for group in rows[start..end].iter().rev() {
             if crate::engine::control::cancelled() {
-                return Default::default();
+                return Vec::new();
             }
-            let rest = &rows[start + i + 1..end];
-            if !rest.iter().any(|later| later.label == group.label) {
-                continue;
+            if !seen.insert(group.label.as_str()) {
+                out.push(warn(
+                    group.label_span,
+                    "W205",
+                    format!(
+                        "shock group label '{}' has been reused. Only using the last definition.",
+                        group.label
+                    ),
+                ));
             }
-            out.push(warn(
-                group.label_span,
-                "W205",
-                format!(
-                    "shock group label '{}' has been reused. Only using the last definition.",
-                    group.label
-                ),
-            ));
         }
+        end = start;
     }
+    out.reverse();
     out
 }
 

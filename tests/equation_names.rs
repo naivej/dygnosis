@@ -407,6 +407,16 @@ async fn naming_on_i208(
 
 #[tokio::test]
 async fn included_writing_notes_keep_owner_context_until_last_helper_closes() {
+    // A helper keeps the saved owner alive. Locations reported from the
+    // sibling use its own UTF-16 columns until the last helper closes.
+    for prefix in ["", "/*α*/", "/*😀*/", "/*é λ😀*/ "] {
+        for end in ["\n", "\r\n"] {
+            check_included_writing_owner(prefix, end).await;
+        }
+    }
+}
+
+async fn check_included_writing_owner(prefix: &str, end: &str) {
     let dir = std::env::temp_dir().join(format!(
         "dygnosis-writing-owner-{}-{}",
         std::process::id(),
@@ -419,19 +429,21 @@ async fn included_writing_notes_keep_owner_context_until_last_helper_closes() {
     let root = dir.join("root.mod");
     let decl = dir.join("decl.inc");
     let eq = dir.join("eq.inc");
-    let root_text = "// 😀 root\n@#include \"decl.inc\"\nmodel;\n@#include \"eq.inc\"\nend;\n";
-    let decl_text = "/*😀*/var y;\n";
-    let eq_text = "/*😀*/ y = 2;\n";
-    fs::write(&root, root_text).unwrap();
+    let root_text = "// 😀 root\n@#include \"decl.inc\"\nmodel;\n@#include \"eq.inc\"\nend;\n"
+        .replace('\n', end);
+    let decl_text = format!("{prefix}var y;{end}");
+    let eq_text = format!("{prefix} y = 2;{end}");
+    let start = prefix.encode_utf16().count() as u32;
+    fs::write(&root, &root_text).unwrap();
     fs::write(&decl, decl_text).unwrap();
-    fs::write(&eq, eq_text).unwrap();
+    fs::write(&eq, &eq_text).unwrap();
     let root_uri = file_url(&root);
     let decl_uri = file_url(&decl);
     let eq_uri = file_url(&eq);
     let (service, _socket) = new_service();
     service
         .inner()
-        .did_open(open_params(root_uri.clone(), root_text.into(), 1))
+        .did_open(open_params(root_uri.clone(), root_text, 1))
         .await;
 
     let root_notes = items(&service, &root_uri).await;
@@ -451,14 +463,14 @@ async fn included_writing_notes_keep_owner_context_until_last_helper_closes() {
         .unwrap();
     assert_eq!(
         long_name.range,
-        Range::new(Position::new(0, 6), Position::new(0, 9))
+        Range::new(Position::new(0, start), Position::new(0, start + 3))
     );
     let equations = items(&service, &eq_uri).await;
     assert!(equations.iter().all(|diag| diag_code(diag) != "I208"));
 
     service
         .inner()
-        .did_open(open_params(eq_uri.clone(), eq_text.into(), 1))
+        .did_open(open_params(eq_uri.clone(), eq_text, 1))
         .await;
     let action = naming_on_i208(&service, &root_uri)
         .await
@@ -467,10 +479,10 @@ async fn included_writing_notes_keep_owner_context_until_last_helper_closes() {
     assert_eq!(edits_for(&action, &eq_uri).len(), 1);
     assert!(edits_for(&action, &root_uri).is_empty());
 
-    let named = "/*😀*/ [name='law'] y = 0;\n";
+    let named = format!("{prefix} [name='law'] y = 0;{end}");
     service
         .inner()
-        .did_change(change_params(eq_uri.clone(), named.into(), 2))
+        .did_change(change_params(eq_uri.clone(), named, 2))
         .await;
     assert!(
         items(&service, &eq_uri)

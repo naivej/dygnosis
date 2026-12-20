@@ -15,8 +15,23 @@ use crate::engine::language::macro_source::MacroSource;
 use crate::engine::language::model::{AssignmentIndex, Model};
 use crate::engine::language::span::{LineIndex, Span};
 use crate::engine::workspace::Workspace;
-use crate::engine::workspace::include_resolver::normalize_uri;
 use crate::engine::workspace::model_map::{SourceOccurrence, WrittenSegment};
+
+// Resolve once, on the first span that needs projection. All rows on this
+// side of the comparison refer to the same immutable joined input.
+fn project_segments<'a>(
+    workspace: &'a mut Workspace,
+    root: &'a str,
+) -> impl FnMut(Span) -> Vec<WrittenSegment> + 'a {
+    let mut origins = None;
+    move |span| {
+        origins
+            .get_or_insert_with(|| workspace.effective_origins(root))
+            .as_ref()
+            .map(|map| map.map_segments(span))
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Coordinates {
@@ -58,7 +73,86 @@ pub(crate) struct ComparisonInput {
     snapshot_commit: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! { static OWNER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Semantic pages can refer only to their retained rows and references.
+/// Collect the whole snapshot's owners, including counterpart openers. The
+/// structural wire also exposes unchanged names, so it requests all targets.
+#[derive(Default)]
+struct SemanticTargets<'a> {
+    statements: HashSet<usize>,
+    orders: HashSet<usize>,
+    written_equations: HashSet<usize>,
+    equations: HashSet<usize>,
+    names: HashSet<&'a str>,
+}
+
+impl<'a> SemanticTargets<'a> {
+    fn capture(diff: &'a ModelDiff, side: Side) -> Self {
+        let mut targets = Self::default();
+        for row in &diff.semantic.rows {
+            let (own, other) = match side {
+                Side::Before => (&row.before, &row.after),
+                Side::After => (&row.after, &row.before),
+            };
+            if let Some(own) = own {
+                targets.proof(own.provenance.as_ref());
+                if matches!(
+                    row.family,
+                    SemanticFamily::Symbols | SemanticFamily::Parameters
+                ) {
+                    targets.names.insert(&row.name);
+                }
+                targets.equations.extend(own.equation_index);
+            } else if let Some(other) = other {
+                targets.statements.extend(other.counterpart_statement);
+            }
+        }
+        for reference in &diff.semantic.references {
+            if reference.side == side {
+                targets.proof(reference.provenance.as_ref());
+            }
+        }
+        targets
+    }
+
+    fn proof(&mut self, proof: Option<&OccurrenceProvenance>) {
+        if let Some(proof) = proof {
+            self.statements.extend(proof.statement_id);
+            self.orders.extend(proof.parse_order);
+            self.written_equations.extend(proof.equation_id);
+        }
+    }
+}
+
 impl ComparisonInput {
+    pub(crate) fn for_semantic_diff(
+        workspace: &mut Workspace,
+        root: &str,
+        root_uri: Option<&str>,
+        revision: Option<String>,
+        model: &Model,
+        diff: &ModelDiff,
+        side: Side,
+    ) -> Self {
+        let shocks = diff.shock_setup_changes.iter().map(|change| match side {
+            Side::Before => change.before.as_ref(),
+            Side::After => change.after.as_ref(),
+        });
+        let selection = SemanticTargets::capture(diff, side);
+        Self::capture_targets(
+            workspace,
+            root,
+            root_uri,
+            revision,
+            model,
+            shocks,
+            Some(&selection),
+        )
+        .with_written_facts(workspace, root, model, diff, side)
+    }
+
     pub(crate) fn capture<'a>(
         workspace: &mut Workspace,
         root: &str,
@@ -67,15 +161,23 @@ impl ComparisonInput {
         model: &Model,
         shocks: impl Iterator<Item = Option<&'a ShockSetting>>,
     ) -> Self {
-        let root_key = if workspace.is_overlay_only() {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
-        let report = workspace.expand_report(root).cloned();
+        Self::capture_targets(workspace, root, root_uri, revision, model, shocks, None)
+    }
+
+    fn capture_targets<'a>(
+        workspace: &mut Workspace,
+        root: &str,
+        root_uri: Option<&str>,
+        revision: Option<String>,
+        model: &Model,
+        shocks: impl Iterator<Item = Option<&'a ShockSetting>>,
+        selected: Option<&SemanticTargets<'_>>,
+    ) -> Self {
+        let root_key = workspace.document_key(root);
+        let report = workspace.capture_report(root);
         let complete = report
             .as_ref()
-            .is_some_and(|report| report.complete && report.model_map.complete)
+            .is_some_and(|report| report.complete() && report.map_complete())
             && workspace.includes_complete(root);
         // snapshot_sources normalizes each captured file once. Navigation can
         // render many references to that file without cloning or rescanning it.
@@ -93,6 +195,12 @@ impl ComparisonInput {
                 Some((key.clone(), source))
             })
             .collect();
+        let need_names = selected.is_none_or(|s| !s.names.is_empty());
+        let mut assignment_owners = if need_names {
+            vec![None; model.param_assignments.len()]
+        } else {
+            Vec::new()
+        };
         let mut input = Self {
             root_uri: root_uri.map(str::to_owned),
             root_key,
@@ -115,7 +223,17 @@ impl ComparisonInput {
             statement_ranges: model
                 .statements
                 .iter()
-                .map(|statement| (statement.id, statement.token_range.clone()))
+                .map(|statement| {
+                    #[cfg(test)]
+                    OWNER_VISITS.update(|total| total + 1);
+                    if let Some(AssignmentIndex::Parameter(i)) = statement.assignment
+                        && let Some(owner) = assignment_owners.get_mut(i)
+                    {
+                        owner.get_or_insert(statement.id);
+                    }
+                    (statement.id, statement.token_range.clone())
+                })
+                .filter(|(id, _)| selected.is_none_or(|s| s.statements.contains(id)))
                 .collect(),
             snapshot_id: None,
             snapshot_commit: None,
@@ -123,15 +241,20 @@ impl ComparisonInput {
         let Some(report) = report.filter(|_| complete) else {
             return input;
         };
-        for (id, source) in report.model_map.statements.iter().enumerate() {
+        let mut segments = project_segments(workspace, root);
+        for id in 0..report.statement_count() {
+            if selected.is_some_and(|s| !s.statements.contains(&id)) {
+                continue;
+            }
             if let Some(statement) = model
                 .statements
                 .get(id)
                 .filter(|statement| statement.id == id)
+                && let Some(source) = report.statement(id)
             {
                 input.statements.insert(
                     id,
-                    target(format!("s{id}"), source, statement.dimension.clone()),
+                    target(format!("s{id}"), &source, statement.dimension.clone()),
                 );
                 let opener_range =
                     if statement.kind == crate::engine::language::model::StatementKind::Block {
@@ -149,19 +272,19 @@ impl ComparisonInput {
                         Target {
                             occurrence_id: format!("s{id}:opener"),
                             dimension: statement.dimension.clone(),
-                            segments: workspace.map_effective_segments(
-                                root,
-                                crate::engine::language::span::Span::new(
-                                    first.span.start as usize,
-                                    last.span.end as usize,
-                                ),
-                            ),
+                            segments: segments(crate::engine::language::span::Span::new(
+                                first.span.start as usize,
+                                last.span.end as usize,
+                            )),
                         },
                     );
                 }
             }
         }
-        for (id, row) in report.model_map.equations.iter().enumerate() {
+        for (id, row) in report.equations().iter().enumerate() {
+            if selected.is_some_and(|s| !s.written_equations.contains(&id)) {
+                continue;
+            }
             let Some(written) = model
                 .written_equations
                 .get(id)
@@ -178,18 +301,35 @@ impl ComparisonInput {
                 ),
             );
         }
-        for (written, source) in model
+        let mut declaration_sources = HashMap::with_capacity(
+            selected.map_or(model.written_declarations.len(), |s| s.names.len()),
+        );
+        for (index, written) in model
             .written_declarations
             .iter()
-            .zip(&report.model_map.declarations)
+            .take(report.declaration_count())
+            .enumerate()
         {
+            #[cfg(test)]
+            OWNER_VISITS.update(|total| total + 1);
+            if selected.is_none_or(|s| s.names.contains(model.name(written.declaration.name))) {
+                declaration_sources
+                    .entry((written.declaration.name, written.declaration.parse_order))
+                    .or_insert(index);
+            }
+            if selected.is_some_and(|s| !s.orders.contains(&written.declaration.parse_order)) {
+                continue;
+            }
+            let Some(source) = report.declaration(index) else {
+                continue;
+            };
             input.declarations.insert(
                 written.declaration.parse_order,
                 (
                     written.statement_id,
                     target(
                         format!("d{}", written.declaration.parse_order),
-                        source,
+                        &source,
                         written
                             .declaration
                             .heterogeneity
@@ -198,88 +338,93 @@ impl ComparisonInput {
                 ),
             );
         }
-        for row in &report.model_map.equations {
-            if let Some(number) = row.number {
+        for row in report.equations() {
+            if let Some(number) = row.number
+                && selected.is_none_or(|s| s.equations.contains(&(number - 1)))
+            {
                 input.equations.insert(
                     (row.dimension.clone(), number - 1),
                     target(format!("e{}", row.id), &row.source, row.dimension.clone()),
                 );
             }
         }
-        // Match the exact assignment index used by the structural last_assignment helper. A
-        // later macro copy can share its written span and still be the winner.
-        for (index, assignment) in model.param_assignments.iter().enumerate() {
-            let name = model.name(assignment.name).to_owned();
-            input.parameters.remove(&name);
-            if let Some(statement) = model.statements.iter().find(|statement| {
-                matches!(statement.assignment, Some(AssignmentIndex::Parameter(i)) if i == index)
-            })
-                && let Some(source) = report.model_map.statements.get(statement.id) {
-                    input.parameters.insert(name, target(format!("s{}", statement.id), source, None));
+        if need_names {
+            // Match the exact assignment index used by the structural last_assignment helper. A
+            // later macro copy can share its written span and still be the winner.
+            for (index, assignment) in model.param_assignments.iter().enumerate() {
+                if selected.is_some_and(|s| !s.names.contains(model.name(assignment.name))) {
+                    continue;
                 }
-        }
-        // The metadata comparison takes the first final declaration after this
-        // same span ordering. Match its parse-order occurrence, never its name
-        // or a repeated written span alone.
-        let mut declarations = model.final_decls(&["var", "varexo", "varexo_det", "parameters"]);
-        declarations.sort_by_key(|decl| (decl.span.start, decl.span.end));
-        for decl in declarations {
-            let name = model.name(decl.name).to_owned();
-            if input.symbols.contains_key(&name) {
-                continue;
+                let name = model.name(assignment.name).to_owned();
+                input.parameters.remove(&name);
+                if let Some(id) = assignment_owners[index]
+                    && let Some(source) = report.statement(id)
+                {
+                    input
+                        .parameters
+                        .insert(name, target(format!("s{id}"), &source, None));
+                }
             }
-            let source = model
-                .written_declarations
-                .iter()
-                .position(|written| {
-                    written.declaration.name == decl.name
-                        && written.declaration.parse_order == decl.parse_order
-                })
-                .and_then(|index| report.model_map.declarations.get(index))
-                .or_else(|| {
-                    // A retyped implicit local has a proven type-event site,
-                    // although no declaration keyword was written there.
-                    let event = model
-                        .type_event_occurrences
-                        .iter()
-                        .find(|(index, range)| {
-                            let event = &model.symbol_type_events[*index];
-                            !event.changed
-                                && event.name == decl.name
-                                && range.end == decl.parse_order
-                        })?
-                        .0;
-                    report
-                        .model_map
-                        .type_events
-                        .iter()
-                        .find(|(index, _)| *index == event)
-                        .map(|(_, source)| source)
-                });
-            if let Some(source) = source {
-                input.symbols.insert(
-                    name,
-                    target(
-                        format!("d{}", decl.parse_order),
-                        source,
-                        model
-                            .final_heterogeneity(decl)
-                            .map(|dimension| model.name(dimension).to_owned()),
-                    ),
-                );
+            // The metadata comparison takes the first final declaration after this
+            // same span ordering. Match its parse-order occurrence, never its name
+            // or a repeated written span alone.
+            let mut declarations =
+                model.final_decls(&["var", "varexo", "varexo_det", "parameters"]);
+            if let Some(selection) = selected {
+                declarations.retain(|decl| selection.names.contains(model.name(decl.name)));
             }
-        }
-        for (name, parameter) in &mut input.parameters {
-            parameter.dimension = input
-                .symbols
-                .get(name)
-                .and_then(|symbol| symbol.dimension.clone());
+            declarations.sort_by_key(|decl| (decl.span.start, decl.span.end));
+            for decl in declarations {
+                let name = model.name(decl.name).to_owned();
+                if input.symbols.contains_key(&name) {
+                    continue;
+                }
+                let source = declaration_sources
+                    .get(&(decl.name, decl.parse_order))
+                    .and_then(|&index| report.declaration(index))
+                    .or_else(|| {
+                        // A retyped implicit local has a proven type-event site,
+                        // although no declaration keyword was written there.
+                        let event = model
+                            .type_event_occurrences
+                            .iter()
+                            .find(|(index, range)| {
+                                let event = &model.symbol_type_events[*index];
+                                !event.changed
+                                    && event.name == decl.name
+                                    && range.end == decl.parse_order
+                            })?
+                            .0;
+                        report.type_event(event)
+                    });
+                if let Some(source) = source {
+                    input.symbols.insert(
+                        name,
+                        target(
+                            format!("d{}", decl.parse_order),
+                            &source,
+                            model
+                                .final_heterogeneity(decl)
+                                .map(|dimension| model.name(dimension).to_owned()),
+                        ),
+                    );
+                }
+            }
+            for (name, parameter) in &mut input.parameters {
+                parameter.dimension = input
+                    .symbols
+                    .get(name)
+                    .and_then(|symbol| symbol.dimension.clone());
+            }
         }
         for block in &model.conditional_forecast_paths {
             for row in &block.rows {
                 let Some(order) = row.parse_order else {
                     continue;
                 };
+                if selected.is_some_and(|s| !s.orders.contains(&order)) {
+                    continue;
+                }
                 let Some(parent) = model.statements.iter().find(|statement| {
                     statement.name == "conditional_forecast_paths"
                         && statement.token_range.contains(&order)
@@ -315,27 +460,18 @@ impl ComparisonInput {
                 input.forecast_paths.insert(
                     (parent.id, order),
                     [
-                        workspace.map_effective_segments(
-                            root,
-                            crate::engine::language::span::Span::new(
-                                first_open.span.start as usize,
-                                last_open.span.end as usize,
-                            ),
-                        ),
-                        workspace.map_effective_segments(
-                            root,
-                            crate::engine::language::span::Span::new(
-                                row.span.start as usize,
-                                last.span.end as usize,
-                            ),
-                        ),
-                        workspace.map_effective_segments(
-                            root,
-                            crate::engine::language::span::Span::new(
-                                first_close.span.start as usize,
-                                last_close.span.end as usize,
-                            ),
-                        ),
+                        segments(crate::engine::language::span::Span::new(
+                            first_open.span.start as usize,
+                            last_open.span.end as usize,
+                        )),
+                        segments(crate::engine::language::span::Span::new(
+                            row.span.start as usize,
+                            last.span.end as usize,
+                        )),
+                        segments(crate::engine::language::span::Span::new(
+                            first_close.span.start as usize,
+                            last_close.span.end as usize,
+                        )),
                     ],
                 );
             }
@@ -347,7 +483,7 @@ impl ComparisonInput {
                     Target {
                         occurrence_id: format!("h{}", setting.occurrence_id),
                         dimension: setting.heterogeneity.clone(),
-                        segments: workspace.map_effective_segments(root, span),
+                        segments: segments(span),
                     },
                 );
             }
@@ -480,6 +616,7 @@ impl ComparisonInput {
         diff: &ModelDiff,
         side: Side,
     ) -> Self {
+        let mut segments = project_segments(workspace, root);
         for row in &diff.semantic.rows {
             if !written_family(row.family) {
                 continue;
@@ -546,7 +683,7 @@ impl ComparisonInput {
                         start: tokens.first()?.span.start,
                         end: tokens.last()?.span.end,
                     };
-                    Some(workspace.map_effective_segments(root, span))
+                    Some(segments(span))
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(parts) = parts {
@@ -1691,6 +1828,142 @@ mod tests {
     use crate::engine::comparison::semantic_diff::{
         ChangeKind, ComparisonScope, RowSide, SemanticFamily, SemanticRow,
     };
+
+    #[test]
+    fn semantic_navigation_retains_only_reachable_targets() {
+        // A small change should not copy the entire workspace's jump table.
+        // A missing parent, declaration, equation copy or reference must not
+        // silently substitute a nearby target when building a later page.
+        for n in [4, 30] {
+            let root = "proof:main";
+            let model = format!(
+                "parameters p; p=1;\n@#for i in 1:{n}\nvar x@{{i}};\n@#endfor\nmodel;\n@#for i in 1:{n}\n[name='eq@{{i}}'] x@{{i}}=p;\n@#endfor\nend;\nstoch_simul(order=1);"
+            );
+            for (from, to) in [
+                ("", ""),
+                ("p=1;", "p=2;"),
+                ("=p;", "=p+1;"),
+                ("order=1", "order=2,nograph"),
+                ("x@{i}", "y@{i}"),
+                ("var x@{i};", "var x@{i} (long_name='Income');"),
+                ("stoch_simul(order=1);", ""),
+            ] {
+                let build = |text: &str| {
+                    let mut ws = Workspace::new();
+                    ws.update_document(root, text);
+                    let parsed = ws.get_effective_model(root).unwrap().clone();
+                    (ws, parsed)
+                };
+                let (mut left, a) = build(&model);
+                let (mut right, b) = build(&model.replace(from, to));
+                use crate::engine::comparison::ComparisonModel;
+                let diff = crate::engine::comparison::compare_captured_models(
+                    ComparisonModel::new(&a, None),
+                    ComparisonModel::new(&b, None),
+                    None,
+                    None,
+                );
+                let capture = |ws: &mut Workspace, model: &Model, side| {
+                    let all =
+                        ComparisonInput::capture(ws, root, None, None, model, std::iter::empty())
+                            .with_written_facts(ws, root, model, &diff, side);
+                    let selected = ComparisonInput::for_semantic_diff(
+                        ws, root, None, None, model, &diff, side,
+                    );
+                    (all, selected)
+                };
+                let (old, selected_old) = capture(&mut left, &a, Side::Before);
+                let (new, selected_new) = capture(&mut right, &b, Side::After);
+                let render = |before: &ComparisonInput, after: &ComparisonInput| {
+                    let mut result = diff.clone();
+                    populate_written_statements(&mut result, before, after);
+                    semantic_wire(&result, before, after, Coordinates::Mcp)
+                };
+                assert_eq!(
+                    render(&old, &new),
+                    render(&selected_old, &selected_new),
+                    "{n}, {from} -> {to}"
+                );
+                if from.is_empty() {
+                    assert!(old.symbols.len() >= n);
+                    assert!(selected_old.statements.is_empty() && selected_old.symbols.is_empty());
+                    assert!(
+                        selected_new.equations.is_empty() && selected_new.declarations.is_empty()
+                    );
+                } else {
+                    assert!(!diff.semantic.rows.is_empty(), "{n}, {from} -> {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_writes_and_declarations_keep_their_exact_navigation_owners_in_one_pass() {
+        // Searching the statement and declaration lists from scratch for each
+        // name was quadratic. A name-only index can choose an earlier macro copy.
+        use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+        let path =
+            std::env::temp_dir().join(format!("comparison owners #{}.mod", std::process::id()));
+        let root = path.to_str().unwrap();
+        let mut lookup_cost = None;
+        for n in [2, 9, 100] {
+            let source = format!(
+                "parameters p;\n@#for i in 1:{n}\nparameters q@{{i}};\np = @{{i}}; q@{{i}} = p;\n@#endfor\n"
+            );
+            let mut workspace = Workspace::new();
+            workspace.update_document(root, &source);
+            let model = workspace.get_effective_model(root).unwrap().clone();
+            OWNER_VISITS.set(0);
+            PATH_LOOKUPS.set(0);
+            let input = ComparisonInput::capture(
+                &mut workspace,
+                root,
+                None,
+                None,
+                &model,
+                std::iter::empty(),
+            );
+            // The same captured file must not be reopened for every opener.
+            let lookups = PATH_LOOKUPS.get();
+            assert_eq!(
+                lookups,
+                *lookup_cost.get_or_insert(lookups),
+                "{n} variables"
+            );
+            for name in std::iter::once(String::from("p")).chain((1..=n).map(|i| format!("q{i}"))) {
+                let winner = model
+                    .param_assignments
+                    .iter()
+                    .rposition(|row| model.name(row.name) == name)
+                    .unwrap();
+                let owner = model
+                    .statements
+                    .iter()
+                    .find(
+                        |s| matches!(s.assignment,Some(AssignmentIndex::Parameter(i)) if i==winner),
+                    )
+                    .unwrap();
+                let decl = model
+                    .written_declarations
+                    .iter()
+                    .find(|d| model.name(d.declaration.name) == name)
+                    .unwrap();
+                assert_eq!(
+                    input.parameters[&name].occurrence_id,
+                    format!("s{}", owner.id)
+                );
+                assert_eq!(
+                    input.symbols[&name].occurrence_id,
+                    format!("d{}", decl.declaration.parse_order)
+                );
+            }
+            assert!(
+                OWNER_VISITS.get() <= model.statements.len() + model.written_declarations.len(),
+                "{} owner checks for {n} variables",
+                OWNER_VISITS.get()
+            );
+        }
+    }
 
     #[test]
     fn semantic_targets_require_consistent_private_occurrence_proof() {

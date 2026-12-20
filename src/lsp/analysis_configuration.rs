@@ -23,9 +23,10 @@ struct RootSelection {
 
 impl AnalysisState {
     pub(super) fn paths_for(&self, root: &Url) -> Option<&[PathBuf]> {
-        self.roots
-            .get(&normalize_uri(root.as_str()))
-            .and_then(|state| state.paths.as_deref())
+        self.paths_for_key(&normalize_uri(root.as_str()))
+    }
+    pub(super) fn paths_for_key(&self, key: &str) -> Option<&[PathBuf]> {
+        self.roots.get(key).and_then(|state| state.paths.as_deref())
     }
     pub(super) fn generation(&self, root: &Url) -> u64 {
         self.roots
@@ -234,7 +235,7 @@ fn site_rows(
                 "Source directive presentation reached the work allowance.",
             )
         })?;
-    let index = LineIndex::new(source.source());
+    let index = source.source_index();
     let file = if root.scheme() == "untitled" && normalize_uri(root.as_str()) == key {
         None
     } else {
@@ -858,10 +859,9 @@ mod tests {
         inner.docs.insert(
             root.clone(),
             OpenDoc {
+                overlay_key: normalize_uri(root.as_str()),
                 text: text.into(),
                 version,
-                diagnostics: Vec::new(),
-                library: Vec::new(),
             },
         );
     }
@@ -991,7 +991,7 @@ mod tests {
             projected
                 .availability
                 .iter()
-                .find(|row| row.source_id == inactive.source_id)
+                .find(|row| row.source_id == inactive.source_id.render())
                 .unwrap()
                 .availability,
             crate::engine::analysis_configuration::SourceAvailability::Inactive

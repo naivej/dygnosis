@@ -1,8 +1,10 @@
 //! E010 equation-count diagnostics.
 
-use crate::engine::analysis::equations::count_gap;
+use crate::engine::analysis::equations::{
+    aggregate_count, planner_expected_delta, unreferenced_endogenous,
+};
 use crate::engine::diagnostics::{Diagnostic, Severity};
-use crate::engine::language::model::{Equation, Model, PolicyCommand};
+use crate::engine::language::model::{Decl, Equation, Model, PolicyCommand};
 use crate::engine::language::span::Span;
 
 pub fn check_e010(model: &Model) -> Vec<Diagnostic> {
@@ -13,27 +15,20 @@ pub fn check_e010(model: &Model) -> Vec<Diagnostic> {
         return Vec::new();
     }
 
-    let gap = count_gap(model);
-    let n_eq = gap.n_equations;
-    let n_endo = gap.n_endogenous;
-    if n_eq == 0 && n_endo == 0 && gap.expected_delta.is_none() {
-        return Vec::new();
-    }
-    let fire = match gap.expected_delta {
-        Some(exp) => gap.delta != exp,
-        None => gap.delta != 0,
-    };
-    if !fire {
+    let n_eq = aggregate_count(model);
+    let endogenous = model.final_endogenous();
+    let n_endo = endogenous.len();
+    let expected = planner_expected_delta(model);
+    if n_eq as i32 - n_endo as i32 == expected.unwrap_or(0) {
         return Vec::new();
     }
 
     let span = mismatch_span(model);
-    if gap.expected_delta.is_some() {
+    if expected.is_some() {
         return vec![planner_e010(model, span, n_eq, n_endo)];
     }
     if n_endo > n_eq
-        && let Some(linked) =
-            link_unused_endo(model, span, n_eq, n_endo, &gap.unreferenced_endogenous)
+        && let Some(linked) = link_unused_endo(model, span, n_eq, &endogenous)
     {
         return vec![linked];
     }
@@ -118,14 +113,17 @@ fn link_unused_endo(
     model: &Model,
     span: Span,
     n_eq: usize,
-    n_endo: usize,
-    unreferenced: &[String],
+    endogenous: &[&Decl],
 ) -> Option<Diagnostic> {
     if !model.equations.iter().any(is_static) {
         return None;
     }
 
+    // Only this form of W013 can use the identifier walk. Agent requests
+    // for the full count gap always include unreferenced names.
+    let n_endo = endogenous.len();
     let n_missing = n_endo - n_eq;
+    let unreferenced = unreferenced_endogenous(model, endogenous);
     if unreferenced.is_empty() || unreferenced.len() > n_missing + 2 {
         return None;
     }

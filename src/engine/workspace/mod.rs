@@ -14,6 +14,8 @@ mod configuration_tests;
 pub mod include_resolver;
 mod input_read;
 pub mod model_map;
+mod report;
+pub(crate) use report::ReportSnapshot;
 mod source_declarations;
 pub(crate) use source_declarations::DeclarationLookup;
 mod source_structure;
@@ -55,7 +57,7 @@ fn analysis_configuration_id(
 use self::companion::{CompanionKind, CompanionRecord};
 use crate::engine::analysis::source_inventory::SourceInventory;
 use crate::engine::analysis_configuration::*;
-use crate::engine::language::expand::{ExpandReport, NavigationSource, SpliceSegment};
+use crate::engine::language::expand::{ExpandReport, MapRequest, NavigationSource, SpliceSegment};
 use crate::engine::language::macro_expand::{IncompleteReason, MacroEvalError};
 use crate::engine::language::macro_expr::MacroBudget;
 use crate::engine::language::macro_source::MacroSource;
@@ -63,7 +65,7 @@ use crate::engine::language::model::Model;
 use crate::engine::language::span::Span;
 use crate::engine::macro_work::MacroWorkLimit;
 use crate::engine::workspace::include_resolver::{
-    is_virtual_uri, normalize_separators, normalize_uri, path_key, resolve_companion_path,
+    Candidates, aliases_current, is_virtual_uri, normalize_separators, normalize_uri, path_key,
     resolve_include_path, resolve_scoped_include_path, uri_to_path,
 };
 
@@ -103,22 +105,129 @@ pub struct IncludeRecords {
     pub unresolved: Vec<UnresolvedInclude>,
 }
 
+/// Only the standalone parse of these exact document bytes uses this gate.
+/// Parsing runs outside the mutex. A cancelled or panicking producer leaves
+/// no value and releases readers to try again with their own allowance.
+#[derive(Default)]
+struct DocumentParse {
+    running: Mutex<bool>,
+    finished: std::sync::Condvar,
+    #[cfg(test)]
+    waiter: OnceLock<std::sync::mpsc::Sender<()>>,
+}
+
+struct Parsing<'a>(&'a DocumentParse);
+
+impl Drop for Parsing<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.finished.notify_all();
+    }
+}
+
+impl DocumentParse {
+    fn wait(&self, flag: Option<&AtomicBool>) -> Option<std::sync::MutexGuard<'_, bool>> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if *running && let Some(waiter) = self.waiter.get() {
+            let _ = waiter.send(());
+        }
+        while *running {
+            // Each request keeps its own cancellation flag.
+            if let Some(flag) = flag {
+                if crate::engine::control::flag_cancelled(Some(flag)) {
+                    return None;
+                }
+                running = self
+                    .finished
+                    .wait_timeout(running, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            } else {
+                running = self
+                    .finished
+                    .wait(running)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        Some(running)
+    }
+
+    fn begin(&self, flag: Option<&AtomicBool>) -> Option<Parsing<'_>> {
+        *self.wait(flag)? = true;
+        Some(Parsing(self))
+    }
+}
+
+use crate::engine::analysis::SnapshotCache;
+
+/// A digit edit moves the syntax to the next generation. Keep only local
+/// facts for the exact old input. File lookups and projections run again.
+struct PreviousChecks {
+    source: Arc<MacroSource>,
+    limit: MacroWorkLimit,
+    positions: SnapshotCache<Vec<crate::engine::diagnostics::Diagnostic>>,
+    callbacks: SnapshotCache<crate::engine::analysis::named_callbacks::Accepted>,
+    sites: SnapshotCache<companion::CompanionSites>,
+}
+
+enum PreviousEdit {
+    Syntax(Arc<Model>),
+    Checks(Box<PreviousChecks>),
+}
+
+struct PreviousBody {
+    syntax: crate::engine::language::parser::ReusableBody,
+    written: Option<Arc<SourceInventory>>,
+    restored: Option<Box<PreviousChecks>>,
+}
+
+/// Evidence of the exact pair that passed the parser's value-only test.
+#[cfg(feature = "mcp-reuse")]
+pub(crate) struct LiteralEdit {
+    before: Weak<Model>,
+    after: Weak<Doc>,
+}
+
 struct Doc {
     source: Arc<String>,
-    source_index: OnceLock<Arc<crate::engine::language::span::LineIndex>>,
+    source_index: crate::engine::language::span::SourceLines,
     model: OnceLock<Arc<Model>>,
+    parsing: DocumentParse,
+    previous: Mutex<Option<PreviousBody>>,
     source_inventory: Mutex<Vec<(MacroWorkLimit, Arc<SourceInventory>)>>,
     macro_source: Mutex<Option<Arc<MacroSource>>>,
+    previous_lexer: Weak<MacroSource>,
     work_limit: MacroWorkLimit,
     overlay: bool,
     input_generation: u64,
 }
 
 impl Doc {
+    fn new(
+        source: Arc<String>,
+        work_limit: MacroWorkLimit,
+        overlay_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            source,
+            source_index: Default::default(),
+            model: OnceLock::new(),
+            parsing: DocumentParse::default(),
+            previous: Mutex::new(None),
+            source_inventory: Mutex::new(Vec::new()),
+            macro_source: Mutex::new(None),
+            previous_lexer: Weak::new(),
+            work_limit,
+            overlay: overlay_generation.is_some(),
+            input_generation: overlay_generation.unwrap_or_default(),
+        }
+    }
+
     fn source_index(&self) -> Arc<crate::engine::language::span::LineIndex> {
         Arc::clone(self.source_index.get_or_init(|| {
-            Arc::new(crate::engine::language::span::LineIndex::new(
-                &crate::engine::language::parser::normalize_newlines(&self.source),
+            Arc::new(crate::engine::language::span::LineIndex::written(
+                &self.source,
             ))
         }))
     }
@@ -159,8 +268,27 @@ impl Doc {
             *cached = Some(Arc::clone(source));
             return Ok(Arc::clone(source));
         }
-        let source = MacroSource::build(Arc::clone(&self.source), budget)?;
+        let mut source = MacroSource::build_with_lines(
+            Arc::clone(&self.source),
+            budget,
+            Arc::clone(&self.source_index),
+        )?;
         debug_assert!(source.work_used <= budget.work_limit().get());
+        // Both written requests and the parser use the new source. Move
+        // eligible tokens before either can start a duplicate scan.
+        if let Some(previous) = self
+            .previous
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            && let Some(source) = Arc::get_mut(&mut source)
+        {
+            previous.syntax.prepare_lexer(source);
+        } else if let Some(previous) = self.previous_lexer.upgrade()
+            && let Some(source) = Arc::get_mut(&mut source)
+        {
+            source.reuse_plain_boundaries(&previous);
+        }
         *cached = Some(Arc::clone(&source));
         Ok(source)
     }
@@ -197,9 +325,34 @@ impl Doc {
             cancellation.clone(),
         ));
         let inventory = Arc::new(match source {
-            Ok(source) => {
-                SourceInventory::build_from_macro_source(source, work_limit, cancellation.clone())?
-            }
+            Ok(source) => SourceInventory::build_from_macro_source(
+                source,
+                Some(&|| {
+                    // For a plain stream the reader can either join the
+                    // parser or recover an already parsed body before the
+                    // diagnostic worker arrives. Never start a cold parse
+                    // here for an unrelated branch or allowance.
+                    if work_limit != self.work_limit {
+                        return None;
+                    }
+                    let ready = self.parsing.wait(cancellation.as_deref())?;
+                    if let Some(model) = self.model.get() {
+                        return Some(Arc::clone(model));
+                    }
+                    if self
+                        .previous
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return None;
+                    }
+                    drop(ready);
+                    self.model(cancellation.clone()).cloned()
+                }),
+                work_limit,
+                cancellation.clone(),
+            )?,
             Err(error) => {
                 if crate::engine::control::flag_cancelled(cancellation.as_deref()) {
                     return None;
@@ -224,7 +377,32 @@ impl Doc {
     /// An acquired include needs only its source for execution in its parent.
     /// Parse it independently only when a standalone document query needs it.
     fn model(&self, cancellation: Option<Arc<AtomicBool>>) -> Option<&Arc<Model>> {
-        let mut budget = MacroBudget::with_limit(self.work_limit, cancellation);
+        self.model_capturing(cancellation, None)
+    }
+
+    fn model_capturing(
+        &self,
+        cancellation: Option<Arc<AtomicBool>>,
+        capture: Option<&mut Option<crate::engine::language::macro_expand::CompletedMacroTrace>>,
+    ) -> Option<&Arc<Model>> {
+        let budget = MacroBudget::with_limit(self.work_limit, cancellation);
+        let flag = budget.cancellation();
+        if crate::engine::control::flag_cancelled(flag.as_deref()) {
+            return None;
+        }
+        if let Some(model) = self.model.get() {
+            return Some(model);
+        }
+        let producer = self.parsing.begin(flag.as_deref())?;
+        self.build_model(producer, budget, capture)
+    }
+
+    fn build_model(
+        &self,
+        _producer: Parsing<'_>,
+        mut budget: MacroBudget,
+        capture: Option<&mut Option<crate::engine::language::macro_expand::CompletedMacroTrace>>,
+    ) -> Option<&Arc<Model>> {
         let flag = budget.cancellation();
         if crate::engine::control::flag_cancelled(flag.as_deref()) {
             return None;
@@ -233,20 +411,64 @@ impl Doc {
             return Some(model);
         }
         let source = self.macro_source(&mut budget).ok()?;
-        let model = crate::engine::language::parser::parse_configured_with_budget(
+        let previous = self
+            .previous
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let (previous, restored, written) = match previous {
+            Some(p) => (Some(p.syntax), p.restored, p.written),
+            None => (None, None, None),
+        };
+        let mut model = crate::engine::language::parser::parse_configured_capturing(
             &self.source,
             &[],
             &[],
             &mut budget,
             None,
-            Some(source),
+            crate::engine::language::parser::ParseReuse {
+                source: Some(source),
+                previous,
+                keep_model_names: true,
+            },
+            capture,
         );
         // A canceled parser can retain unfinished facts without a macro reason.
         // Shared document caches must publish only an uninterrupted parse.
         if crate::engine::control::flag_cancelled(flag.as_deref()) {
             return None;
         }
-        let _ = self.model.set(Arc::new(model));
+        // Only unprojected checks of the exact same plain input can
+        // survive undo. Disk, macro and configured results stay separate.
+        if self.overlay
+            && model
+                .macro_source
+                .as_ref()
+                .is_some_and(|source| source.is_plain())
+        {
+            if let Some(check) = restored
+                && model.parse_completed
+                && !model.macro_incomplete()
+            {
+                model.local_diagnostics = check.positions;
+                model.callbacks = check.callbacks;
+                model.companion_sites = check.sites;
+            }
+            model.local_diagnostics.enable();
+        }
+        // A concurrent source reader may already hold the inventory
+        // lock while waiting for this parse. Let it finish independently.
+        if let Some(prior) = written
+            && let Ok(mut cache) = self.source_inventory.try_lock()
+            && cache.is_empty()
+            && let Some(rows) = SourceInventory::after_literal_edit(prior, &model)
+        {
+            if crate::engine::control::flag_cancelled(flag.as_deref()) {
+                return None;
+            }
+            cache.push((self.work_limit, rows));
+        }
+        let _ = self.model.set(crate::engine::analysis::snapshot(model));
         self.model.get()
     }
 
@@ -265,6 +487,8 @@ impl Doc {
             source: Arc::clone(&self.source),
             source_index: self.source_index.clone(),
             model: OnceLock::new(),
+            parsing: DocumentParse::default(),
+            previous: Mutex::new(None),
             source_inventory: Mutex::new(
                 self.source_inventory
                     .lock()
@@ -272,6 +496,7 @@ impl Doc {
                     .clone(),
             ),
             macro_source: Mutex::new(source),
+            previous_lexer: Weak::new(),
             work_limit,
             overlay: self.overlay,
             input_generation: self.input_generation,
@@ -290,6 +515,17 @@ pub(crate) struct SourceDocument {
 }
 
 impl SourceDocument {
+    /// A retained semantic view must use the control of the request reading
+    /// its lazy inventories, even after the capturing worker has stopped.
+    pub(crate) fn use_current_request(mut self) -> Self {
+        self.cancellation = None;
+        self
+    }
+    fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.cancellation
+            .clone()
+            .or_else(crate::engine::control::current)
+    }
     pub(crate) fn source(&self) -> &str {
         &self.doc.source
     }
@@ -301,7 +537,7 @@ impl SourceDocument {
     }
     pub(crate) fn inventory(&self) -> Option<Arc<SourceInventory>> {
         self.doc
-            .source_inventory_with_limit(self.work_limit, self.cancellation.clone())
+            .source_inventory_with_limit(self.work_limit, self.cancellation())
     }
     pub(crate) fn cached_inventory(&self) -> Option<Arc<SourceInventory>> {
         self.doc
@@ -316,7 +552,7 @@ impl SourceDocument {
         self.doc
             .macro_source(&mut MacroBudget::with_limit(
                 self.work_limit,
-                self.cancellation.clone(),
+                self.cancellation(),
             ))
             .ok()
     }
@@ -326,6 +562,26 @@ impl SourceDocument {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+    /// A raw query never builds an inert parse or requests macro execution.
+    pub(crate) fn written_tokens(&self) -> Arc<Vec<crate::engine::language::lexer::Token>> {
+        if let Some(inventory) = self.cached_inventory()
+            && let Some(tokens) = inventory.original_tokens()
+        {
+            return Arc::clone(tokens);
+        }
+        // Comments, strings and directives must end at the same lines as
+        // in the parser. A lone CR becomes one LF, preserving byte offsets.
+        match self.cached_macro_source() {
+            Some(source) => source.raw_tokens(&source.normalized),
+            None => Self::uncached_written_tokens(self.source()),
+        }
+    }
+    pub(crate) fn uncached_written_tokens(
+        text: &str,
+    ) -> Arc<Vec<crate::engine::language::lexer::Token>> {
+        let normalized = crate::engine::language::parser::normalized_source(text);
+        Arc::new(crate::engine::language::lexer::tokenize(&normalized))
     }
     pub(crate) fn has_conditional_source(&self) -> bool {
         self.macro_source().is_none_or(|source| {
@@ -358,7 +614,7 @@ struct SplicedSource {
     /// Leftover include-directive indent / line endings for source layout.
     gaps: Vec<crate::engine::language::macro_expand::SourceLayoutGap>,
     includes_complete: bool,
-    navigation: NavigationSource,
+    navigation_available: bool,
     include_search: Vec<PathBuf>,
     /// A bound reached before joined text could be allocated or scanned.
     limit: Option<IncompleteReason>,
@@ -384,11 +640,86 @@ struct SplicedSource {
     work_used: usize,
 }
 
+impl SplicedSource {
+    fn navigation(&self) -> NavigationSource<'_> {
+        if self.navigation_available {
+            NavigationSource::Mapped {
+                text: &self.text,
+                segments: &self.segments,
+            }
+        } else {
+            NavigationSource::Unavailable
+        }
+    }
+
+    /// A single root segment at line one has the same line coordinates as
+    /// an independent parse, and cannot inject an evaluation or hide a gap.
+    fn is_root_segment(&self, key: &str) -> bool {
+        let [segment] = self.segments.as_slice() else {
+            return false;
+        };
+        self.gaps.is_empty()
+            && segment.file.as_deref() == Some(key)
+            && segment.spliced == Span::new(0, self.text.len())
+            && segment.origin == segment.spliced
+            && segment.line == 1
+            && segment.evaluation.is_none()
+    }
+
+    // The splicer keeps original lone CR bytes while the parser and
+    // expansion renderer both consume the same normalized LF bytes.
+    fn plain_original(&self, source: &MacroSource) -> bool {
+        source.is_plain() && *source.original == self.text
+    }
+}
+
+enum TraceOwner {
+    Joined(Weak<SplicedSource>),
+    Original(Weak<MacroSource>),
+}
+
 struct PendingMacroTrace {
     root: String,
-    owner: Weak<SplicedSource>,
+    owner: TraceOwner,
     limit: MacroWorkLimit,
     trace: crate::engine::language::macro_expand::CompletedMacroTrace,
+}
+
+impl PendingMacroTrace {
+    fn original(
+        root: &str,
+        model: &Model,
+        trace: crate::engine::language::macro_expand::CompletedMacroTrace,
+    ) -> Option<Self> {
+        Some(Self {
+            root: root.to_owned(),
+            owner: TraceOwner::Original(Arc::downgrade(model.macro_source.as_ref()?)),
+            limit: model.macro_work_limit,
+            trace,
+        })
+    }
+
+    fn matches(&self, spliced: &Arc<SplicedSource>, limit: MacroWorkLimit) -> bool {
+        if self.limit != limit {
+            return false;
+        }
+        match &self.owner {
+            TraceOwner::Joined(owner) => owner.ptr_eq(&Arc::downgrade(spliced)),
+            // Disk loading can precede include discovery. An unchanged,
+            // unconfigured root must still own the exact scanned input.
+            TraceOwner::Original(owner) => {
+                spliced.execution_inputs.is_none()
+                    && spliced.limit.is_none()
+                    && spliced.refusal.is_none()
+                    && spliced.is_root_segment(&self.root)
+                    && spliced.macro_source.as_ref().is_some_and(|source| {
+                        owner.ptr_eq(&Arc::downgrade(source))
+                            && (*source.normalized == spliced.text
+                                || spliced.plain_original(source))
+                    })
+            }
+        }
+    }
 }
 
 /// Immutable written origins for a batch of locations in one analyzed input.
@@ -396,6 +727,16 @@ struct PendingMacroTrace {
 pub(crate) struct EffectiveOrigins(Arc<SplicedSource>);
 
 impl EffectiveOrigins {
+    /// A single copied segment must own both the bytes and the EOF anchor.
+    pub(crate) fn identity_file(&self, full: Span) -> Option<&str> {
+        match self.0.segments.as_slice() {
+            [only] if only.spliced == full && only.origin == full && full.end > 0 => {
+                only.file.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn visit_written_in(&self, file: &str, span: Span, mut visit: impl FnMut(Span)) {
         let segments = &self.0.segments;
         let first = segments.partition_point(|segment| segment.spliced.end <= span.start);
@@ -436,6 +777,11 @@ impl EffectiveOrigins {
     }
 
     pub(crate) fn map(&self, span: Span) -> Option<(String, Span)> {
+        self.map_borrowed(span)
+            .map(|(file, span)| (file.to_owned(), span))
+    }
+
+    pub(crate) fn map_borrowed(&self, span: Span) -> Option<(&str, Span)> {
         let segments = &self.0.segments;
         // Splicing appends ordered, non-overlapping ranges. Empty evaluation
         // markers share their insertion point but never own a source byte.
@@ -448,7 +794,7 @@ impl EffectiveOrigins {
                     .last()
                     .filter(|s| span.start == s.spliced.end && s.spliced.start < s.spliced.end)
             })?;
-        let file = segment.file.clone()?;
+        let file = segment.file.as_deref()?;
         let delta = span.start.saturating_sub(segment.spliced.start);
         let len = span.end.saturating_sub(span.start);
         Some((
@@ -542,18 +888,55 @@ struct RetainedRoot {
     guards: BTreeMap<String, InputFile>,
     model: Arc<Model>,
     source: Arc<SplicedSource>,
-    expansion: Option<Arc<ExpandReport>>,
+    expansion: Option<Arc<ReportSnapshot>>,
     records: IncludeRecords,
-    companions: Option<Vec<CompanionRecord>>,
-    candidates: HashSet<String>,
+    companions: Option<Arc<[CompanionRecord]>>,
+    candidates: Candidates,
     owners: HashSet<String>,
     retained_bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Proofs own exactly the bytes that were observed. An overlay can share its
+/// immutable document text. A disk read retains the original encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InputBytes {
+    Overlay(Arc<String>),
+    Disk(Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for InputBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Overlay(source) => source.as_bytes(),
+            Self::Disk(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+impl Hash for InputBytes {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Keep the same revision for identical bytes across open and close.
+        self[..].hash(state);
+    }
+}
+
+impl InputBytes {
+    fn decoded(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Overlay(source) => std::borrow::Cow::Borrowed(source.as_str()),
+            Self::Disk(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => std::borrow::Cow::Borrowed(text),
+                Err(_) => std::borrow::Cow::Owned(bytes.iter().copied().map(char::from).collect()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct InputFile {
     overlay: bool,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<InputBytes>,
     exists: bool,
     directory: bool,
     identity: Option<String>,
@@ -563,13 +946,22 @@ pub(crate) struct InputFile {
 }
 
 impl InputFile {
+    fn matches_source(&self, source: &str) -> bool {
+        self.bytes
+            .as_deref()
+            .is_some_and(|bytes| match std::str::from_utf8(bytes) {
+                Ok(text) => text == source,
+                Err(_) => bytes.iter().copied().map(char::from).eq(source.chars()),
+            })
+    }
+
     pub(crate) fn captured_bytes(&self) -> usize {
         if self.directory {
             return 0;
         }
         self.length
             .and_then(|length| usize::try_from(length).ok())
-            .unwrap_or_else(|| self.bytes.as_ref().map_or(0, Vec::len))
+            .unwrap_or_else(|| self.bytes.as_deref().map_or(0, <[u8]>::len))
     }
 }
 
@@ -589,6 +981,7 @@ pub(crate) struct SourceIncludeLookup {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SOURCE_LOOKUP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ROOT_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static INPUT_REVISION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -611,9 +1004,10 @@ pub struct InputGuard {
 }
 
 /// Compact provenance retained by workspace reports after parsed caches expire.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct InputStamps {
     files: BTreeMap<String, u64>,
+    aliases: BTreeMap<String, String>,
     root: String,
     work_limit: MacroWorkLimit,
 }
@@ -630,6 +1024,31 @@ impl InputStamps {
     }
 }
 
+/// Supplied snapshots keep all exact names and immutable document bodies.
+/// A mutation, including applying an edit proposal, detaches the index first.
+#[derive(Clone, Default)]
+struct Documents(Arc<HashMap<String, Arc<Doc>>>);
+
+impl std::ops::Deref for Documents {
+    type Target = HashMap<String, Arc<Doc>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Documents {
+    fn insert(&mut self, key: String, doc: Arc<Doc>) {
+        Arc::make_mut(&mut self.0).insert(key, doc);
+    }
+}
+
+impl std::ops::DerefMut for Documents {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 /// URI/path-keyed document index plus include graph walks.
 #[derive(Default)]
 pub struct Workspace {
@@ -640,7 +1059,9 @@ pub struct Workspace {
     source_projections: Vec<source_structure::SourceProjection>,
     source_declarations: Vec<source_declarations::CachedSource>,
     retained_roots: Vec<RetainedRoot>,
-    docs: HashMap<String, Arc<Doc>>,
+    // Only the live editor owns an undo candidate, never worker snapshots.
+    previous_edit: Option<(String, PreviousEdit)>,
+    docs: Documents,
     search_paths: Vec<PathBuf>,
     root_search_paths: HashMap<String, Vec<PathBuf>>,
     default_macro_work_limit: MacroWorkLimit,
@@ -649,15 +1070,16 @@ pub struct Workspace {
     virtual_roots: HashSet<String>,
     unnamed_roots: HashSet<String>,
     // Retain input provenance when model/source caches are cleared.
-    dependency_candidates: HashMap<String, HashSet<String>>,
+    dependency_candidates: HashMap<String, Candidates>,
     input_snapshots: HashMap<String, BTreeMap<String, InputFile>>,
     include_owners: HashMap<String, HashSet<String>>,
+    diagnostic_roots: Option<Arc<[String]>>,
     effective: HashMap<String, Arc<Model>>,
     spliced: HashMap<String, Arc<SplicedSource>>,
-    expand: HashMap<String, Arc<ExpandReport>>,
+    expand: HashMap<String, Arc<ReportSnapshot>>,
     macro_trace: Option<PendingMacroTrace>,
     records: HashMap<String, IncludeRecords>,
-    companions: HashMap<String, Vec<CompanionRecord>>,
+    companions: HashMap<String, Arc<[CompanionRecord]>>,
     /// When set, document text and `@#include` targets come only from overlays.
     overlay_only: bool,
     /// Request cancellation; absent for existing editor and comparison calls.
@@ -678,8 +1100,10 @@ impl Workspace {
         limits: (usize, usize),
         captured_guards: Option<(&[InputGuard], &[InputGuard])>,
     ) -> Result<(), ConfigurationError> {
-        let old = self.comparison_guards(root);
-        let new = after.comparison_guards(after_root);
+        let before_key = self.document_key(root);
+        let after_key = after.document_key(after_root);
+        let old = self.input_snapshots.get(&before_key);
+        let new = after.input_snapshots.get(&after_key);
         let (mut files, mut bytes) = (0usize, 0usize);
         for (input, previous) in [(old, None), (new, old.filter(|_| common_current))] {
             for (file, fact) in input.into_iter().flatten() {
@@ -710,7 +1134,15 @@ impl Workspace {
                 }
             }
         }
-        if !self.input_snapshot_is_current(root) || !after.input_snapshot_is_current(after_root) {
+        // The overlap above has identical inputs. Observe its disk paths once
+        // at this boundary and still check both independently loaded texts.
+        let shared_disk =
+            old.filter(|_| common_current && !self.overlay_only && !after.overlay_only);
+        if !self.aliases_current_at(&before_key)
+            || !after.aliases_current_at(&after_key)
+            || !self.snapshot_matches(old, None)
+            || !after.snapshot_matches(new, shared_disk)
+        {
             return Err(ConfigurationError::new(
                 "INPUT_CHANGED",
                 "Comparison inputs changed while reading them. Refresh the comparison.",
@@ -788,23 +1220,64 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn comparison_guards(&self, root: &str) -> Option<&BTreeMap<String, InputFile>> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+    fn input_snapshot(&self, root: &str) -> Option<&BTreeMap<String, InputFile>> {
+        let key = self.document_key(root);
         self.input_snapshots.get(&key)
     }
 
     pub(crate) fn comparison_inputs_match(&self, root: &str, live: &Workspace) -> bool {
         !self.cancelled()
             && self.input_snapshot_is_current(root)
-            && self.comparison_guards(root).is_some_and(|guards| {
+            && self.input_snapshot(root).is_some_and(|guards| {
                 guards
                     .iter()
                     .all(|(file, fact)| !self.cancelled() && live.input_file(file) == *fact)
             })
+    }
+
+    /// Only an already parsed standalone overlay can seed an edited
+    /// supplied document. Spliced models and disk inputs are ineligible.
+    #[cfg(feature = "mcp-reuse")]
+    pub(crate) fn supplied_body_for_edit(&self, root: &str) -> Option<Weak<Model>> {
+        if !self.overlay_only || self.snapshot_lookup.is_some() {
+            return None;
+        }
+        let doc = self.docs.get(root)?;
+        doc.model.get().map(Arc::downgrade)
+    }
+
+    /// The caller must hold both owners for the lifetime of the new
+    /// workspace. Check the edit outside the connection lock, then claim
+    /// its exact predecessor before sharing any of its allocations.
+    #[cfg(feature = "mcp-reuse")]
+    pub(crate) fn reuse_literal_edit(
+        &mut self,
+        root: &str,
+        previous: &Arc<Model>,
+        claim: impl FnOnce() -> bool,
+    ) -> Option<LiteralEdit> {
+        if !self.overlay_only || self.snapshot_lookup.is_some() || self.cancelled() {
+            return None;
+        }
+        let target = self.docs.get_mut(root)?;
+        let doc = Arc::get_mut(target)?;
+        if doc.work_limit != previous.macro_work_limit || doc.model.get().is_some() {
+            return None;
+        }
+        let syntax = crate::engine::language::parser::ReusableBody::fork_literal(
+            previous,
+            &doc.source,
+            claim,
+        )?;
+        doc.previous = Mutex::new(Some(PreviousBody {
+            syntax,
+            written: None,
+            restored: None,
+        }));
+        Some(LiteralEdit {
+            before: Arc::downgrade(previous),
+            after: Arc::downgrade(target),
+        })
     }
 
     /// Retain only immutable bodies from a completed, policy-compatible input.
@@ -817,7 +1290,7 @@ impl Workspace {
         {
             return;
         }
-        let Some(guards) = previous.comparison_guards(root) else {
+        let Some(guards) = previous.input_snapshot(root) else {
             return;
         };
         let mut bytes = 0usize;
@@ -839,6 +1312,14 @@ impl Workspace {
             if let Some(current) = self.docs.get_mut(key) {
                 if current.source == doc.source && current.overlay == doc.overlay {
                     *current = Arc::clone(doc);
+                } else if current.source.len() == doc.source.len()
+                    && let Some(raw) = doc
+                        .model
+                        .get()
+                        .and_then(|model| model.macro_source.as_ref())
+                    && let Some(current) = Arc::get_mut(current)
+                {
+                    current.previous_lexer = Arc::downgrade(raw);
                 }
             } else if !self.overlay_only && !doc.overlay {
                 self.comparison_reuse.insert(key.clone(), Arc::clone(doc));
@@ -860,6 +1341,19 @@ impl Workspace {
             .len()
             .saturating_add(model.source.len())
             .saturating_add(
+                self.input_aliases_at(key)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, target)| name.len() + target.len())
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                model
+                    .macro_source
+                    .as_ref()
+                    .map_or(0, |source| source.cached_bytes()),
+            )
+            .saturating_add(
                 model
                     .expanded_tokens
                     .capacity()
@@ -875,7 +1369,7 @@ impl Workspace {
             .saturating_add(
                 guards
                     .values()
-                    .map(|guard| guard.bytes.as_ref().map_or(0, Vec::len))
+                    .map(|guard| guard.bytes.as_deref().map_or(0, <[u8]>::len))
                     .sum::<usize>(),
             );
         // Count and retained text/token/input payload have independent ceilings.
@@ -887,7 +1381,7 @@ impl Workspace {
             root: key.to_owned(),
             configuration_id: model.analysis_selection().configuration_id.clone(),
             paths: self.root_paths(key).to_vec(),
-            work_limit: self.root_macro_work_limit(key),
+            work_limit: self.work_limit_for_key(key),
             guards,
             model,
             source,
@@ -909,12 +1403,13 @@ impl Workspace {
             entry.root == key
                 && entry.configuration_id == configuration_id
                 && entry.paths == self.root_paths(key)
-                && entry.work_limit == self.root_macro_work_limit(key)
+                && entry.work_limit == self.work_limit_for_key(key)
         }) else {
             return;
         };
         let retained = self.retained_roots.remove(index);
         if self.cancelled()
+            || !aliases_current(&retained.candidates.aliases)
             || retained
                 .guards
                 .iter()
@@ -941,15 +1436,19 @@ impl Workspace {
         root: &str,
         normalized_file: &str,
     ) -> Option<SourceDocument> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
-        let source = self.spliced.get(&key);
+        let key = self.document_key(root);
+        self.source_document_at(&key, normalized_file)
+    }
+
+    pub(crate) fn source_document_at(
+        &self,
+        key: &str,
+        normalized_file: &str,
+    ) -> Option<SourceDocument> {
+        let source = self.spliced.get(key);
         Some(SourceDocument {
             doc: Arc::clone(self.docs.get(normalized_file)?),
-            work_limit: self.root_macro_work_limit(root),
+            work_limit: self.work_limit_for_key(key),
             cancellation: self.cancellation.clone(),
             file: normalized_file.to_owned(),
             availability_index: source
@@ -960,11 +1459,12 @@ impl Workspace {
     }
 
     pub fn root_analysis_configuration(&self, root: &str) -> Arc<AnalysisConfiguration> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        // A workspace status request asks once for every selected root. No
+        // path (including a freshly retargeted alias) can match an empty map.
+        if self.root_analyses.is_empty() {
+            return Arc::default();
+        }
+        let key = self.document_key(root);
         self.root_analyses
             .get(&key)
             .map(|analysis| Arc::new(analysis.choices.clone()))
@@ -973,11 +1473,7 @@ impl Workspace {
 
     /// Last accepted target names, in configuration order, without executing stale inputs.
     pub fn root_analysis_override_names(&self, root: &str) -> Vec<Option<String>> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.root_analyses
             .get(&key)
             .map(|analysis| {
@@ -992,11 +1488,7 @@ impl Workspace {
 
     /// Last accepted branch labels, without scanning or executing current source.
     pub(crate) fn root_analysis_override_branch_labels(&self, root: &str) -> Vec<Option<String>> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.root_analyses
             .get(&key)
             .map(|analysis| {
@@ -1042,17 +1534,17 @@ impl Workspace {
     }
 
     pub fn analysis_selection(&mut self, root: &str) -> AnalysisSelectionState {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
+        self.analysis_selection_at(&key)
+    }
+
+    fn analysis_selection_at(&mut self, key: &str) -> AnalysisSelectionState {
         let selection = self
             .root_analyses
-            .get(&key)
+            .get(key)
             .map(|analysis| analysis.selection.clone())
             .unwrap_or_else(source_selection);
-        match self.checked_analysis(&key) {
+        match self.checked_analysis(key) {
             Ok(_) => AnalysisSelectionState::Selected(selection),
             Err(cause) => AnalysisSelectionState::Stale { selection, cause },
         }
@@ -1101,7 +1593,14 @@ impl Workspace {
             self.checked_analysis(&key)?;
             return Ok(current.selection.clone());
         }
-        let previous_result = self.retain_root_result(&key);
+        // Reapplying the default selection cannot displace an unnamed source
+        // analysis. It still goes through the ordinary validation and budget.
+        let previous_result =
+            if !paths_changed && choices.is_source() && !self.root_analyses.contains_key(&key) {
+                None
+            } else {
+                self.retain_root_result(&key)
+            };
         charge(&mut budget, 1)?;
         let initial = choices.validate_initial(&mut budget)?;
         let mut overrides = Vec::new();
@@ -1181,7 +1680,7 @@ impl Workspace {
                 || previous.is_none() && choices.is_source());
         if let Some(paths) = paths {
             self.root_search_paths.insert(key.clone(), paths);
-            if is_virtual_uri(root) {
+            if !self.overlay_only && is_virtual_uri(root) {
                 self.virtual_roots.insert(key.clone());
             }
         }
@@ -1347,18 +1846,40 @@ impl Workspace {
     }
     /// Isolated editor snapshot that preserves this root's include settings.
     pub(crate) fn snapshot_with_root_settings(&self, uri: &str) -> Self {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        self.snapshot_for_root(uri, self.root_paths(&key).to_vec())
+        self.isolated_root(uri, None, None)
+    }
+
+    /// A proposal can describe a shared file as the root. Preserve the other
+    /// checked sources so their include walks still see the proposed bytes.
+    /// These extra disk documents have no independent proof for later reads
+    /// and must never be imported into the reusable request snapshot.
+    pub(crate) fn snapshot_for_proposal<'a>(
+        &self,
+        owner: &str,
+        checked: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let mut snapshot = self.snapshot_with_root_settings(owner);
+        if !self.overlay_only
+            && self
+                .diagnostic_roots
+                .as_ref()
+                .is_some_and(|roots| roots.len() > 1)
+        {
+            for key in checked {
+                if !snapshot.docs.contains_key(key)
+                    && let Some(doc) = self.docs.get(key)
+                {
+                    snapshot.docs.insert(key.clone(), Arc::clone(doc));
+                }
+            }
+        }
+        snapshot
     }
 
     /// Owned editor snapshot. Parsed overlays and joined source are immutable
     /// and shared; disk IO and root analysis happen on the receiving worker.
     pub(crate) fn snapshot_for_root(&self, uri: &str, search_paths: Vec<PathBuf>) -> Self {
-        self.snapshot_for_root_with_limit(uri, search_paths, self.root_macro_work_limit(uri))
+        self.isolated_root(uri, Some(search_paths), None)
     }
 
     pub(crate) fn snapshot_for_root_with_limit(
@@ -1367,58 +1888,68 @@ impl Workspace {
         search_paths: Vec<PathBuf>,
         work_limit: MacroWorkLimit,
     ) -> Self {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        let reuse_joined = self.root_paths(&key) == search_paths.as_slice()
-            && self.root_macro_work_limit(uri) == work_limit;
+        self.isolated_root(uri, Some(search_paths), Some(work_limit))
+    }
+
+    fn isolated_root(
+        &self,
+        uri: &str,
+        paths: Option<Vec<PathBuf>>,
+        limit: Option<MacroWorkLimit>,
+    ) -> Self {
+        let key = self.document_key(uri);
+        #[cfg(test)]
+        ROOT_SNAPSHOTS.with(|count| count.set(count.get() + 1));
+        let prior_paths = self.root_paths(&key);
+        let prior_limit = self.work_limit_for_key(&key);
+        let search_paths = paths.unwrap_or_else(|| prior_paths.to_vec());
+        let work_limit = limit.unwrap_or(prior_limit);
+        let reuse_joined = prior_paths == search_paths.as_slice() && prior_limit == work_limit;
         let candidates = self.input_snapshots.get(&key);
         let selected_targets = self
             .root_analyses
             .get(&key)
             .map(|analysis| &analysis.by_file);
-        let mut snapshot = Self::with_search_paths(search_paths);
+        let mut snapshot = Self::new();
         snapshot.default_macro_work_limit = self.default_macro_work_limit;
         snapshot.root_macro_work_limits = self.root_macro_work_limits.clone();
         snapshot.root_analyses = self.root_analyses.clone();
         snapshot.overlay_only = self.overlay_only;
+        snapshot.diagnostic_roots = self.diagnostic_roots.clone();
         snapshot.virtual_roots = self.virtual_roots.clone();
         snapshot.unnamed_roots = self.unnamed_roots.clone();
         snapshot.cancellation = self.cancellation.clone();
         snapshot.source_limits = self.source_limits;
         snapshot.comparison_reuse = self.comparison_reuse.clone();
         snapshot.source_declarations = self.source_declarations.clone();
-        snapshot.docs = self
-            .docs
-            .iter()
-            .filter(|(path, doc)| {
-                doc.overlay
-                    || path.as_str() == key
-                    || candidates.is_some_and(|files| files.contains_key(*path))
-                    || selected_targets.is_some_and(|files| files.contains_key(*path))
-            })
-            .map(|(path, doc)| (path.clone(), Arc::clone(doc)))
-            .collect();
+        snapshot.docs = if self.overlay_only && self.docs.values().all(|doc| doc.overlay) {
+            self.docs.clone()
+        } else {
+            Documents(Arc::new(
+                self.docs
+                    .iter()
+                    .filter(|(path, doc)| {
+                        doc.overlay
+                            || path.as_str() == key
+                            || candidates.is_some_and(|files| files.contains_key(*path))
+                            || selected_targets.is_some_and(|files| files.contains_key(*path))
+                    })
+                    .map(|(path, doc)| (path.clone(), Arc::clone(doc)))
+                    .collect(),
+            ))
+        };
         if let Some(inputs) = candidates {
             snapshot.input_snapshots.insert(key.clone(), inputs.clone());
-        }
-        if let Some(source) = self.spliced.get(&key).filter(|_| reuse_joined) {
-            snapshot.spliced.insert(key.clone(), Arc::clone(source));
-        }
-        if let Some(records) = self.records.get(&key) {
-            snapshot.records.insert(key.clone(), records.clone());
         }
         if let Some(candidates) = self.dependency_candidates.get(&key) {
             snapshot
                 .dependency_candidates
                 .insert(key.clone(), candidates.clone());
         }
-        snapshot.set_root_search_paths(uri, snapshot.search_paths.clone());
-        snapshot.set_root_macro_work_limit(uri, work_limit);
-        // set_root_search_paths invalidates the cache when the scope is first
-        // registered; restore the immutable joined source after that operation.
+        snapshot.set_paths_at(uri, &key, &search_paths);
+        snapshot.search_paths = search_paths;
+        snapshot.set_limit_at(&key, work_limit);
+        // Only import work after the new scope and allowance are fixed.
         let reuse_parser_cache = reuse_joined
             && self.effective.get(&key).is_some_and(|model| {
                 model.analysis_selection().configuration_id
@@ -1434,7 +1965,20 @@ impl Workspace {
             if let Some(report) = self.expand.get(&key) {
                 snapshot.expand.insert(key.clone(), report.clone());
             }
+            // Copy resolution only with the selected root's guard set.
+            // input_revision rechecks all missing and resolved candidates
+            // and discards these records on any change of target or bytes.
+            if candidates.is_some()
+                && let Some(companions) = self.companions.get(&key)
+            {
+                snapshot
+                    .companions
+                    .insert(key.clone(), Arc::clone(companions));
+            }
             if let Some(records) = self.records.get(&key) {
+                if let Some(owners) = self.include_owners.get(&key) {
+                    snapshot.include_owners.insert(key.clone(), owners.clone());
+                }
                 snapshot.records.insert(key, records.clone());
             }
         }
@@ -1456,17 +2000,17 @@ impl Workspace {
         self.expand.retain(|root, _| roots.contains(root));
         self.records.retain(|root, _| roots.contains(root));
         self.companions.retain(|root, _| roots.contains(root));
-        let mut files = roots.clone();
+        let mut files = HashSet::<&String>::new();
         for root in roots {
             if let Some(inputs) = self.input_snapshots.get(root) {
-                files.extend(inputs.keys().cloned());
+                files.extend(inputs.keys());
             }
             if let Some(analysis) = self.root_analyses.get(root) {
-                files.extend(analysis.by_file.keys().cloned());
+                files.extend(analysis.by_file.keys());
             }
         }
         self.docs
-            .retain(|key, doc| doc.overlay || files.contains(key));
+            .retain(|key, doc| doc.overlay || roots.contains(key) || files.contains(key));
         self.input_snapshots.retain(|root, _| roots.contains(root));
         // These lightweight maps preserve owner/dependency provenance after
         // model and full-byte snapshots are evicted.
@@ -1504,6 +2048,7 @@ impl Workspace {
 
     /// Unnamed supplied text has no identity for file-location checks.
     pub(crate) fn set_unnamed_root(&mut self, root: &str) {
+        self.virtual_roots.insert(root.to_owned());
         self.unnamed_roots.insert(root.to_owned());
     }
 
@@ -1544,7 +2089,7 @@ impl Workspace {
     }
 
     pub(crate) fn overlay_documents_with_work_limit(
-        files: &BTreeMap<String, String>,
+        files: impl IntoIterator<Item = (impl AsRef<str>, impl Into<String>)>,
         cancellation: Option<Arc<AtomicBool>>,
         work_limit: MacroWorkLimit,
     ) -> Self {
@@ -1558,14 +2103,30 @@ impl Workspace {
             if ws.cancelled() {
                 break;
             }
-            ws.insert_overlay(name, content.clone());
+            ws.insert_overlay(name.as_ref(), content.into());
         }
         ws
+    }
+
+    /// Another root of the same supplied batch starts without any execution
+    /// settings or lookup results from its sibling.
+    pub(crate) fn supplied_batch_workspace(&self) -> Self {
+        debug_assert!(self.overlay_only && self.snapshot_lookup.is_none());
+        debug_assert!(self.docs.values().all(|doc| doc.overlay));
+        Self {
+            docs: self.docs.clone(),
+            default_macro_work_limit: self.default_macro_work_limit,
+            overlay_only: true,
+            ..Self::default()
+        }
     }
 
     /// Fixed tree lookup. Neither include candidates nor text use disk fallback.
     pub(crate) fn snapshot_documents_with_limit(
         input: &crate::engine::comparison::compare_snapshots::GitSnapshotInput,
+        manifest: Arc<
+            BTreeMap<String, crate::engine::comparison::compare_snapshots::ManifestEntry>,
+        >,
         work_limit: MacroWorkLimit,
     ) -> Self {
         let mut workspace = Self {
@@ -1588,29 +2149,51 @@ impl Workspace {
                             }
                         })
                         .unwrap_or_else(|| input.repository_uri.replace('\\', "/")),
-                    manifest: input.manifest.clone(),
-                    facts: input.sources.clone(),
+                    manifest,
                     ..Default::default()
                 },
             ),
             ..Default::default()
         };
+        use crate::engine::comparison::compare_snapshots::{SnapshotFailure, SourceFact};
         for (key, fact) in &input.sources {
-            if let crate::engine::comparison::compare_snapshots::SourceFact::Text { text } = fact {
-                // MacroSource owns normalization and source-offset transport;
-                // guarded targets identify the original acquired bytes.
-                workspace.insert_overlay(key, text.clone());
+            match fact {
+                // MacroSource owns normalization and source-offset transport.
+                // The overlay retains the original bytes for input guards.
+                SourceFact::Text { text } => workspace.insert_overlay(key, text.clone()),
+                SourceFact::Failure { code, message } => {
+                    workspace
+                        .snapshot_lookup
+                        .as_mut()
+                        .expect("historical lookup")
+                        .failures
+                        .insert(
+                            key.clone(),
+                            SnapshotFailure::new(code, message, Some(key.clone())),
+                        );
+                }
             }
         }
         workspace
     }
 
     pub(crate) fn snapshot_sources(&self, root: &str) -> BTreeMap<String, String> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        self.snapshot_texts(root)
+            .map(|(key, text)| {
+                (
+                    key,
+                    crate::engine::language::parser::normalize_newlines(text),
+                )
+            })
+            .collect()
+    }
+
+    /// Written sources before line-ending normalization, in resolver order.
+    pub(crate) fn snapshot_texts(
+        &self,
+        root: &str,
+    ) -> impl Iterator<Item = (String, &Arc<String>)> {
+        let key = self.document_key(root);
         std::iter::once(key.clone())
             .chain(self.records.get(&key).into_iter().flat_map(|records| {
                 records
@@ -1618,26 +2201,14 @@ impl Workspace {
                     .iter()
                     .map(|record| self.include_key(&record.path))
             }))
-            .filter_map(|key| {
-                self.docs.get(&key).map(|doc| {
-                    (
-                        key,
-                        crate::engine::language::parser::normalize_newlines(&doc.source),
-                    )
-                })
-            })
-            .collect()
+            .filter_map(|key| self.docs.get(&key).map(|doc| (key, &doc.source)))
     }
 
     pub(crate) fn has_snapshot_source(&self, root: &str, file: &str) -> bool {
         if !self.docs.contains_key(file) {
             return false;
         }
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         key == file
             || self.records.get(&key).is_some_and(|records| {
                 records
@@ -1648,11 +2219,7 @@ impl Workspace {
     }
 
     pub(crate) fn snapshot_search_paths(&self, root: &str) -> Vec<String> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.root_paths(&key)
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -1673,16 +2240,11 @@ impl Workspace {
         let input_generation = self.overlay_generation(key, &source);
         self.docs.insert(
             key.to_string(),
-            Arc::new(Doc {
-                source: Arc::new(source),
-                source_index: OnceLock::new(),
-                model: OnceLock::new(),
-                source_inventory: Mutex::new(Vec::new()),
-                macro_source: Mutex::new(None),
-                work_limit: self.root_macro_work_limit(key),
-                overlay: true,
-                input_generation,
-            }),
+            Arc::new(Doc::new(
+                Arc::new(source),
+                self.work_limit_for_key(key),
+                Some(input_generation),
+            )),
         );
         self.effective.clear();
         self.spliced.clear();
@@ -1701,12 +2263,11 @@ impl Workspace {
 
     /// In-memory overlay. Beats disk for this key.
     pub fn update_document(&mut self, uri: &str, source: impl Into<String>) {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        let source = source.into();
+        let key = self.document_key(uri);
+        self.update_document_at(key, source.into(), false);
+    }
+
+    pub(crate) fn update_document_at(&mut self, key: String, source: String, keep_for_undo: bool) {
         if self
             .docs
             .get(&key)
@@ -1715,23 +2276,105 @@ impl Workspace {
             return;
         }
         let input_generation = self.overlay_generation(&key, &source);
-        self.docs.insert(
-            key.clone(),
-            Arc::new(Doc {
-                source: Arc::new(source),
-                source_index: OnceLock::new(),
-                model: OnceLock::new(),
-                source_inventory: Mutex::new(Vec::new()),
-                macro_source: Mutex::new(None),
-                work_limit: self.root_macro_work_limit(&key),
-                overlay: true,
-                input_generation,
-            }),
-        );
+        let mut source = Arc::new(source);
+        let work_limit = self.work_limit_for_key(&key);
+        let old = self
+            .docs
+            .get(&key)
+            .filter(|doc| doc.overlay && doc.work_limit == work_limit)
+            .and_then(|doc| doc.model.get());
+        let mut restored_check = None;
+        let restored = match self
+            .previous_edit
+            .take()
+            .filter(|(file, _)| keep_for_undo && *file == key)
+        {
+            Some((_, PreviousEdit::Syntax(model)))
+                if model.macro_work_limit == work_limit
+                    && model
+                        .macro_source
+                        .as_ref()
+                        .is_some_and(|raw| raw.original == source) =>
+            {
+                Some(model)
+            }
+            Some((_, PreviousEdit::Checks(check)))
+                if check.limit == work_limit && check.source.original == source =>
+            {
+                source = Arc::clone(&check.source.original);
+                restored_check = Some(check);
+                None
+            }
+            _ => None,
+        };
+        let previous = old.filter(|_| restored.is_none()).and_then(|model| {
+            crate::engine::language::parser::ReusableBody::candidate(model, &source)
+        });
+        if keep_for_undo
+            && let Some(model) = old
+            && model.parse_completed
+            && !model.macro_incomplete()
+            && model.source.len() <= 256 * 1024
+            && model.expanded_tokens.capacity() <= 65536
+            && let Some(raw) = model.macro_source.as_ref().filter(|raw| raw.is_plain())
+        {
+            let undo = match &previous {
+                None => Some(PreviousEdit::Syntax(Arc::clone(model))),
+                Some(body) if body.changes_value() => {
+                    Some(PreviousEdit::Checks(Box::new(PreviousChecks {
+                        source: Arc::clone(raw),
+                        limit: work_limit,
+                        positions: model.local_diagnostics.completed().unwrap_or_default(),
+                        callbacks: model.callbacks.completed().unwrap_or_default(),
+                        sites: model.companion_sites.completed().unwrap_or_default(),
+                    })))
+                }
+                _ => None,
+            };
+            self.previous_edit = undo.map(|undo| (key.clone(), undo));
+        }
+        let mut doc = Doc::new(source, work_limit, Some(input_generation));
+        if let Some(model) = restored {
+            if let Some(raw) = &model.macro_source {
+                doc.source_index = Arc::clone(&raw.lines);
+            }
+            doc.model = OnceLock::from(model);
+        }
+        if let Some(check) = &restored_check {
+            doc.source_index = Arc::clone(&check.source.lines);
+            doc.macro_source = Mutex::new(Some(Arc::clone(&check.source)));
+        }
+        doc.previous = Mutex::new(previous.map(|syntax| {
+            // Keep only the preceding bounded, plain coefficient edit.
+            // Never delay a change for a busy source presentation request.
+            let written = if syntax.changes_value() {
+                self.docs.get(&key).and_then(|doc| {
+                    let rows = doc.source_inventory.try_lock().ok()?;
+                    rows.iter()
+                        .find(|(limit, _)| *limit == work_limit)
+                        .map(|(_, inventory)| Arc::clone(inventory))
+                })
+            } else {
+                None
+            };
+            PreviousBody {
+                syntax,
+                written,
+                restored: restored_check,
+            }
+        }));
+        self.docs.insert(key.clone(), Arc::new(doc));
         self.invalidate_document_input(&key);
     }
 
     fn invalidate_document_input(&mut self, key: &str) {
+        if self
+            .macro_trace
+            .as_ref()
+            .is_some_and(|pending| pending.root == key)
+        {
+            self.macro_trace = None;
+        }
         // A complete input snapshot proves which other roots can use this
         // file. Unproven roots keep conservative invalidation.
         let roots: HashSet<_> = self
@@ -1770,16 +2413,18 @@ impl Workspace {
     }
 
     fn discard_document(&mut self, uri: &str, keep_overlay: bool) {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         if keep_overlay && self.docs.get(&key).is_some_and(|doc| doc.overlay) {
             return;
         }
-        self.docs.remove(&key);
-        self.invalidate_document_input(&key);
+        self.remove_document_at(&key);
+    }
+
+    /// Drop the actual overlay, even if its original URI now points elsewhere.
+    pub(crate) fn remove_document_at(&mut self, key: &str) {
+        self.docs.remove(key);
+        self.previous_edit.take_if(|(file, _)| file == key);
+        self.invalidate_document_input(key);
     }
 
     /// Read `path` from disk (utf-8, then latin-1) unless an overlay exists.
@@ -1827,24 +2472,36 @@ impl Workspace {
         if self.cancelled() {
             return None;
         }
-        let model = crate::engine::language::parser::parse_with_budget(
+        let mut trace = None;
+        let model = crate::engine::language::parser::parse_configured_capturing(
             &source,
+            &[],
+            &[],
             &mut self.macro_budget(&key),
+            None,
+            crate::engine::language::parser::ParseReuse {
+                keep_model_names: true,
+                ..Default::default()
+            },
+            Some(&mut trace),
         );
+        let pending = trace.and_then(|trace| PendingMacroTrace::original(&key, &model, trace));
         self.docs.insert(
             key.clone(),
             Arc::new(Doc {
-                source: Arc::new(source),
-                source_index: OnceLock::new(),
-                model: OnceLock::from(Arc::new(model)),
-                source_inventory: Mutex::new(Vec::new()),
-                macro_source: Mutex::new(None),
-                work_limit: self.root_macro_work_limit(&key),
-                overlay: false,
-                input_generation: 0,
+                source_index: model
+                    .macro_source
+                    .as_ref()
+                    .map(|raw| Arc::clone(&raw.lines))
+                    .unwrap_or_default(),
+                model: OnceLock::from(crate::engine::analysis::snapshot(model)),
+                ..Doc::new(Arc::new(source), self.work_limit_for_key(&key), None)
             }),
         );
         self.invalidate_document_input(&key);
+        if pending.is_some() {
+            self.macro_trace = pending;
+        }
         self.docs
             .get(&key)
             .and_then(|d| d.model(self.cancellation.clone()).map(Arc::as_ref))
@@ -1865,20 +2522,32 @@ impl Workspace {
 
     /// Set one root's paths without changing any other root or the CLI/MCP defaults.
     pub fn set_root_search_paths(&mut self, uri: &str, paths: Vec<PathBuf>) {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        if is_virtual_uri(uri) {
-            self.virtual_roots.insert(key.clone());
+        let key = self.document_key(uri);
+        self.set_paths_at(uri, &key, &paths);
+    }
+
+    /// Settings and an edit must apply to the same observed file identity.
+    pub(crate) fn configure_editor_root(
+        &mut self,
+        uri: &str,
+        key: &str,
+        paths: &[PathBuf],
+        limit: MacroWorkLimit,
+    ) {
+        self.set_paths_at(uri, key, paths);
+        self.set_limit_at(key, limit);
+    }
+
+    fn set_paths_at(&mut self, uri: &str, key: &str, paths: &[PathBuf]) {
+        if !self.overlay_only && is_virtual_uri(uri) {
+            self.virtual_roots.insert(key.to_owned());
         }
-        let paths = append_unique(&[], &paths);
-        if self.root_search_paths.get(&key) == Some(&paths) {
+        let paths = append_unique(&[], paths);
+        if self.root_search_paths.get(key) == Some(&paths) {
             return;
         }
-        self.root_search_paths.insert(key.clone(), paths);
-        self.invalidate_root(&key);
+        self.root_search_paths.insert(key.to_owned(), paths);
+        self.invalidate_root(key);
     }
 
     fn invalidate_root(&mut self, key: &str) {
@@ -1897,23 +2566,27 @@ impl Workspace {
         self.companions.remove(key);
     }
 
-    pub(crate) fn root_may_use(&self, root: &str, changed: &str) -> bool {
-        let root = normalize_uri(root);
-        let changed = normalize_uri(changed);
+    pub(crate) fn root_may_use_at(&self, root: &str, changed: &str) -> bool {
         root == changed
             || self
                 .input_snapshots
-                .get(&root)
-                .is_none_or(|inputs| inputs.contains_key(&changed))
+                .get(root)
+                .is_none_or(|inputs| inputs.contains_key(changed))
     }
 
-    pub(crate) fn has_joined_source(&self, root: &str) -> bool {
-        self.spliced.contains_key(&normalize_uri(root))
+    pub(crate) fn has_single_root_segment_at(&self, key: &str) -> bool {
+        self.spliced
+            .get(key)
+            .is_some_and(|source| source.is_root_segment(key))
+    }
+
+    pub(crate) fn has_joined_source_at(&self, root: &str) -> bool {
+        self.spliced.contains_key(root)
     }
 
     pub(crate) fn known_include_files(&self, root: &str) -> HashSet<String> {
         self.include_owners
-            .get(&normalize_uri(root))
+            .get(&self.document_key(root))
             .cloned()
             .unwrap_or_default()
     }
@@ -1921,7 +2594,7 @@ impl Workspace {
     /// Import a completed editor snapshot after its caller validated current
     /// overlay versions and settings. Disk guards were checked by the worker.
     pub(crate) fn adopt_root_analysis(&mut self, root: &str, mut source: Self) {
-        let key = normalize_uri(root);
+        let key = self.document_key(root);
         self.invalidate_read(Some(&key));
         let files: HashSet<_> = source
             .input_snapshots
@@ -1934,7 +2607,7 @@ impl Workspace {
                 if self.docs.get(&file).is_some_and(|current| current.overlay) {
                     continue;
                 }
-                let work_limit = self.root_macro_work_limit(&file);
+                let work_limit = self.work_limit_for_key(&file);
                 let doc = if doc.work_limit == work_limit {
                     doc
                 } else {
@@ -1953,6 +2626,19 @@ impl Workspace {
             )+ };
         }
         if adopt_parser_cache {
+            // A changed dependency can replace the joined source without
+            // producing preview rows. Never keep the former root's map.
+            if let Some(spliced) = source.spliced.get(&key)
+                && !self
+                    .spliced
+                    .get(&key)
+                    .is_some_and(|old| Arc::ptr_eq(old, spliced))
+            {
+                self.expand.remove(&key);
+            }
+            if let Some(trace) = source.macro_trace.take().filter(|trace| trace.root == key) {
+                self.macro_trace = Some(trace);
+            }
             adopt!(effective, spliced, expand, records, companions);
         }
         adopt!(input_snapshots, dependency_candidates, include_owners);
@@ -1976,7 +2662,7 @@ impl Workspace {
             .docs
             .iter()
             .filter_map(|(key, doc)| {
-                let selected = self.root_macro_work_limit(key);
+                let selected = self.work_limit_for_key(key);
                 (doc.work_limit != selected)
                     .then(|| (key.clone(), Arc::new(doc.with_work_limit(selected))))
             })
@@ -1991,38 +2677,39 @@ impl Workspace {
     }
 
     pub fn root_macro_work_limit(&self, uri: &str) -> MacroWorkLimit {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
+        self.work_limit_for_key(&key)
+    }
+
+    fn work_limit_for_key(&self, key: &str) -> MacroWorkLimit {
         self.root_macro_work_limits
-            .get(&key)
+            .get(key)
             .copied()
             .unwrap_or(self.default_macro_work_limit)
     }
 
     /// Changing one root's allowance cannot reuse its old standalone parse.
     pub fn set_root_macro_work_limit(&mut self, uri: &str, work_limit: MacroWorkLimit) {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        let previous = self.root_macro_work_limit(uri);
-        self.root_macro_work_limits.insert(key.clone(), work_limit);
+        let key = self.document_key(uri);
+        self.set_limit_at(&key, work_limit);
+    }
+
+    fn set_limit_at(&mut self, key: &str, work_limit: MacroWorkLimit) {
+        let previous = self.work_limit_for_key(key);
+        self.root_macro_work_limits
+            .insert(key.to_owned(), work_limit);
         if previous == work_limit {
             return;
         }
-        if let Some(doc) = self.docs.get(&key) {
+        if let Some(doc) = self.docs.get(key) {
             self.docs
-                .insert(key.clone(), Arc::new(doc.with_work_limit(work_limit)));
+                .insert(key.to_owned(), Arc::new(doc.with_work_limit(work_limit)));
         }
-        self.invalidate_root(&key);
+        self.invalidate_root(key);
     }
 
-    fn macro_budget(&self, root: &str) -> MacroBudget {
-        MacroBudget::with_limit(self.root_macro_work_limit(root), self.cancellation.clone())
+    fn macro_budget(&self, key: &str) -> MacroBudget {
+        MacroBudget::with_limit(self.work_limit_for_key(key), self.cancellation.clone())
     }
 
     /// Observe disk changes without replacing editor overlays. Missing search
@@ -2031,22 +2718,28 @@ impl Workspace {
         if self.cancelled() || crate::engine::control::cancelled() {
             return None;
         }
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         if let Some(revision) = self.read_revision(&key) {
             return Some(revision);
         }
         #[cfg(test)]
         INPUT_REVISION_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let previous = self.input_snapshots.get(&key);
-        let mut changed: Vec<_> = previous
-            .into_iter()
-            .flat_map(|inputs| inputs.iter())
-            .filter_map(|(path, state)| (self.input_file(path) != *state).then_some(path.clone()))
-            .collect();
+        let mut changed = Vec::new();
+        let mut fresh_root = false;
+        for (path, state) in previous.into_iter().flatten() {
+            let current = self.input_file(path);
+            if current != *state {
+                // An explicit disk reload can already own the new bytes.
+                // Its standalone parse depends on text, not file identity.
+                if path == &key
+                    && let Some(doc) = self.docs.get(path).filter(|doc| !doc.overlay)
+                {
+                    fresh_root = current.matches_source(&doc.source);
+                }
+                changed.push(path.clone());
+            }
+        }
         // Another retained root can still own a target document after this
         // root's input snapshot was evicted. Validate that cached text before
         // capturing a new guard; fresh disk bytes must not label old text.
@@ -2062,33 +2755,49 @@ impl Workspace {
                 }
                 if let Some(doc) = self.docs.get(path).filter(|doc| !doc.overlay) {
                     let current = self.input_file(path);
-                    let matches = current.bytes.as_deref().is_some_and(|bytes| {
-                        match std::str::from_utf8(bytes) {
-                            Ok(text) => text == doc.source.as_str(),
-                            Err(_) => bytes.iter().copied().map(char::from).eq(doc.source.chars()),
-                        }
-                    });
-                    if !matches {
+                    if !current.matches_source(&doc.source) {
                         changed.push(path.clone());
                     }
                 }
             }
         }
-        if !changed.is_empty() {
+        // A scoped editor read independently checks the full snapshot again
+        // after projection. Reuse the bytes just verified above for unchanged
+        // candidates. Newly acquired inputs still need their first observation.
+        let checked = changed.is_empty() && self.input_read.upgrade().is_some();
+        if !changed.is_empty() || !self.aliases_current_at(&key) {
             for path in changed {
-                if self.docs.get(&path).is_some_and(|doc| !doc.overlay) {
+                if !(fresh_root && path == key)
+                    && self.docs.get(&path).is_some_and(|doc| !doc.overlay)
+                {
                     self.docs.remove(&path);
                 }
             }
+            // Re-resolve all dependencies and rebuild the revision. An
+            // original trace still has to match the newly joined source.
+            let original = self.macro_trace.take_if(|pending| {
+                fresh_root
+                    && pending.root == key
+                    && matches!(pending.owner, TraceOwner::Original(_))
+            });
             self.invalidate_root(&key);
+            if original.is_some() {
+                self.macro_trace = original;
+            }
         }
-        let Some(key) = self.ensure_loaded(uri) else {
+        // Keep the same root for guards, settings, includes, companions and
+        // the model. Only an absent or invalidated root needs acquisition.
+        let key = if self.docs.contains_key(&key) {
+            key
+        } else if let Some(loaded) = self.ensure_loaded(uri) {
+            loaded
+        } else {
             self.include_owners.remove(&key);
             return None;
         };
         self.checked_analysis(&key).ok()?;
-        self.include_records(uri)?;
-        self.companion_records(uri)?;
+        self.include_records_at(&key)?;
+        self.companion_records_at(&key)?;
         let resolved_inputs: Vec<_> =
             self.records
                 .get(&key)
@@ -2107,10 +2816,11 @@ impl Workspace {
         self.dependency_candidates
             .entry(key.clone())
             .or_default()
+            .keys
             .extend(resolved_keys);
         if self.overlay_only && !self.virtual_roots.contains(&key) {
             let loader_names: Vec<_> = self
-                .get_effective_model(uri)
+                .effective_model_at(&key)
                 .into_iter()
                 .flat_map(|model| model.load_params_file.iter().map(|(name, _)| name.clone()))
                 .collect();
@@ -2123,7 +2833,7 @@ impl Workspace {
             // These checks read directory existence and a loader file outside
             // include/companion resolution. They are revision inputs too.
             let paths: Vec<_> = self
-                .get_effective_model(uri)
+                .effective_model_at(&key)
                 .into_iter()
                 .flat_map(|model| {
                     model.load_params_file.iter().map(|(name, _)| {
@@ -2141,15 +2851,15 @@ impl Workspace {
                 .get(&key)
                 .into_iter()
                 .flat_map(|source| source.include_search.iter());
-            self.dependency_candidates
-                .entry(key.clone())
-                .or_default()
-                .extend(paths.iter().chain(directories).map(|path| path_key(path)));
+            let candidates = self.dependency_candidates.entry(key.clone()).or_default();
+            for path in paths.iter().chain(directories) {
+                candidates.observe(path);
+            }
         }
         let mut files = self
             .dependency_candidates
             .get(&key)
-            .cloned()
+            .map(|candidates| candidates.keys.clone())
             .unwrap_or_default();
         if let Some(analysis) = self.root_analyses.get(&key) {
             files.extend(
@@ -2188,17 +2898,21 @@ impl Workspace {
                 bytes += length as usize;
             }
         }
+        let previous = self.input_snapshots.get(&key).filter(|_| checked);
         let snapshot: BTreeMap<_, _> = files
             .into_iter()
             .map(|path| {
-                let state = self.input_file(&path);
+                let state = previous
+                    .and_then(|inputs| inputs.get(&path))
+                    .cloned()
+                    .unwrap_or_else(|| self.input_file(&path));
                 (path, state)
             })
             .collect();
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hash);
         self.root_paths(&key).hash(&mut hash);
-        self.root_macro_work_limit(&key).hash(&mut hash);
+        self.work_limit_for_key(&key).hash(&mut hash);
         self.root_analyses
             .get(&key)
             .map(|analysis| &analysis.selection.configuration_id)
@@ -2216,6 +2930,9 @@ impl Workspace {
             state.modified.hash(&mut hash);
             state.overlay_generation.hash(&mut hash);
         }
+        if let Some(aliases) = self.input_aliases_at(&key) {
+            aliases.hash(&mut hash);
+        }
         let revision = format!("{:016x}", hash.finish());
         self.input_snapshots.insert(key.clone(), snapshot);
         self.remember_read_revision(key, revision.clone());
@@ -2226,32 +2943,41 @@ impl Workspace {
     /// must not repeat the include lookup algorithm to build a revision.
     pub(crate) fn input_guards(&self, uri: &str) -> Vec<InputGuard> {
         use sha2::{Digest, Sha256};
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         self.input_snapshots
             .get(&key)
             .into_iter()
             .flat_map(|files| files.iter())
             .map(|(file, state)| {
-                let text = state.bytes.as_ref().map(|bytes| {
-                    String::from_utf8(bytes.clone())
-                        .unwrap_or_else(|_| bytes.iter().map(|byte| char::from(*byte)).collect())
-                });
+                // The text and file guards are identical for UTF-8. Only the
+                // legacy byte-to-character fallback needs a second digest.
+                let (byte_sha256, text_sha256) = if let Some(bytes) = &state.bytes {
+                    let raw = match bytes {
+                        InputBytes::Overlay(text)
+                            if let Some(doc) = self.docs.get(file)
+                                && Arc::ptr_eq(&doc.source, text) =>
+                        {
+                            doc.source_digest()
+                        }
+                        _ => format!("{:x}", Sha256::digest(&bytes[..])),
+                    };
+                    let text = match bytes.decoded() {
+                        std::borrow::Cow::Borrowed(_) => raw.clone(),
+                        std::borrow::Cow::Owned(decoded) => {
+                            format!("{:x}", Sha256::digest(decoded.as_bytes()))
+                        }
+                    };
+                    (Some(raw), Some(text))
+                } else {
+                    (None, self.docs.get(file).map(|doc| doc.source_digest()))
+                };
                 InputGuard {
                     file: file.clone(),
                     exists: state.exists,
                     directory: state.directory,
                     identity: state.identity.clone(),
-                    text_sha256: text
-                        .map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
-                        .or_else(|| self.docs.get(file).map(|doc| doc.source_digest())),
-                    byte_sha256: state
-                        .bytes
-                        .as_ref()
-                        .map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+                    text_sha256,
+                    byte_sha256,
                     length: state.length,
                 }
             })
@@ -2260,7 +2986,7 @@ impl Workspace {
 
     /// Exact native input candidates. Clients must not repeat the source lookup rules.
     pub(crate) fn input_candidate_paths(&self, uri: &str) -> Vec<PathBuf> {
-        let root = normalize_uri(uri);
+        let root = self.document_key(uri);
         self.input_snapshots
             .get(&root)
             .into_iter()
@@ -2272,11 +2998,7 @@ impl Workspace {
     }
 
     pub(crate) fn input_stamps(&self, uri: &str) -> InputStamps {
-        let root = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let root = self.document_key(uri);
         let files = self
             .input_snapshots
             .get(&root)
@@ -2290,7 +3012,8 @@ impl Workspace {
             .collect();
         InputStamps {
             files,
-            work_limit: self.root_macro_work_limit(&root),
+            aliases: self.input_aliases_at(&root).cloned().unwrap_or_default(),
+            work_limit: self.work_limit_for_key(&root),
             root,
         }
     }
@@ -2299,6 +3022,7 @@ impl Workspace {
     pub(crate) fn inputs_match(&self, stamps: &InputStamps) -> bool {
         !stamps.files.is_empty()
             && self.root_macro_work_limit(&stamps.root) == stamps.work_limit
+            && aliases_current(&stamps.aliases)
             && stamps.files.iter().all(|(path, expected)| {
                 let mut hash = std::collections::hash_map::DefaultHasher::new();
                 self.input_file(path).hash(&mut hash);
@@ -2309,22 +3033,18 @@ impl Workspace {
     fn input_file(&self, key: &str) -> InputFile {
         #[cfg(any(test, feature = "mcp-perf"))]
         INPUT_FILE_READS.with(|reads| reads.set(reads.get() + 1));
-        let identity = if self.overlay_only || is_virtual_uri(key) {
-            None
-        } else {
-            std::fs::canonicalize(key).ok().map(|path| {
-                let path = path.to_string_lossy();
-                path_key(Path::new(path.strip_prefix(r"\\?\").unwrap_or(&path)))
-            })
-        };
         if let Some(doc) = self.docs.get(key).filter(|doc| doc.overlay) {
             InputFile {
                 overlay: true,
                 bytes: (doc.source.len() <= INPUT_FILE_BYTE_CAP)
-                    .then(|| doc.source.as_bytes().to_vec()),
+                    .then(|| InputBytes::Overlay(Arc::clone(&doc.source))),
                 exists: true,
                 directory: false,
-                identity,
+                identity: if self.overlay_only || is_virtual_uri(key) {
+                    None
+                } else {
+                    include_resolver::file_identity(Path::new(key))
+                },
                 length: Some(doc.source.len() as u64),
                 modified: None,
                 overlay_generation: (doc.source.len() > INPUT_FILE_BYTE_CAP)
@@ -2348,24 +3068,37 @@ impl Workspace {
                     overlay_generation: None,
                 };
             }
-            let metadata = (!self.overlay_only && !is_virtual_uri(key))
-                .then(|| std::fs::metadata(key).ok())
-                .flatten();
+            if is_virtual_uri(key) {
+                return InputFile::default();
+            }
+            // Missing include and companion candidates are themselves inputs.
+            // Observe absence once per check. The next independent observation
+            // must still see creation, replacement or a change of file kind.
+            let metadata = match std::fs::metadata(key) {
+                Ok(metadata) => Some(metadata),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return InputFile::default();
+                }
+                Err(_) => None,
+            };
             InputFile {
                 overlay: false,
-                bytes: if self.overlay_only
-                    || is_virtual_uri(key)
-                    || metadata
-                        .as_ref()
-                        .is_some_and(|value| value.len() > INPUT_FILE_BYTE_CAP as u64)
+                bytes: if metadata
+                    .as_ref()
+                    .is_some_and(|value| value.is_dir() || value.len() > INPUT_FILE_BYTE_CAP as u64)
                 {
                     None
                 } else {
-                    read_input_bytes(Path::new(key))
+                    read_input_bytes(Path::new(key)).map(|bytes| InputBytes::Disk(Arc::new(bytes)))
                 },
                 exists: metadata.is_some(),
                 directory: metadata.as_ref().is_some_and(|metadata| metadata.is_dir()),
-                identity,
+                identity: include_resolver::file_identity(Path::new(key)),
                 length: metadata.as_ref().map(std::fs::Metadata::len),
                 modified: metadata
                     .as_ref()
@@ -2379,43 +3112,67 @@ impl Workspace {
     /// Validate a result against the exact files observed by input_revision.
     /// Also catch a disk write between loading a parsed source and hashing it.
     pub(crate) fn input_snapshot_is_current(&self, uri: &str) -> bool {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
-        let Some(snapshot) = self.input_snapshots.get(&key) else {
+        self.input_snapshot_is_current_at(&self.document_key(uri))
+    }
+
+    // A recorded key is the identity of the snapshot being validated.
+    // Resolving it again could select another open document after a
+    // filesystem change. Check each original input's current identity.
+    fn input_snapshot_is_current_at(&self, key: &str) -> bool {
+        self.aliases_current_at(key) && self.snapshot_matches(self.input_snapshots.get(key), None)
+    }
+
+    pub(crate) fn input_aliases_at(&self, key: &str) -> Option<&BTreeMap<String, String>> {
+        self.dependency_candidates
+            .get(key)
+            .map(|candidates| &candidates.aliases)
+            .filter(|aliases| !aliases.is_empty())
+    }
+
+    fn aliases_current_at(&self, key: &str) -> bool {
+        self.input_aliases_at(key).is_none_or(aliases_current)
+    }
+
+    fn snapshot_matches(
+        &self,
+        snapshot: Option<&BTreeMap<String, InputFile>>,
+        checked_disk: Option<&BTreeMap<String, InputFile>>,
+    ) -> bool {
+        let Some(snapshot) = snapshot else {
             return false;
         };
         snapshot.iter().all(|(key, state)| {
-            if self.input_file(key) != *state {
+            let document = self.docs.get(key);
+            let shared = checked_disk.is_some_and(|files| files.contains_key(key))
+                && !state.overlay
+                && !document.is_some_and(|doc| doc.overlay);
+            if !shared && self.input_file(key) != *state {
                 return false;
             }
-            let Some(document) = self.docs.get(key) else {
+            let Some(document) = document else {
                 return true;
             };
             let Some(bytes) = state.bytes.as_ref() else {
                 return document.source.len() > INPUT_FILE_BYTE_CAP
                     && state.length == Some(document.source.len() as u64);
             };
-            let decoded = String::from_utf8(bytes.clone())
-                .unwrap_or_else(|_| bytes.iter().map(|&byte| byte as char).collect());
-            document.source.as_str() == decoded
+            matches!(bytes, InputBytes::Overlay(text) if Arc::ptr_eq(text, &document.source))
+                || state.matches_source(&document.source)
         })
     }
 
     /// Known compilation-unit owners from resolved include edges. Retained
     /// across cache invalidation so an editor edit does not lose root context.
     pub fn owner_roots(&self, uri: &str) -> Vec<String> {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
+        self.owner_roots_at(&key)
+    }
+
+    pub(crate) fn owner_roots_at(&self, key: &str) -> Vec<String> {
         let mut roots: Vec<_> = self
             .include_owners
             .iter()
-            .filter(|(root, included)| root.as_str() != key && included.contains(&key))
+            .filter(|(root, included)| root.as_str() != key && included.contains(key))
             .map(|(root, _)| root.clone())
             .collect();
         roots.sort();
@@ -2433,6 +3190,7 @@ impl Workspace {
         self.dependency_candidates
             .entry(root.to_owned())
             .or_default()
+            .keys
             .extend(candidates);
     }
 
@@ -2455,35 +3213,20 @@ impl Workspace {
             return candidates;
         }
         let name = PathBuf::from(normalize_separators(filename));
-        let mut candidates = Vec::new();
-        if name.is_absolute() {
-            candidates.push(name);
-        } else {
-            if let Some(parent) = Path::new(including_key).parent() {
-                candidates.push(parent.join(&name));
-            }
-            candidates.extend(paths.iter().map(|path| path.join(&name)));
-        }
-        candidates.iter().map(|path| path_key(path)).collect()
+        include_resolver::source_candidates(including_key, &name, paths)
+            .map(|path| path_key(&path))
+            .collect()
     }
 
     pub fn get_model(&self, uri: &str) -> Option<&Model> {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         self.docs
             .get(&key)
             .and_then(|d| d.model(self.cancellation.clone()).map(Arc::as_ref))
     }
 
     pub(crate) fn model_snapshot(&self, uri: &str) -> Option<Arc<Model>> {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         self.docs
             .get(&key)?
             .model(self.cancellation.clone())
@@ -2491,22 +3234,19 @@ impl Workspace {
     }
 
     pub fn get_source(&self, uri: &str) -> Option<&str> {
-        let key = if self.overlay_only {
-            uri.to_string()
-        } else {
-            normalize_uri(uri)
-        };
-        self.docs.get(&key).map(|d| d.source.as_str())
+        self.shared_source(uri).map(|source| source.as_str())
+    }
+
+    pub(crate) fn shared_source(&self, uri: &str) -> Option<&Arc<String>> {
+        self.docs
+            .get(&self.document_key(uri))
+            .map(|doc| &doc.source)
     }
 
     /// Inspect an acquired file without changing its execution ownership or
     /// reading dormant includes. The inventory is independent of root choices.
     pub(crate) fn source_inventory(&self, uri: &str) -> Option<Arc<SourceInventory>> {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         self.docs
             .get(&key)?
             .source_inventory(self.cancellation.clone())
@@ -2514,24 +3254,45 @@ impl Workspace {
 
     /// Presentation of a previous inspection must not start new source work.
     pub(crate) fn cached_source_inventory(&self, uri: &str) -> Option<Arc<SourceInventory>> {
-        let key = if self.overlay_only {
-            uri.to_owned()
-        } else {
-            normalize_uri(uri)
-        };
+        let key = self.document_key(uri);
         self.docs
             .get(&key)?
             .source_inventory
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .find(|(limit, _)| *limit == self.root_macro_work_limit(uri))
+            .find(|(limit, _)| *limit == self.work_limit_for_key(&key))
             .map(|(_, inventory)| Arc::clone(inventory))
     }
 
     /// Source-map keys are already normalized; no repeat path lookup is needed.
     pub(crate) fn source_for_normalized_key(&self, key: &str) -> Option<&str> {
         self.docs.get(key).map(|document| document.source.as_str())
+    }
+
+    /// Retain the captured bytes and their lazy index together, without
+    /// retaining the parser, inventory or rest of the workspace.
+    pub(crate) fn written_input(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<String>, crate::engine::language::span::SourceLines)> {
+        let doc = self.docs.get(key)?;
+        Some((Arc::clone(&doc.source), Arc::clone(&doc.source_index)))
+    }
+
+    /// Share the document index only for the exact captured bytes. A report
+    /// may carry a different revision or an entry outside the document cache.
+    pub(crate) fn written_index(
+        &self,
+        key: &str,
+        text: &str,
+    ) -> Arc<crate::engine::language::span::LineIndex> {
+        if let Some(document) = self.docs.get(key)
+            && document.source.as_str() == text
+        {
+            return document.source_index();
+        }
+        Arc::new(crate::engine::language::span::LineIndex::written(text))
     }
 
     /// Borrow acquired bytes and any normalized-newline index built for them.
@@ -2551,8 +3312,24 @@ impl Workspace {
         self.overlay_only
     }
 
+    /// Supplied map keys are exact caller spellings. Only a disk-backed
+    /// workspace may convert a document identity through a host path.
+    pub(crate) fn document_key(&self, uri: &str) -> String {
+        if self.overlay_only {
+            uri.to_owned()
+        } else {
+            normalize_uri(uri)
+        }
+    }
+
     pub(crate) fn is_virtual_root(&self, uri: &str) -> bool {
-        self.virtual_roots.contains(&normalize_uri(uri))
+        if self.virtual_roots.is_empty() {
+            false
+        } else if self.overlay_only {
+            self.virtual_roots.contains(uri)
+        } else {
+            self.virtual_roots.contains(&normalize_uri(uri))
+        }
     }
 
     /// A virtual directory exists when a supplied file has that directory as
@@ -2582,7 +3359,55 @@ impl Workspace {
         self.docs.get(&supplied).map(|doc| doc.source.as_str())
     }
 
-    /// Loaded document keys (normalized paths), for W061 parent lookup.
+    /// A supplied workspace can contain unrelated models. Only the selected
+    /// roots are candidates for a diagnostic about the active file's owners.
+    pub(crate) fn set_diagnostic_roots(&mut self, roots: &[String]) {
+        self.diagnostic_roots = Some(Arc::from(roots));
+    }
+
+    pub(crate) fn possible_include_parents(&self, child: &str) -> Vec<String> {
+        let possible = |(key, doc): (&String, &Arc<Doc>)| {
+            if key == child {
+                return false;
+            }
+            // A completed plain macro scan proves the absence of *any*
+            // directive. Do not start a separate scan just for this check.
+            let plain =
+                doc.model
+                    .get()
+                    .and_then(|model| model.macro_source.as_ref())
+                    .is_some_and(|source| source.is_plain())
+                    || doc.macro_source.try_lock().is_ok_and(|source| {
+                        source.as_ref().is_some_and(|source| source.is_plain())
+                    });
+            !plain
+        };
+        match &self.diagnostic_roots {
+            Some(roots) => roots
+                .iter()
+                .filter(|key| self.docs.get(*key).is_some_and(|doc| possible((key, doc))))
+                .cloned()
+                .collect(),
+            None => self
+                .docs
+                .iter()
+                .filter(|&pair| possible(pair))
+                .map(|(key, _)| key.clone())
+                .collect(),
+        }
+    }
+
+    /// Use the targets established by this walk only. Eviction leaves owner
+    /// provenance behind, so require the corresponding live records first.
+    pub(crate) fn executed_includes(&mut self, root: &str) -> Option<&HashSet<String>> {
+        let key = self.ensure_loaded(root)?;
+        if !self.records.contains_key(&key) {
+            self.spliced_source(&key);
+        }
+        self.include_owners.get(&key)
+    }
+
+    /// Loaded document keys (normalized paths).
     pub fn document_uris(&self) -> Vec<String> {
         self.docs.keys().cloned().collect()
     }
@@ -2592,35 +3417,38 @@ impl Workspace {
     /// the ordinary macro branch/loop expansion to skip.
     pub fn get_effective_model(&mut self, uri: &str) -> Option<&Model> {
         let key = self.ensure_loaded(uri)?;
-        self.checked_analysis(&key).ok()?;
-        if !self.effective.contains_key(&key) {
-            let spliced = self.spliced_source(&key);
-            let fatal = self.records.get(&key).and_then(|records| {
+        self.effective_model_at(&key).map(Arc::as_ref)
+    }
+
+    pub(crate) fn effective_model_snapshot(&mut self, root: &str) -> Option<Arc<Model>> {
+        let key = self.ensure_loaded(root)?;
+        self.effective_model_at(&key).cloned()
+    }
+
+    fn effective_model_at(&mut self, key: &str) -> Option<&Arc<Model>> {
+        self.checked_analysis(key).ok()?;
+        if !self.effective.contains_key(key) {
+            let spliced = self.spliced_source(key);
+            let fatal = self.records.get(key).and_then(|records| {
                 let span = records.unresolved.first().map(|item| item.span)?;
                 Some(span)
             });
-            let same_root_doc = self
-                .docs
-                .get(&key)
-                .filter(|_| {
-                    self.root_analyses.get(&key).is_none_or(|analysis| {
-                        analysis.choices.defines.is_empty() && analysis.choices.overrides.is_empty()
-                    })
-                })
-                .filter(|_| {
-                    let [segment] = spliced.segments.as_slice() else {
-                        return false;
-                    };
-                    spliced.gaps.is_empty()
-                        && segment.file.as_deref() == Some(key.as_str())
-                        && segment.spliced == Span::new(0, spliced.text.len())
-                        && segment.origin == segment.spliced
-                        && segment.line == 1
-                        && segment.evaluation.is_none()
-                });
-            let same_root = if let Some(doc) = same_root_doc {
-                let model = doc.model(self.cancellation.clone())?;
-                (model.source == spliced.text).then_some(model)
+            let same_root = if spliced.is_root_segment(key)
+                && self.root_analyses.get(key).is_none_or(|analysis| {
+                    analysis.choices.defines.is_empty() && analysis.choices.overrides.is_empty()
+                }) {
+                let model = self.standalone_model_for_splice(key, &spliced)?;
+                let same = model.source == spliced.text
+                    || model
+                        .macro_source
+                        .as_ref()
+                        .zip(spliced.macro_source.as_ref())
+                        .is_some_and(|(original, joined)| {
+                            Arc::ptr_eq(original, joined)
+                                && *original.normalized == model.source
+                                && spliced.plain_original(joined)
+                        });
+                same.then_some(model)
             } else {
                 None
             };
@@ -2629,17 +3457,17 @@ impl Workspace {
                 && spliced.refusal.is_none()
                 && self
                     .root_analyses
-                    .get(&key)
+                    .get(key)
                     .is_none_or(|analysis| analysis.choices.equation_selection.is_none())
-                && let Some(model) = same_root
+                && let Some(model) = &same_root
             {
-                self.effective.insert(key.clone(), Arc::clone(model));
-                self.refresh_model_analysis_label(&key);
-                return self.effective.get(&key).map(Arc::as_ref);
+                self.effective.insert(key.to_owned(), Arc::clone(model));
+                self.refresh_model_analysis_label(key);
+                return self.effective.get(key);
             }
             // A one-segment unchanged root already has the same parser input,
             // original lines and macro evaluation context. Reuse its facts.
-            let mut parsing_budget = self.macro_budget(&key);
+            let mut parsing_budget = self.macro_budget(key);
             let mut trace = None;
             let mut model = if let Some(model) = same_root {
                 model.as_ref().clone()
@@ -2660,7 +3488,7 @@ impl Workspace {
                     && spliced.limit.is_none()
                     && spliced.refusal.is_none()
                     && spliced.macro_source.is_some()
-                    && !self.expand.contains_key(&key))
+                    && !self.expand.contains_key(key))
                 .then_some(&mut trace);
                 crate::engine::language::parser::parse_configured_capturing(
                     &spliced.text,
@@ -2668,14 +3496,18 @@ impl Workspace {
                     &evaluations,
                     &mut parsing_budget,
                     spliced.execution_inputs.clone(),
-                    spliced.macro_source.clone(),
+                    crate::engine::language::parser::ParseReuse {
+                        source: spliced.macro_source.clone(),
+                        previous: None,
+                        keep_model_names: true,
+                    },
                     capture,
                 )
             };
             if let Some(trace) = trace {
                 self.macro_trace = Some(PendingMacroTrace {
-                    root: key.clone(),
-                    owner: Arc::downgrade(&spliced),
+                    root: key.to_owned(),
+                    owner: TraceOwner::Joined(Arc::downgrade(&spliced)),
                     limit: parsing_budget.work_limit(),
                     trace,
                 });
@@ -2723,7 +3555,7 @@ impl Workspace {
             }
             if let Some(selection) = self
                 .root_analyses
-                .get(&key)
+                .get(key)
                 .and_then(|analysis| analysis.choices.equation_selection.as_ref())
                 .cloned()
             {
@@ -2734,28 +3566,15 @@ impl Workspace {
                     &mut parsing_budget,
                 );
             }
-            self.effective.insert(key.clone(), Arc::new(model));
+            self.effective
+                .insert(key.to_owned(), crate::engine::analysis::snapshot(model));
         }
-        self.refresh_model_analysis_label(&key);
-        self.effective.get(&key).map(Arc::as_ref)
-    }
-
-    pub(crate) fn effective_model_snapshot(&mut self, root: &str) -> Option<Arc<Model>> {
-        self.get_effective_model(root)?;
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
-        self.effective.get(&key).cloned()
+        self.refresh_model_analysis_label(key);
+        self.effective.get(key)
     }
 
     pub(crate) fn effective_model_is_cached(&self, root: &str, model: &Arc<Model>) -> bool {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.effective
             .get(&key)
             .is_some_and(|cached| Arc::ptr_eq(cached, model))
@@ -2792,20 +3611,12 @@ impl Workspace {
     }
 
     pub(crate) fn retained_effective_origins(&self, root: &str) -> Option<EffectiveOrigins> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.spliced.get(&key).cloned().map(EffectiveOrigins)
     }
 
     pub(crate) fn retained_effective_model(&self, root: &str) -> Option<&Model> {
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
+        let key = self.document_key(root);
         self.effective.get(&key).map(Arc::as_ref)
     }
 
@@ -2833,22 +3644,105 @@ impl Workspace {
         positions
     }
 
-    pub fn expand_report(&mut self, uri: &str) -> Option<&ExpandReport> {
+    /// A completed trace already proves expansion completed. Symbol
+    /// requests additionally need the exact parser stream and accepted
+    /// callbacks. Keep the pending trace for navigation and Outline.
+    pub(crate) fn expansion_complete(
+        &mut self,
+        uri: &str,
+        require_model_map: bool,
+    ) -> Option<bool> {
         let key = self.ensure_loaded(uri)?;
         self.checked_analysis(&key).ok()?;
-        if !self.expand.contains_key(&key) {
+        crate::engine::control::run(self.cancellation.clone(), || {
+            if !self.expand.contains_key(&key)
+                && self.pending_proves_completion(&key, require_model_map)
+            {
+                return Some(true);
+            }
+            if crate::engine::control::cancelled() {
+                return None;
+            }
+            let report = self.checked_root_report(&key, true)?;
+            Some(report.complete() && (!require_model_map || report.map_complete()))
+        })
+        .ok()?
+    }
+
+    fn pending_proves_completion(&self, key: &str, require_model_map: bool) -> bool {
+        let (Some(pending), Some(spliced), Some(model)) = (
+            self.macro_trace.as_ref().filter(|trace| trace.root == key),
+            self.spliced.get(key),
+            self.effective.get(key),
+        ) else {
+            return false;
+        };
+        if spliced.limit.is_some()
+            || spliced.refusal.is_some()
+            || spliced.emitted_prefix.is_some()
+            || !self
+                .records
+                .get(key)
+                .is_some_and(|r| r.unresolved.is_empty())
+            || model
+                .invocation_analysis
+                .as_ref()
+                .is_some_and(|a| a.failure.is_some())
+            || !pending.matches(spliced, self.work_limit_for_key(key))
+        {
+            return false;
+        }
+        let Some(tokens) = pending.trace.checked_tokens(&mut self.macro_budget(key)) else {
+            return false;
+        };
+        // A configured preview can reparse and refuse a selection. Require
+        // proof of the exact parser input before skipping that work too.
+        if !require_model_map && spliced.execution_inputs.is_none() {
+            return true;
+        }
+        let source = match spliced.macro_source.as_ref() {
+            Some(scan) if *scan.original == spliced.text => {
+                std::borrow::Cow::Borrowed(scan.normalized.as_str())
+            }
+            _ => crate::engine::language::parser::normalized_source(&spliced.text),
+        };
+        crate::engine::language::expand::same_completed_parser_input(
+            model,
+            &source,
+            tokens,
+            pending.limit,
+        ) && model_map::parser_complete(model)
+    }
+
+    pub fn expand_report(&mut self, uri: &str) -> Option<&ExpandReport> {
+        let key = self.ensure_loaded(uri)?;
+        self.expand_report_at(&key).map(Arc::as_ref)
+    }
+
+    pub(crate) fn expand_report_snapshot(&mut self, root: &str) -> Option<Arc<ExpandReport>> {
+        let key = self.ensure_loaded(root)?;
+        self.expand_report_at(&key).cloned()
+    }
+
+    fn expand_report_at(&mut self, key: &str) -> Option<&Arc<ExpandReport>> {
+        self.checked_analysis(key).ok()?;
+        Some(self.checked_root_report(key, false)?.full())
+    }
+
+    fn checked_root_report(&mut self, key: &str, inspect: bool) -> Option<&Arc<ReportSnapshot>> {
+        if !self.expand.contains_key(key) {
             // Selection needs the already-owned joined model's Parse/Check
             // facts. Build that owner first instead of parsing Source in the
             // report path and losing the invocation's membership.
             if self
                 .root_analyses
-                .get(&key)
+                .get(key)
                 .is_some_and(|analysis| analysis.choices.equation_selection.is_some())
             {
-                self.get_effective_model(uri)?;
+                self.effective_model_at(key)?;
             }
-            let spliced = self.spliced_source(&key);
-            let work_limit = self.root_macro_work_limit(&key);
+            let spliced = self.spliced_source(key);
+            let work_limit = self.work_limit_for_key(key);
             // The joined snapshot owns the source, line map and replay inputs.
             // The parser completed with the same cap and a smaller starting
             // allowance. Empty map spans cannot supply a written line.
@@ -2858,7 +3752,8 @@ impl Workspace {
                 .is_some_and(|pending| pending.root == key)
             {
                 self.macro_trace.take().and_then(|pending| {
-                    (pending.limit == work_limit && pending.owner.ptr_eq(&Arc::downgrade(&spliced)))
+                    pending
+                        .matches(&spliced, work_limit)
                         .then_some(pending.trace)
                 })
             } else {
@@ -2866,20 +3761,26 @@ impl Workspace {
             };
             let incomplete = self
                 .records
-                .get(&key)
+                .get(key)
                 .map(|records| !records.unresolved.is_empty())
                 .unwrap_or(false);
+            let mut direct = None;
             let mut report =
                 crate::engine::language::expand::expand_report_from_spliced_configured(
                     &spliced.text,
                     &spliced.segments,
-                    Some(&spliced.navigation),
+                    Some(&spliced.navigation()),
                     self.cancellation.clone(),
                     work_limit,
-                    self.effective.get(&key).map(Arc::as_ref),
+                    self.effective.get(key).map(Arc::as_ref),
                     spliced.execution_inputs.clone(),
                     spliced.macro_source.clone(),
                     trace,
+                    if inspect {
+                        MapRequest::Inspect(&mut direct)
+                    } else {
+                        MapRequest::Full
+                    },
                 )
                 .ok()?;
             if spliced.limit.is_some() || spliced.refusal.is_some() {
@@ -2903,19 +3804,12 @@ impl Workspace {
                 report.navigation.clear();
                 report.origins.clear();
             }
-            self.expand.insert(key.clone(), Arc::new(report));
+            self.expand.insert(
+                key.to_owned(),
+                Arc::new(ReportSnapshot::captured(report, direct)),
+            );
         }
-        self.expand.get(&key).map(Arc::as_ref)
-    }
-
-    pub(crate) fn expand_report_snapshot(&mut self, root: &str) -> Option<Arc<ExpandReport>> {
-        self.expand_report(root)?;
-        let key = if self.overlay_only {
-            root.to_owned()
-        } else {
-            normalize_uri(root)
-        };
-        self.expand.get(&key).cloned()
+        self.expand.get(key)
     }
 
     /// Independently verified written portions of any include-spliced span.
@@ -2956,10 +3850,14 @@ impl Workspace {
     /// Executed include records (written spans, resolved targets and misses).
     pub fn include_records(&mut self, uri: &str) -> Option<&IncludeRecords> {
         let key = self.ensure_loaded(uri)?;
-        if !self.records.contains_key(&key) {
-            self.spliced_source(&key);
+        self.include_records_at(&key)
+    }
+
+    fn include_records_at(&mut self, key: &str) -> Option<&IncludeRecords> {
+        if !self.records.contains_key(key) {
+            self.spliced_source(key);
         }
-        self.records.get(&key)
+        self.records.get(key)
     }
 
     /// Whether expansion of executed includes is proven complete.
@@ -2973,14 +3871,18 @@ impl Workspace {
     /// Companion records for the root `.mod` (convention + named mentions).
     pub fn companion_records(&mut self, uri: &str) -> Option<&[CompanionRecord]> {
         let key = self.ensure_loaded(uri)?;
-        if self.unnamed_roots.contains(&key) {
+        self.companion_records_at(&key)
+    }
+
+    fn companion_records_at(&mut self, key: &str) -> Option<&[CompanionRecord]> {
+        if self.unnamed_roots.contains(key) {
             return Some(&[]);
         }
-        if !self.companions.contains_key(&key) {
-            let records = self.build_companions(&key);
-            self.companions.insert(key.clone(), records);
+        if !self.companions.contains_key(key) {
+            let records = self.build_companions(key);
+            self.companions.insert(key.to_owned(), records.into());
         }
-        self.companions.get(&key).map(|v| v.as_slice())
+        self.companions.get(key).map(AsRef::as_ref)
     }
 
     fn ensure_loaded(&mut self, uri: &str) -> Option<String> {
@@ -3102,16 +4004,11 @@ impl Workspace {
             let source = Arc::new(text);
             self.docs.insert(
                 key.to_owned(),
-                Arc::new(Doc {
-                    source: Arc::clone(&source),
-                    source_index: OnceLock::new(),
-                    model: OnceLock::new(),
-                    source_inventory: Mutex::new(Vec::new()),
-                    macro_source: Mutex::new(None),
-                    work_limit: self.root_macro_work_limit(root),
-                    overlay: false,
-                    input_generation: 0,
-                }),
+                Arc::new(Doc::new(
+                    Arc::clone(&source),
+                    self.work_limit_for_key(root),
+                    None,
+                )),
             );
             source
         });
@@ -3191,16 +4088,7 @@ impl Workspace {
         let returned = Arc::clone(&source);
         self.docs.insert(
             key.to_string(),
-            Arc::new(Doc {
-                source,
-                source_index: OnceLock::new(),
-                model: OnceLock::new(),
-                source_inventory: Mutex::new(Vec::new()),
-                macro_source: Mutex::new(None),
-                work_limit: self.root_macro_work_limit(key),
-                overlay: false,
-                input_generation: 0,
-            }),
+            Arc::new(Doc::new(source, self.work_limit_for_key(key), None)),
         );
         // Acquiring immutable text alone does not change any root's executed
         // inputs. Existing negative lookup guards still detect external edits.
@@ -3420,13 +4308,63 @@ impl Workspace {
                 .map(PathBuf::from);
         }
         let paths = self.configured_search(root_key, active_search);
-        self.record_candidates(root_key, including_key, filename, &paths);
-        let known = self.known_keys();
-        if self.root_search_paths.contains_key(root_key) {
-            resolve_scoped_include_path(filename, including_key, &paths, Some(&known))
-        } else {
-            resolve_include_path(filename, including_key, &paths, Some(&known))
+        self.resolve_host_file(root_key, including_key, filename, &paths, &[])
+    }
+
+    /// Resolve the ordered names and watch every explicit candidate, even
+    /// those shadowed by the first match. A scoped file never falls back to a
+    /// suffix search through other roots' unsaved documents.
+    fn resolve_host_file(
+        &mut self,
+        root: &str,
+        including: &str,
+        name: &str,
+        paths: &[PathBuf],
+        suffixes: &[&str],
+    ) -> Option<PathBuf> {
+        let scoped = self.root_search_paths.contains_key(root);
+        let guards = self
+            .dependency_candidates
+            .entry(root.to_owned())
+            .or_default();
+        let mut selected = None;
+        let known = std::cell::OnceCell::new();
+        let mut visit = |filename: &str| {
+            let relative = PathBuf::from(normalize_separators(filename));
+            let candidates = include_resolver::source_candidates(including, &relative, paths);
+            // Extensionless directory inputs and foreign drives have different
+            // search and observation paths in the general resolver.
+            if scoped && include_resolver::file_candidates_match(including, &relative) {
+                for path in candidates {
+                    if selected.is_none() && !filename.is_empty() {
+                        selected = include_resolver::resolve_and_record(&path, guards, |key| {
+                            self.docs.contains_key(key)
+                        });
+                    } else {
+                        guards.observe(&path);
+                    }
+                }
+            } else {
+                for path in candidates {
+                    guards.observe(&path);
+                }
+                if selected.is_none() {
+                    let known = known.get_or_init(|| self.docs.keys().cloned().collect());
+                    selected = if scoped {
+                        resolve_scoped_include_path(filename, including, paths, Some(known))
+                    } else {
+                        resolve_include_path(filename, including, paths, Some(known))
+                    };
+                }
+            }
+        };
+        visit(name);
+        if Path::new(name).extension().is_none() {
+            for suffix in suffixes {
+                visit(&format!("{name}{suffix}"));
+            }
         }
+        selected
     }
 
     /// Workspace key for a resolved include. Overlay keys stay as stored.
@@ -3563,61 +4501,54 @@ impl Workspace {
             .cloned()
             .collect();
         paths = append_unique(&paths, &directories);
-        let known = self.known_keys();
-        self.record_candidates(root_key, root_key, name, &paths);
-        if Path::new(name).extension().is_none() {
-            for suffix in extra_suffixes {
-                self.record_candidates(root_key, root_key, &format!("{name}{suffix}"), &paths);
-            }
+        self.resolve_host_file(root_key, root_key, name, &paths, extra_suffixes)
+    }
+
+    fn standalone_model_for_splice(
+        &mut self,
+        key: &str,
+        spliced: &Arc<SplicedSource>,
+    ) -> Option<Arc<Model>> {
+        let doc = self.docs.get(key)?;
+        let mut trace = None;
+        let capture = (spliced.is_root_segment(key)
+            && spliced.execution_inputs.is_none()
+            && spliced.limit.is_none()
+            && spliced.refusal.is_none()
+            && !self.expand.contains_key(key))
+        .then_some(&mut trace);
+        let model = Arc::clone(doc.model_capturing(self.cancellation.clone(), capture)?);
+        if let Some(trace) = trace {
+            self.macro_trace = PendingMacroTrace::original(key, &model, trace);
         }
-        if self.root_search_paths.contains_key(root_key) {
-            if let Some(path) = resolve_scoped_include_path(name, root_key, &paths, Some(&known)) {
-                return Some(path);
-            }
-            if Path::new(name).extension().is_none() {
-                for suffix in extra_suffixes {
-                    if let Some(path) = resolve_scoped_include_path(
-                        &format!("{name}{suffix}"),
-                        root_key,
-                        &paths,
-                        Some(&known),
-                    ) {
-                        return Some(path);
-                    }
-                }
-            }
-            return None;
-        }
-        resolve_companion_path(name, root_key, &paths, Some(&known), extra_suffixes)
+        Some(model)
     }
 
     fn build_companions(&mut self, root_key: &str) -> Vec<CompanionRecord> {
-        let _ = self.spliced_source(root_key);
+        let spliced = self.spliced_source(root_key);
         let Some(root) = self.docs.get(root_key).map(|doc| doc.source.clone()) else {
             return Vec::new();
         };
         let cut = self.records.get(root_key).and_then(fatal_include_cut);
-        let (source, model) = if self.root_analyses.contains_key(root_key) {
-            let Some(model) = self.effective_model_snapshot(root_key) else {
+        let (cut_source, model) = if self.root_analyses.contains_key(root_key) {
+            let Some(model) = self.effective_model_at(root_key).cloned() else {
                 return Vec::new();
             };
-            (model.source.clone(), model)
+            (None, model)
         } else if let Some(cut) = cut {
             let text = root[..(cut as usize).min(root.len())].to_string();
             let model = Arc::new(crate::engine::language::parser::parse_with_budget(
                 &text,
                 &mut self.macro_budget(root_key),
             ));
-            (text, model)
+            (Some(text), model)
         } else {
-            let Some(doc) = self.docs.get(root_key) else {
+            let Some(model) = self.standalone_model_for_splice(root_key, &spliced) else {
                 return Vec::new();
             };
-            let Some(model) = doc.model(self.cancellation.clone()) else {
-                return Vec::new();
-            };
-            (model.source.clone(), Arc::clone(model))
+            (None, model)
         };
+        let source = cut_source.as_deref().unwrap_or(&model.source);
         let stem = Path::new(root_key)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -3638,7 +4569,20 @@ impl Workspace {
         } else {
             companion::CompanionIdentity::Host
         };
-        companion::harvest(&source, &model, &convention, identity, |name, extra| {
+        let completed = self.macro_trace.as_ref().and_then(|pending| {
+            let original = model.macro_source.as_deref()?;
+            if cut.is_none()
+                && pending.root == root_key
+                && matches!(pending.owner, TraceOwner::Original(_))
+                && pending.matches(&spliced, model.macro_work_limit)
+            {
+                pending.trace.companion_tokens(original)
+            } else {
+                None
+            }
+        });
+        let sites = companion::sites(source, &model, completed);
+        companion::harvest(source, &sites, &convention, identity, |name, extra| {
             self.resolve_companion_from_root(root_key, name, extra)
         })
     }
@@ -3712,23 +4656,23 @@ impl Workspace {
                         active_search = append_unique(&active_search, &[PathBuf::from(directory)]);
                         return Some(crate::engine::language::macro_expand::MacroFileLoad::Path);
                     }
-                    let added = if self.overlay_only {
-                        PathBuf::from(overlay_includepath_key(root_key, path))
+                    // A refusal still records the missing directory for E304.
+                    // Retain its written route before resolving a directory link.
+                    let added = if path.is_empty() {
+                        PathBuf::new()
                     } else {
-                        resolve_includepath(root_key, path)
+                        let candidates = self
+                            .dependency_candidates
+                            .entry(root_key.to_owned())
+                            .or_default();
+                        if self.overlay_only {
+                            let added = PathBuf::from(overlay_includepath_key(root_key, path));
+                            candidates.keys.insert(overlay_path_key(&added));
+                            added
+                        } else {
+                            candidates.observe(&written_includepath(root_key, path))
+                        }
                     };
-                    if !path.is_empty() {
-                        // The directory check reads existence/type even when it
-                        // refuses. Creating that directory must invalidate E304.
-                        self.dependency_candidates
-                            .entry(root_key.to_string())
-                            .or_default()
-                            .insert(if self.overlay_only {
-                                overlay_path_key(&added)
-                            } else {
-                                path_key(&added)
-                            });
-                    }
                     let valid = if self.overlay_only {
                         !path.is_empty() && self.overlay_directory_exists(root_key, path)
                     } else {
@@ -4020,14 +4964,7 @@ impl Workspace {
             .sites
             .values()
             .all(|plan| !plan.unresolved && !plan.hits.is_empty());
-        let navigation = if proof.complete && targets_complete && limit.is_none() {
-            NavigationSource::Mapped {
-                text: text.clone(),
-                segments: segments.clone(),
-            }
-        } else {
-            NavigationSource::Unavailable
-        };
+        let navigation_available = proof.complete && targets_complete && limit.is_none();
         // Include availability is separate from macro syntax/evaluation. An
         // executed malformed file still needs its normal diagnostics. The
         // original file walk owns availability: the joined buffer can retain
@@ -4069,7 +5006,7 @@ impl Workspace {
             segments,
             gaps,
             includes_complete,
-            navigation,
+            navigation_available,
             include_search,
             limit,
             limit_site,
@@ -5239,15 +6176,19 @@ fn overlay_includepath_key(key: &str, raw: &str) -> String {
     overlay_key(&joined)
 }
 
-pub fn resolve_includepath(key: &str, raw: &str) -> PathBuf {
+fn written_includepath(key: &str, raw: &str) -> PathBuf {
     let path = PathBuf::from(normalize_separators(raw));
-    let path = if path.is_absolute() {
+    if path.is_absolute() {
         path
     } else if let Some(dir) = Path::new(key).parent() {
         dir.join(path)
     } else {
         path
-    };
+    }
+}
+
+pub fn resolve_includepath(key: &str, raw: &str) -> PathBuf {
+    let path = written_includepath(key, raw);
     std::fs::canonicalize(&path)
         .map(strip_verbatim)
         .unwrap_or(path)
@@ -5347,18 +6288,164 @@ fn read_input_bytes(path: &Path) -> Option<Vec<u8>> {
 
 fn read_text(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
-    match String::from_utf8(bytes.clone()) {
+    match String::from_utf8(bytes) {
         Ok(s) => Some(s),
-        Err(_) => Some(bytes.iter().map(|&b| b as char).collect()),
+        Err(err) => Some(err.into_bytes().into_iter().map(char::from).collect()),
     }
 }
 
 #[cfg(test)]
 mod report_parse_reuse_tests {
     use super::*;
+    use crate::engine::analysis::named_callbacks::CALLBACK_BUILDS;
     use crate::engine::language::expand::expand_report_from_spliced_controlled;
     use crate::engine::language::macro_expand::CONFIGURED_REPORT_RUNS;
     use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+
+    #[test]
+    fn checking_include_owners_never_parses_their_targets_or_splices_plain_tabs() {
+        // Membership in the executed graph is enough for W061. Asking for
+        // full included models parsed unrelated overlays on every keystroke.
+        for count in [1, 4, 24] {
+            let mut ws = Workspace::new();
+            let main = "root.mod";
+            ws.update_document(main, "var y; model; y=1; end;");
+            for n in 0..count {
+                let key = format!("tab{n}.mod");
+                ws.update_document(&key, "var x; model; x=1; end;");
+                ws.get_model(&key).unwrap();
+            }
+            for key in ["alpha.mod", "beta.mod"] {
+                ws.update_document(key, "@#include \"root.mod\"\n");
+            }
+            PARSE_EXPANDED_BUILDS.set(0);
+            include_resolver::PATH_LOOKUPS.set(0);
+            let rows = crate::check_w061(&mut ws, main);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].message.contains("alpha.mod, beta.mod"));
+            assert_eq!(PARSE_EXPANDED_BUILDS.get(), 0, "{count} other tabs");
+            assert!(
+                include_resolver::PATH_LOOKUPS.get() <= 10,
+                "walked the unrelated tabs"
+            );
+            ws.update_document("beta.mod", "@#include \"alpha.mod\"\n");
+            assert!(crate::check_w061(&mut ws, main).is_empty());
+        }
+    }
+
+    // An interrupted duplicate check must not turn the next read into a
+    // successful parse. Mutating a caller-owned copy cannot change the owner.
+    #[test]
+    fn cancelled_or_cloned_models_do_not_publish_stale_parse_actions() {
+        use crate::engine::control;
+        use crate::engine::language::model::SymbolKind;
+        let root = "main.mod";
+        let mut workspace = Workspace::overlay_documents(&BTreeMap::new());
+        for count in [8, 32, 64] {
+            let names = (0..count).map(|i| format!("v{i} ")).collect::<String>();
+            workspace.update_document(root, format!("var {names}; parameters v0;"));
+            let model = workspace.get_effective_model(root).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            control::cancel_after(&flag, count / 2);
+            assert!(control::run(Some(flag), || model_map::parser_complete(model)).is_err());
+            assert!(!model_map::parser_complete(model));
+            let mut owned = model.clone();
+            owned.symbol_type_events.last_mut().unwrap().kind = SymbolKind::Var;
+            assert!(model_map::parser_complete(&owned));
+            assert!(!model_map::parser_complete(model));
+        }
+    }
+
+    // Repeated coverage queries must not replay all Parse checks. An edit
+    // must still replace both successful and refused callback results.
+    #[test]
+    fn coverage_reuses_only_the_current_models_parse_actions() {
+        let root = "main.mod";
+        let mut workspace = Workspace::overlay_documents(&BTreeMap::new());
+        for count in [1, 3, 17] {
+            let names = (0..count).map(|i| format!("y{i} ")).collect::<String>();
+            for extra in ["", "parameters y0;", "var y0;"] {
+                let source = format!("var {names}; {extra} model; y0 = 1; end;");
+                workspace.update_document(root, &source);
+                let complete = !extra.starts_with("parameters");
+                assert_eq!(
+                    workspace.analysis_metadata(root).unwrap().model_complete,
+                    complete,
+                    "{source}"
+                );
+                CALLBACK_BUILDS.with(|count| count.set(0));
+                let model = workspace.get_effective_model(root).unwrap();
+                assert_eq!(model_map::parser_complete(model), complete, "{source}");
+                assert_eq!(
+                    workspace.analysis_metadata(root).unwrap().model_complete,
+                    complete,
+                    "{source}"
+                );
+                assert_eq!(CALLBACK_BUILDS.with(std::cell::Cell::get), 0, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_share_the_written_index_and_follow_moved_lines() {
+        use crate::engine::language::span::INDEXED_BYTES;
+        let root = "main.mod";
+        let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+        for first in ["\n", "\r", "\r\n"] {
+            for second in ["\r\n", "\r", "\n"] {
+                let prefix = format!("// λ😀{first}var y;{second}model;{first}");
+                let source = format!("{prefix}y=1;{second}y=1;{first}end;");
+                ws.update_document(root, &source);
+                let model = ws.get_model(root).unwrap();
+                // Once an editor has indexed this exact revision, diagnostics
+                // should never scan its lines again or borrow a past index.
+                let written = ws.docs[root].source_index();
+                INDEXED_BYTES.set(0);
+                let rows = crate::analyze(model);
+                let d = rows.iter().find(|d| d.code == "W054").unwrap();
+                assert_eq!(written.position(&source, d.span.start).line, 4);
+                assert!(d.message.contains("line 4)"));
+                assert_eq!(INDEXED_BYTES.get(), 0, "reindexed {source:?}");
+                let mut changed = model.clone();
+                changed
+                    .source
+                    .replace_range(0..prefix.len(), &" ".repeat(prefix.len()));
+                let rows = crate::analyze(&changed);
+                let moved = rows.iter().find(|d| d.code == "W054").unwrap();
+                assert!(moved.message.contains("line 1)"), "{moved:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_and_coverage_share_parse_checks_until_the_document_changes() {
+        use crate::engine::diagnostics::check_parse::{PARSE_CHECKS, check_parse};
+        let root = "main.mod";
+        let mut workspace = Workspace::overlay_documents(&BTreeMap::new());
+        for rhs in ["1", "1+", "", "exp(2)", "1+"] {
+            let source = format!("var y; model; y={rhs}; end;");
+            let expected = check_parse(&crate::parse(&source));
+            workspace.update_document(root, &source);
+            PARSE_CHECKS.with(|count| count.set(0));
+            let model = workspace.get_effective_model(root).unwrap();
+            let reasons =
+                crate::engine::analysis::model_info::incomplete_reason_records(model, None);
+            assert_eq!(check_parse(model), expected);
+            assert_eq!(reasons.is_empty(), expected.is_empty(), "{source}");
+            let checked =
+                crate::engine::diagnostics::check_in_workspace_with_origins(&mut workspace, root);
+            for refusal in &expected {
+                assert!(
+                    checked
+                        .diagnostics
+                        .iter()
+                        .any(|row| row.code == refusal.code && row.span == refusal.span),
+                    "{source} {checked:?}"
+                );
+            }
+            assert_eq!(PARSE_CHECKS.with(std::cell::Cell::get), 1, "{source}");
+        }
+    }
 
     #[test]
     fn report_reuses_effective_parse_with_macro_includes_and_equation_surgery() {
@@ -5395,10 +6482,23 @@ mod report_parse_reuse_tests {
             model.parse_issues
         );
         let spliced = workspace.spliced_source(root);
+        let NavigationSource::Mapped { text, segments } = spliced.navigation() else {
+            panic!("missing complete navigation")
+        };
+        assert_eq!(
+            text.as_ptr(),
+            spliced.text.as_ptr(),
+            "duplicate joined source"
+        );
+        assert_eq!(
+            segments.as_ptr(),
+            spliced.segments.as_ptr(),
+            "duplicate include map"
+        );
         let expected = expand_report_from_spliced_controlled(
             &spliced.text,
             &spliced.segments,
-            Some(&spliced.navigation),
+            Some(&spliced.navigation()),
             None,
             MacroWorkLimit::default(),
         )
@@ -5412,6 +6512,322 @@ mod report_parse_reuse_tests {
         assert_eq!(PARSE_EXPANDED_BUILDS.with(std::cell::Cell::get), 0);
         assert_eq!(CONFIGURED_REPORT_RUNS.with(std::cell::Cell::get), 0);
         assert!(workspace.macro_trace.is_none());
+    }
+
+    // An include can change under an open root. A worker that checks
+    // completeness without a preview must retire the old map on adoption.
+    #[test]
+    fn deferred_preview_replaces_the_map_after_a_disk_include_changes() {
+        let stem = format!(
+            "dygnosis-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(format!("{stem}.inc"));
+        let parent = path.with_extension("mod");
+        let root = parent.to_str().unwrap();
+        let text = format!("var y;\nmodel;\n@#include \"{stem}.inc\"\nend;\n");
+        let mut editor = Workspace::new();
+        editor.update_document(root, &text);
+        for value in ["2", "7", "2"] {
+            std::fs::write(&path, format!("y={value};\n")).unwrap();
+            let mut worker = editor.snapshot_with_root_settings(root);
+            worker.input_revision(root).unwrap();
+            worker.get_effective_model(root).unwrap();
+            assert_eq!(worker.expansion_complete(root, true), Some(true));
+            assert!(worker.expand.is_empty());
+            editor.adopt_root_analysis(root, worker);
+            let mut fresh = Workspace::new();
+            fresh.update_document(root, &text);
+            assert_eq!(
+                editor.expand_report(root).unwrap(),
+                fresh.expand_report(root).unwrap(),
+                "{value}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    // A request can cancel on the worker's flag during the last status
+    // check, even when its caller didn't install a thread-local guard.
+    #[test]
+    fn interrupted_expansion_status_leaves_the_preview_available_for_retry() {
+        use crate::engine::control;
+        let root = "/lazy/cancel.mod";
+        for (map, checkpoint) in [(false, 1), (true, 1), (true, 3)] {
+            let text = format!("var y; model; y=1{}; end;", "+1".repeat(320));
+            let files = BTreeMap::from([(root.to_owned(), text)]);
+            let mut worker = Workspace::overlay_documents(&files);
+            worker.get_effective_model(root).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            worker.set_cancellation(Arc::clone(&flag));
+            control::cancel_after(&flag, checkpoint);
+            let status = worker.expansion_complete(root, map);
+            assert!(flag.load(Ordering::Relaxed));
+            assert_eq!(status, None, "{map} {checkpoint}");
+            assert!(worker.expand.is_empty());
+            flag.store(false, Ordering::Relaxed);
+            CONFIGURED_REPORT_RUNS.set(0);
+            let report = worker.expand_report(root).unwrap();
+            assert_eq!(CONFIGURED_REPORT_RUNS.get(), 0);
+            let mut fresh = Workspace::overlay_documents(&files);
+            assert_eq!(report, fresh.expand_report(root).unwrap());
+        }
+    }
+
+    // A completed macro walk need not have produced a complete model.
+    #[test]
+    fn status_matches_preview_for_incomplete_or_refused_inputs() {
+        let root = "/lazy/refusal.mod";
+        for text in [
+            "var x; model; x=; end;",
+            "var x; model; x=UNKNOWN; end;",
+            "var x;\n@#include \"absent.inc\"\nmodel;x=1;end;",
+            "var x;\n@#if UNDEFINED\nmodel; x=1; end;\n@#endif\n",
+            "var x; var x; model; x=1; end;",
+        ] {
+            let files = BTreeMap::from([(root.to_owned(), text.to_owned())]);
+            for limit in [MacroWorkLimit::default(), MacroWorkLimit::new(1).unwrap()] {
+                let mut fresh = Workspace::overlay_documents(&files);
+                fresh.set_root_macro_work_limit(root, limit);
+                fresh.get_effective_model(root).unwrap();
+                let expected = fresh.expand_report(root).unwrap();
+                for map in [false, true] {
+                    let mut worker = Workspace::overlay_documents(&files);
+                    worker.set_root_macro_work_limit(root, limit);
+                    worker.get_effective_model(root).unwrap();
+                    assert_eq!(
+                        worker.expansion_complete(root, map),
+                        Some(expected.complete && (!map || expected.model_map.complete)),
+                        "{text} {map}"
+                    );
+                    assert_eq!(worker.expand_report(root).unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inspection_preserves_a_checked_expansion_for_the_first_preview() {
+        // A diagnostic status or symbol lookup doesn't need preview rows.
+        // The first actual preview must still match a fresh expansion,
+        // including after the worker hands its result back to the editor.
+        use crate::engine::analysis::symbols::SemanticModel;
+        let root = "/lazy/main.mod";
+        for body in [
+            "y=rho*y(-1);",
+            "@#if 1\ny=rho*y(-1);\n@#endif",
+            "@#include \"row.inc\"",
+        ] {
+            for nl in ["\n", "\r", "\r\n"] {
+                let text = format!("parameters rho; rho=.5; var y;\nmodel;\n{body}\nend;\n")
+                    .replace('\n', nl);
+                let files = BTreeMap::from([
+                    (root.to_owned(), text),
+                    ("/lazy/row.inc".to_owned(), format!("y=rho*y(-1);{nl}")),
+                ]);
+                let mut reference = Workspace::overlay_documents(&files);
+                let expected = reference.expand_report(root).unwrap();
+                assert!(
+                    expected.complete && expected.model_map.complete,
+                    "{body:?} {nl:?}"
+                );
+                let mut editor = Workspace::overlay_documents(&files);
+                let mut worker = editor.snapshot_with_root_settings(root);
+                let revision = worker.input_revision(root).unwrap();
+                worker.get_effective_model(root).unwrap();
+                assert!(worker.expansion_complete(root, false).unwrap());
+                assert!(
+                    worker.expand.is_empty(),
+                    "early preview for {body:?} {nl:?}"
+                );
+                editor.adopt_root_analysis(root, worker);
+                CONFIGURED_REPORT_RUNS.set(0);
+                let view = SemanticModel::capture(&mut editor, root, revision).unwrap();
+                assert!(view.complete, "{body:?} {nl:?}");
+                assert!(
+                    editor.expand.is_empty(),
+                    "early symbol preview for {body:?} {nl:?}"
+                );
+                assert_eq!(editor.expand_report(root).unwrap(), expected);
+                assert_eq!(
+                    CONFIGURED_REPORT_RUNS.get(),
+                    0,
+                    "lost trace for {body:?} {nl:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unspliced_macro_root_shares_execution_with_companion_lookup_and_report() {
+        use crate::engine::language::macro_expand::MODEL_EXPANSIONS;
+        // The edit, companion and report paths used to execute the same
+        // loops three times. Verify both query orders and each loop origin.
+        let root = "/trace/main.mod";
+        for count in [1, 17, 1000] {
+            let source = format!(
+                "parameters rho; rho=helper(.8); varexo eps;\n@#for i in 1:{count}\nvar x@{{i}};\n@#endfor\nmodel;\n@#for i in 1:{count}\n[name='eq@{{i}}'] x@{{i}}=rho*x@{{i}}(-1)+eps;\n@#endfor\nend;\n"
+            );
+            let files = BTreeMap::from([
+                (root.to_owned(), source),
+                (
+                    "/trace/helper.m".into(),
+                    "function y=helper(x)\ny=x;\nend;".into(),
+                ),
+            ]);
+            let mut reference = Workspace::overlay_documents(&files);
+            let expected = reference.expand_report(root).unwrap();
+            assert!(expected.complete);
+            assert_eq!(expected.n_equations, count);
+            for model_first in [false, true] {
+                let mut workspace = Workspace::overlay_documents(&files);
+                MODEL_EXPANSIONS.set(0);
+                if model_first {
+                    workspace.get_effective_model(root).unwrap();
+                }
+                let related = workspace.companion_records(root).unwrap();
+                assert!(related.iter().any(|item| item.name == "helper"));
+                assert_eq!(
+                    workspace.get_effective_model(root).unwrap().equations.len(),
+                    count
+                );
+                assert_eq!(workspace.expand_report(root).unwrap(), expected);
+                assert_eq!(
+                    MODEL_EXPANSIONS.get(),
+                    1,
+                    "copies={count} model_first={model_first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disk_capture_reuses_only_the_current_root_and_keeps_its_written_lines() {
+        use crate::engine::language::macro_expand::MODEL_EXPANSIONS;
+        // A disk load precedes the include walk. Never replay across a reload,
+        // a new overlay or a changed line map, even for identical token counts.
+        let path = std::env::temp_dir().join(format!(
+            "dygnosis macro #{}-{}.mod",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = path.to_str().unwrap();
+        let mut workspace = Workspace::new();
+        let mut results = Vec::new();
+        for (n, newline) in [(2, "\n"), (7, "\r\n"), (3, "\n")] {
+            let source = format!("@#define foo = 1\n@#echomacrovars foo\nvar y;\nmodel;\n@#for k in 1:{n}\ny=@{{k}};\n@#endfor\nend;\n").replace('\n', newline);
+            std::fs::write(&path, &source).unwrap();
+            let mut fresh = Workspace::new();
+            fresh.update_document(root, &source);
+            let expected = fresh.expand_report(root).unwrap().clone();
+            MODEL_EXPANSIONS.set(0);
+            workspace.load_from_disk(&path).unwrap();
+            workspace.input_revision(root).unwrap();
+            workspace.get_effective_model(root).unwrap();
+            let actual = workspace.expand_report(root).unwrap().clone();
+            results.push((n, expected, actual, MODEL_EXPANSIONS.get()));
+        }
+        let prior = std::fs::read(&path).unwrap();
+        for replacement in [b"var y; model; y=4; end;".as_slice(), b"%\xE9\nvar z;"] {
+            std::fs::write(&path, replacement).unwrap();
+            workspace.load_from_disk(&path).unwrap();
+            std::fs::write(&path, &prior).unwrap();
+            workspace.input_revision(root).unwrap();
+            // Reverting before the guard must either reload or reject.
+            if workspace.input_snapshot_is_current(root) {
+                assert_eq!(
+                    workspace.expand_report(root).unwrap(),
+                    &results.last().unwrap().1
+                );
+            }
+        }
+        workspace.load_from_disk(&path).unwrap();
+        workspace.update_document(root, "var y; model; y=87; end;");
+        let overlay = workspace.expand_report(root).unwrap().clone();
+        std::fs::remove_file(&path).unwrap();
+        for (count, expected, actual, runs) in results {
+            assert_eq!(actual, expected);
+            assert_eq!(actual.n_equations, count);
+            assert_eq!(runs, 1, "{count} copies");
+        }
+        assert!(overlay.effective_text.contains("87"));
+    }
+
+    #[test]
+    fn standalone_trace_does_not_survive_edits_or_a_change_of_execution_inputs() {
+        use crate::engine::analysis_configuration::InitialDefinition;
+        // A cached default expansion must not hide a newly selected branch,
+        // a shortened budget, a cancelled request, or a same-length edit.
+        let root = "/trace/main.mod";
+        for action in ["edit", "define", "budget", "cancel"] {
+            let original =
+                "@#ifdef flag\nvar y; model; y=3; end;\n@#else\nvar y; model; y=1; end;\n@#endif\n";
+            let mut workspace =
+                Workspace::overlay_documents(&BTreeMap::from([(root.to_owned(), original.into())]));
+            workspace.companion_records(root).unwrap();
+            assert!(workspace.macro_trace.is_some(), "{action}");
+            let mut fresh =
+                Workspace::overlay_documents(&BTreeMap::from([(root.to_owned(), original.into())]));
+            match action {
+                "edit" => {
+                    for current in [&mut workspace, &mut fresh] {
+                        current.update_document(root, original.replace("y=1", "y=2"));
+                    }
+                }
+                "define" => {
+                    for current in [&mut workspace, &mut fresh] {
+                        current
+                            .set_root_analysis_configuration(
+                                root,
+                                AnalysisConfiguration {
+                                    defines: vec![InitialDefinition {
+                                        name: "flag".into(),
+                                        expression: "1".into(),
+                                    }],
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                "budget" => {
+                    for current in [&mut workspace, &mut fresh] {
+                        current.set_root_macro_work_limit(root, MacroWorkLimit::new(1).unwrap());
+                    }
+                }
+                "cancel" => {
+                    let cancelled = Arc::new(AtomicBool::new(true));
+                    workspace.set_cancellation(Arc::clone(&cancelled));
+                    assert!(workspace.expand_report(root).is_none());
+                    assert!(!workspace.expand.contains_key(root));
+                    cancelled.store(false, Ordering::Relaxed);
+                }
+                _ => unreachable!(),
+            }
+            let expected = fresh.expand_report(root).unwrap();
+            let actual = workspace.expand_report(root).unwrap();
+            assert_eq!(actual, expected, "{action}");
+            if action == "budget" {
+                assert!(!actual.complete);
+            } else {
+                let number = match action {
+                    "edit" => "2",
+                    "define" => "3",
+                    _ => "1",
+                };
+                assert!(
+                    actual.complete && actual.effective_text.contains(number),
+                    "{action}: {actual:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5481,6 +6897,8 @@ mod report_parse_reuse_tests {
         assert!(workspace.macro_trace.is_some());
         let cancellation = Arc::new(AtomicBool::new(true));
         workspace.set_cancellation(Arc::clone(&cancellation));
+        assert!(workspace.expansion_complete(root, false).is_none());
+        assert!(workspace.expansion_complete(root, true).is_none());
         assert!(workspace.expand_report(root).is_none());
         assert!(!workspace.expand.contains_key(root));
         cancellation.store(false, Ordering::Relaxed);
@@ -5950,6 +7368,1260 @@ mod workspace_snapshot_tests {
     use super::*;
 
     #[test]
+    fn parameter_edits_and_undo_keep_sites_and_timing_but_recheck_which_helpers_exist() {
+        // A digit change keeps name sites and equation timing. Restoring
+        // a previous value must not restore the previous file set.
+        use crate::engine::analysis::timing::TimingAnalysis;
+        use crate::engine::workspace::companion::SITE_SCANS;
+        let dir = std::env::temp_dir().join(format!("dygnosis undo calls {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = path_key(&dir.join("model.mod"));
+        let helper = dir.join("helper.m");
+        let mut live = Workspace::new();
+        let mut prior = None;
+        let mut timing = None;
+        for (value, present) in [(1, false), (2, true), (1, true), (2, false), (7, false)] {
+            if present {
+                std::fs::write(&helper, "function y=helper(x)\ny=x;\nend;\n").unwrap();
+            } else if helper.is_file() {
+                std::fs::remove_file(&helper).unwrap();
+            }
+            let text = format!("parameters h p; h=helper(1); p={value}; var y; model; y=p*h; end;");
+            live.update_document_at(root.clone(), text.clone(), true);
+            SITE_SCANS.set(0);
+            let revision = live.input_revision(&root).unwrap();
+            let records = live.companion_records(&root).unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .any(|r| r.name == "helper" && r.path.is_some()),
+                present
+            );
+            assert_eq!(SITE_SCANS.get(), usize::from(prior.is_none()), "{text}");
+            let facts = TimingAnalysis::for_model(live.get_effective_model(&root).unwrap());
+            if let Some(previous) = timing.replace(Arc::clone(&facts)) {
+                assert!(Arc::ptr_eq(&facts, &previous), "rebuilt timing for {text}");
+            }
+            if let Some(previous) = prior.replace(revision.clone()) {
+                assert_ne!(previous, revision);
+            }
+            let mut clean = Workspace::new();
+            clean.update_document(&root, text);
+            assert_eq!(clean.input_revision(&root).unwrap(), revision);
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_companions_follow_disk_creation_and_removal_without_repeating_the_lookup() {
+        // A repeated request can keep completed companion resolution. Every
+        // missing candidate must still be watched for creation and removal.
+        use include_resolver::{CANDIDATE_LOOKUPS, PATH_LOOKUPS};
+        let dir =
+            std::env::temp_dir().join(format!("dygnosis retained calls {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = path_key(&dir.join("root.mod"));
+        let helper = dir.join("helper.m");
+        std::fs::write(&root, "parameters p; p=helper(1); var x; model; x=p; end;").unwrap();
+        let mut ws = Workspace::new();
+        ws.set_root_search_paths(&root, vec![]);
+        let mut revision = ws.input_revision(&root).unwrap();
+        let mut present = false;
+        for expected in [false, true, true, false, false] {
+            if present != expected {
+                if expected {
+                    std::fs::write(&helper, "function y=helper(x)\ny=x;\nend;\n").unwrap();
+                } else {
+                    std::fs::remove_file(&helper).unwrap();
+                }
+            }
+            let mut snapshot = ws.snapshot_with_root_settings(&root);
+            CANDIDATE_LOOKUPS.set(0);
+            PATH_LOOKUPS.set(0);
+            let current = snapshot.input_revision(&root).unwrap();
+            let records = snapshot.companion_records(&root).unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .any(|r| r.name == "helper" && r.path.is_some()),
+                expected
+            );
+            assert_eq!(current == revision, present == expected);
+            if present == expected {
+                let selected = records.iter().filter(|r| r.path.is_some()).count();
+                assert!(
+                    CANDIDATE_LOOKUPS.get() <= PATH_LOOKUPS.get() + selected,
+                    "searched unchanged candidate paths again"
+                );
+            }
+            ws = snapshot;
+            revision = current;
+            present = expected;
+        }
+        std::fs::remove_file(&root).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_resolution_observes_each_guard_once_and_preserves_shadowing() {
+        // Recording a missing candidate and resolving it used to normalize
+        // the same name twice, even on a miss in every search folder.
+        use include_resolver::CANDIDATE_LOOKUPS;
+        let dir = std::env::temp_dir().join(format!("dygnosis candidates {}", std::process::id()));
+        let search = dir.join("lib");
+        std::fs::create_dir_all(&search).unwrap();
+        let root = path_key(&dir.join("base.mod"));
+        for mask in 0..16 {
+            let name = format!("f{mask}");
+            let candidates = [
+                dir.join(&name),
+                search.join(&name),
+                dir.join(format!("{name}.m")),
+                search.join(format!("{name}.m")),
+            ];
+            let mut ws = Workspace::new();
+            ws.update_document(&root, "var y;");
+            ws.set_root_search_paths(&root, vec![search.clone()]);
+            for (i, path) in candidates.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    if i % 2 == 0 {
+                        ws.update_document(path.to_str().unwrap(), "y=1;");
+                    } else {
+                        std::fs::write(path, "y=2;").unwrap();
+                    }
+                }
+            }
+            ws.spliced_source(&root);
+            for (include, n) in [(true, 2), (false, 4)] {
+                let expected = (0..n)
+                    .find(|i| mask & (1 << i) != 0)
+                    .map(|i| path_key(&candidates[i]));
+                let guards: HashSet<_> = candidates[..n].iter().map(|p| path_key(p)).collect();
+                CANDIDATE_LOOKUPS.set(0);
+                let result = if include {
+                    ws.resolve_filename(&root, &root, &name, &[])
+                } else {
+                    ws.resolve_companion_from_root(&root, &name, &[".m"])
+                };
+                let probes = CANDIDATE_LOOKUPS.get();
+                assert_eq!(result.as_deref().map(path_key), expected, "{mask}");
+                assert_eq!(ws.dependency_candidates[&root].keys, guards, "{mask}");
+                assert!(
+                    probes <= n,
+                    "{mask}, include {include}, {probes} probes for {n} paths"
+                );
+            }
+            for path in candidates {
+                if path.is_file() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir(search).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_loaded_root_keeps_one_key_for_an_input_revision_and_its_model() {
+        // Re-resolving the same alias for the includes, companions and
+        // retained model can put different roots into one answer.
+        use include_resolver::PATH_LOOKUPS;
+        for name in ["root.mod", "β #2 %.mod", "sub folder/model.mod"] {
+            let path = std::env::temp_dir()
+                .join("dygnosis root alias test")
+                .join(name);
+            let path = path.to_str().unwrap();
+            let uri = tower_lsp::lsp_types::Url::from_file_path(path)
+                .unwrap()
+                .to_string();
+            let mut ws = Workspace::new();
+            let mut prior = None;
+            for value in [1, 2, 5] {
+                let text = format!("parameters p; p={value}; var x; model; x=p; end;");
+                ws.update_document(path, &text);
+                PATH_LOOKUPS.set(0);
+                let revision = ws.input_revision(&uri).unwrap();
+                assert_ne!(prior.replace(revision.clone()), Some(revision.clone()));
+                assert_eq!(PATH_LOOKUPS.get(), 1, "input {uri}");
+                assert_eq!(ws.input_revision(path).unwrap(), revision);
+                PATH_LOOKUPS.set(0);
+                let model = ws.effective_model_snapshot(&uri).unwrap();
+                assert_eq!(model.source, text);
+                assert_eq!(PATH_LOOKUPS.get(), 1, "model {uri}");
+                PATH_LOOKUPS.set(0);
+                let report = ws.expand_report_snapshot(&uri).unwrap();
+                assert!(report.complete && report.effective_text.contains(&value.to_string()));
+                assert_eq!(PATH_LOOKUPS.get(), 1, "expansion {uri}");
+                assert!(ws.input_snapshot_is_current(path));
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_snapshots_bind_settings_and_inputs_to_one_root_lookup() {
+        // Do not resolve an alias independently for its document, paths and
+        // budget. Different search folders and limits require new results.
+        use include_resolver::PATH_LOOKUPS;
+        let base = std::env::temp_dir().join(format!("dygnosis #α-{}", std::process::id()));
+        let path = base.join("main.mod");
+        let uri = path.to_str().unwrap();
+        let mut workspace = Workspace::new();
+        workspace.update_document(uri, "var y; model;\n@#include \"eq.inc\"\nend;");
+        let paths: Vec<_> = ["left", "right"].map(|sub| base.join(sub)).into();
+        for (i, path) in paths.iter().enumerate() {
+            workspace.update_document(path.join("eq.inc").to_str().unwrap(), format!("y={i};"));
+        }
+        workspace.set_root_search_paths(uri, vec![paths[0].clone()]);
+        let original = workspace.expand_report_snapshot(uri).unwrap();
+        assert!(
+            original.complete
+                && original
+                    .effective_text
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("y=0"),
+            "{original:?}"
+        );
+        let mut report_only = workspace.snapshot_with_root_settings(uri);
+        assert_eq!(report_only.expand_report_snapshot(uri).unwrap(), original);
+        workspace.input_revision(uri).unwrap();
+        workspace.get_effective_model(uri).unwrap();
+        for mode in 0..3 {
+            PATH_LOOKUPS.set(0);
+            let mut copy = match mode {
+                0 => workspace.snapshot_with_root_settings(uri),
+                1 => workspace.snapshot_for_root(uri, vec![paths[1].clone()]),
+                _ => workspace.snapshot_for_root_with_limit(
+                    uri,
+                    vec![paths[0].clone()],
+                    MacroWorkLimit::new(1).unwrap(),
+                ),
+            };
+            assert_eq!(PATH_LOOKUPS.get(), 1, "mode {mode}");
+            let report = copy.expand_report_snapshot(uri).unwrap();
+            match mode {
+                0 => assert!(Arc::ptr_eq(&original, &report)),
+                1 => assert!(
+                    report.complete
+                        && report
+                            .effective_text
+                            .split_whitespace()
+                            .collect::<String>()
+                            .contains("y=1"),
+                    "{report:?}"
+                ),
+                _ => assert!(!report.complete),
+            }
+        }
+    }
+
+    // Written inspection over a plain, completed document used to run
+    // the parser twice. An inactive branch still needs an independent
+    // source view, even if both parses would have the same active names.
+    #[test]
+    fn written_views_use_only_compatible_completed_document_parses() {
+        let root = "case.mod";
+        for (body, plain) in [
+            ("var y; model;\n#tmp=1;\n[name='e'] y=tmp;\nend;\n", true),
+            (
+                "parameters a; a=1;\nvar y $Y$ (long_name='title');\nmodel; y=a; end;",
+                true,
+            ),
+            ("w=foo(1); data(nobs=1);\nvar y;\nmodel; y=1; end;", true),
+            ("var y;\nverbatim;\nx=4;\nend;\nmodel; y=1; end;", true),
+            ("model;\ny=0;\nshocks;\nvar e; stderr 1;\nend;", true),
+            ("@#if 0\nvar dormant;\n@#endif\nvar live;\n", false),
+            ("@#define n=2\nvar y@{n};\n", false),
+            ("@#include \"unknown.inc\"\nvar live;", false),
+        ] {
+            for end in ["\n", "\r\n", "\r"] {
+                let source = format!("% λ\n{body}").replace('\n', end);
+                let files = BTreeMap::from([(root.to_owned(), source.clone())]);
+                let cold = Workspace::overlay_documents(&files);
+                let expected = cold.source_inventory(root).unwrap();
+                let warm = Workspace::overlay_documents(&files);
+                let model = warm.model_snapshot(root).unwrap();
+                assert!(model.parse_completed, "{source:?}");
+                let actual = warm.source_inventory(root).unwrap();
+                assert_eq!(actual.items, expected.items, "{source:?}");
+                assert_eq!(actual.named_sites, expected.named_sites, "{source:?}");
+                assert_eq!(actual.folds, expected.folds, "{source:?}");
+                assert_eq!(actual.work_used, expected.work_used, "{source:?}");
+                assert_eq!(actual.coverage_cause, expected.coverage_cause, "{source:?}");
+                assert_eq!(
+                    actual.parse_passes + usize::from(plain),
+                    expected.parse_passes,
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_comments_can_reuse_an_exclusive_parse_without_reusing_old_positions() {
+        // A note after a complete model should not reconstruct its syntax.
+        // Effective preview, source guards, diagnostics and their fixes still
+        // describe the new file, including the new EOF.
+        use crate::engine::diagnostics::POSITION_ANALYSES;
+        use crate::engine::diagnostics::check_in_workspace_with_origins;
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        let root = "model.mod";
+        for sep in ["\n", "\r\n", "\r"] {
+            for tail in ["end;", "end;\nstoch_simul(order=1);"] {
+                let body =
+                    format!("var y;\nparameters p;\np=.5;\nmodel;\n# a=p*y(-1);\ny=a;\n{tail}")
+                        .replace('\n', sep);
+                let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+                let mut previous = None;
+                let mut offsets = None;
+                for note in [
+                    "",
+                    "// extra",
+                    "% 💡 note",
+                    " // y=0;\n% end;",
+                    "  ",
+                    "// one\n// two",
+                    "",
+                ] {
+                    let text = format!("{body}{sep}{}", note.replace('\n', sep));
+                    let mut fresh = Workspace::overlay_documents(&BTreeMap::from([(
+                        root.to_owned(),
+                        text.clone(),
+                    )]));
+                    ws.update_document(root, &text);
+                    PARSE_EXPANDED_BUILDS.set(0);
+                    let revision = ws.input_revision(root).unwrap();
+                    let model = ws.get_effective_model(root).unwrap();
+                    let current = model.expanded_tokens.as_ptr();
+                    if let Some(original) = offsets.replace(current) {
+                        assert_eq!(
+                            current, original,
+                            "rebuilt all offsets for a new EOF: {text:?}"
+                        );
+                    }
+                    assert_eq!(
+                        model.source,
+                        crate::engine::language::parser::normalize_newlines(&text)
+                    );
+                    assert_eq!(
+                        model.expanded_tokens.last().unwrap().span.start as usize,
+                        text.len()
+                    );
+                    assert_eq!(
+                        PARSE_EXPANDED_BUILDS.get(),
+                        usize::from(previous.is_none()),
+                        "{text:?}"
+                    );
+                    assert_ne!(previous.as_deref(), Some(revision.as_str()));
+                    assert_eq!(revision, fresh.input_revision(root).unwrap());
+                    let first = previous.replace(revision).is_none();
+                    assert_eq!(
+                        ws.expand_report_snapshot(root),
+                        fresh.expand_report_snapshot(root),
+                        "{text:?}"
+                    );
+                    POSITION_ANALYSES.set(0);
+                    let live = check_in_workspace_with_origins(&mut ws, root);
+                    assert_eq!(POSITION_ANALYSES.get(), usize::from(first), "{text:?}");
+                    let clean = check_in_workspace_with_origins(&mut fresh, root);
+                    assert_eq!(live.diagnostics, clean.diagnostics, "{text:?}");
+                    assert_eq!(
+                        ws.source_inventory(root).unwrap().folds,
+                        fresh.source_inventory(root).unwrap().folds
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bare_cr_does_not_make_normalized_and_original_token_readers_rescan_or_mix() {
+        // A raw line comment can extend farther than the normalized one.
+        // Reuse the two byte strings independently, regardless of read order.
+        use crate::engine::language::lexer::{TOKENIZED_BYTES, tokenize};
+        for nl in ["\r", "\n", "\r\n"] {
+            let original = format!("var x; // λ😀{nl}model;{nl}x=0;{nl}end;{nl}");
+            let normalized = crate::engine::language::parser::normalize_newlines(&original);
+            for first in [false, true] {
+                let source =
+                    MacroSource::build(Arc::new(original.clone()), &mut MacroBudget::new())
+                        .unwrap();
+                let mut inputs = [original.as_str(), normalized.as_str()];
+                if first {
+                    inputs.reverse();
+                }
+                for text in inputs {
+                    source.raw_tokens(text);
+                }
+                for text in inputs {
+                    let fresh = tokenize(text);
+                    TOKENIZED_BYTES.set(0);
+                    let actual = source.raw_tokens(text);
+                    assert_eq!(TOKENIZED_BYTES.get(), 0, "{nl:?} {text:?}");
+                    assert!(
+                        actual
+                            .iter()
+                            .map(|t| (t.kind, t.span, t.text(text)))
+                            .eq(fresh.iter().map(|t| (t.kind, t.span, t.text(text))))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_assignment_digits_preserve_only_independent_written_rows() {
+        // A hover after adjusting a coefficient used to rebuild Outline
+        // and folding. Never mutate a reader of the preceding revision
+        // or transfer stale number tokens, macro text or positions.
+        use crate::engine::analysis::source_inventory::INVENTORY_BUILDS;
+        let root = "untitled:main.mod";
+        for newline in ["\n", "\r\n", "\r"] {
+            for (before, after, suffix, reusable) in [
+                ("0.81", "0.93", "", true),
+                ("0.81", "0.00", "shocks; var e; stderr p; end;", true),
+                ("0.81; q=1", "0.92; q=2", "", true),
+                ("0.81; q=1", "0.92; q=2", "q=p+1;", false),
+                ("0.81", "0.9", "", false),
+                ("1+2", "1+3", "", false),
+                ("1", "2", "@#define k = 1", false),
+                ("1", "2", "q=p+1;", false),
+            ] {
+                let source = |value: &str| {
+                    format!("// λ\nvar y; varexo e; parameters p q;\np={value};\nmodel;\n[name='price'] y=p*y(-1)+e;\nend;\n{suffix}\n").replace('\n',newline)
+                };
+                for busy in [false, true] {
+                    let mut ws = Workspace::new();
+                    ws.update_document_at(root.into(), source(before), true);
+                    ws.get_model(root).unwrap();
+                    // Hover stores a weak reference to the written
+                    // inventory in the old availability projection.
+                    let availability = Arc::clone(
+                        &ws.source_structure(root, &Default::default())
+                            .unwrap()
+                            .files[0]
+                            .availability,
+                    );
+                    let old = ws.source_inventory(root).unwrap();
+                    let revision = old.source_revision.clone();
+                    let held = busy.then_some(old);
+                    let next = source(after);
+                    let mut fresh = Workspace::new();
+                    fresh.update_document_at(root.into(), next.clone(), true);
+                    fresh.get_model(root).unwrap();
+                    let expected = fresh.source_inventory(root).unwrap();
+                    INVENTORY_BUILDS.set(0);
+                    ws.update_document_at(root.into(), next.clone(), true);
+                    ws.get_model(root).unwrap();
+                    let actual = ws.source_inventory(root).unwrap();
+                    let projected = ws.source_structure(root, &Default::default()).unwrap();
+                    assert_eq!(projected.files[0].source_revision, actual.source_revision);
+                    assert!(!Arc::ptr_eq(
+                        &projected.files[0].availability,
+                        &availability
+                    ));
+                    assert_ne!(actual.source_revision, revision);
+                    assert_eq!(actual.source_revision, expected.source_revision);
+                    assert_eq!(actual.items, expected.items);
+                    assert_eq!(actual.folds, expected.folds);
+                    assert_eq!(actual.named_sites, expected.named_sites);
+                    assert_eq!(actual.work_used, expected.work_used);
+                    assert_eq!(actual.coverage_cause, expected.coverage_cause);
+                    assert_eq!(
+                        actual.original_tokens().is_some(),
+                        expected.original_tokens().is_some()
+                    );
+                    let lexemes = |inventory: &SourceInventory| {
+                        inventory
+                            .lexical_tokens
+                            .iter()
+                            .map(|token| (token.span, token.kind, token.text(&next).to_owned()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(lexemes(&actual), lexemes(&expected));
+                    if let Some(reader) = held {
+                        assert_eq!(reader.source_revision, revision);
+                    } else {
+                        assert_eq!(INVENTORY_BUILDS.get(), usize::from(!reusable), "{next:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_of_raw_spelling_does_not_force_a_full_lex_after_a_digit_edit() {
+        // A written hover can still own the old source. Its plain token
+        // offsets remain useful and it must keep reading the old text.
+        use crate::engine::language::lexer::TOKENIZED_BYTES;
+        let root = "main.mod";
+        for nl in ["\n", "\r\n", "\r"] {
+            let source =
+                |value| format!("parameters p;{nl}p=0.{value};{nl}var y; model; y=p; end;");
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            ws.update_document(root, source(81));
+            let old = ws.get_model(root).unwrap().macro_source.clone().unwrap();
+            let tokens = old.raw_tokens(&old.normalized);
+            ws.update_document(root, source(92));
+            TOKENIZED_BYTES.set(0);
+            let model = ws.get_model(root).unwrap();
+            let current = model.macro_source.as_ref().unwrap();
+            let new = current.raw_tokens(&current.normalized);
+            assert_eq!(model.param_assignments[0].expression, "0.92");
+            let literal = tokens
+                .iter()
+                .position(|t| t.text(&old.normalized) == "0.81")
+                .unwrap();
+            assert_eq!(new[literal].text(&current.normalized), "0.92");
+            assert!(TOKENIZED_BYTES.get() < current.original.len(), "{nl:?}");
+        }
+    }
+
+    #[test]
+    fn parameter_undo_keeps_only_the_exact_preceding_local_check() {
+        // The duplicate warning must change with each digit. Immediate undo
+        // should reuse the checked result, but a different assignment cannot.
+        use crate::engine::diagnostics::{POSITION_ANALYSES, check_in_workspace_with_origins};
+        let root = "main.mod";
+        for nl in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            for (p, q, fresh) in [
+                (1, 1, true),
+                (2, 1, true),
+                (1, 1, false),
+                (2, 1, false),
+                (2, 2, true),
+                (1, 2, true),
+                (2, 2, false),
+                (2, 1, true),
+            ] {
+                let source =
+                    format!("parameters p q; p=1; q=2;\np={p};\nq={q};\nvar y; model; y=p+q; end;")
+                        .replace('\n', nl);
+                ws.update_document_at(root.into(), source.clone(), true);
+                use crate::engine::analysis::named_callbacks::{CALLBACK_BUILDS, collect};
+                use crate::engine::workspace::companion::SITE_SCANS;
+                POSITION_ANALYSES.set(0);
+                CALLBACK_BUILDS.set(0);
+                SITE_SCANS.set(0);
+                ws.companion_records(root).unwrap();
+                collect(ws.get_effective_model(root).unwrap());
+                let result = check_in_workspace_with_origins(&mut ws, root);
+                let passes = POSITION_ANALYSES.get();
+                let callbacks = CALLBACK_BUILDS.get();
+                let sites = SITE_SCANS.get();
+                let mut clean = Workspace::overlay_documents(&BTreeMap::from([(
+                    root.to_owned(),
+                    source.clone(),
+                )]));
+                assert_eq!(
+                    result.diagnostics,
+                    check_in_workspace_with_origins(&mut clean, root).diagnostics,
+                    "{source:?}"
+                );
+                assert_eq!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.code == "W056")
+                        .count(),
+                    usize::from(p == 1) + usize::from(q == 2),
+                    "{source:?}"
+                );
+                assert_eq!(passes, usize::from(fresh), "{source:?}");
+                if !fresh {
+                    assert_eq!((callbacks, sites), (0, 0), "{source:?}");
+                }
+            }
+        }
+    }
+
+    // A replacement decimal in a complete parameter assignment has no
+    // syntax effect. Never reuse it as a folded later value or edit a
+    // model still being read by an older request.
+    #[test]
+    fn clean_equation_checks_survive_only_independent_calibrations() {
+        use crate::engine::diagnostics::{
+            analyze, check_w130::LINEAR_WALKS, diag_shape::DUPLICATE_WALKS,
+        };
+        // The changed number can create or remove W056. It cannot affect
+        // duplicate equations or linear operators, but an equation edit can.
+        for nl in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::new();
+            for (digit, second, duplicate, nonlinear, walks) in [
+                (1, "z=p*z(-1)", false, false, (1, 1)),
+                (2, "z=p*z(-1)", false, false, (0, 0)),
+                (2, "y=p*y(-1)", true, false, (1, 1)),
+                (3, "y=p*y(-1)", true, false, (1, 0)),
+                (3, "z=log(z(-1))", false, true, (1, 1)),
+                (1, "z=log(z(-1))", false, true, (0, 1)),
+            ] {
+                let text = format!(
+                    "var y z; parameters p; p=1; p={digit};{nl}model(linear);{nl}y=p*y(-1);{nl}{second};{nl}end;"
+                );
+                let expected = analyze(&crate::parse(&text));
+                ws.update_document("root.mod", text.clone());
+                DUPLICATE_WALKS.set(0);
+                LINEAR_WALKS.set(0);
+                let rows = analyze(ws.get_effective_model("root.mod").unwrap());
+                assert_eq!(rows, expected, "{text:?}");
+                for (code, present) in [
+                    ("W054", duplicate),
+                    ("W140", nonlinear),
+                    ("W056", digit == 1),
+                ] {
+                    assert_eq!(
+                        rows.iter().any(|r| r.code == code),
+                        present,
+                        "{text:?} {code}"
+                    );
+                }
+                assert_eq!(
+                    (DUPLICATE_WALKS.get(), LINEAR_WALKS.get()),
+                    walks,
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clean_syntax_survives_a_digit_edit_but_not_a_lost_separator() {
+        // A numeric edit need not run all structural checks again. Removing
+        // a semicolon must still recompute the exact diagnostic and repair.
+        use crate::engine::diagnostics::check_parse::{PARSE_CHECKS, check_parse};
+        for end in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::new();
+            for (p, separator, inspect) in [
+                ("0.8", ";", true),
+                ("0.9", ";", false),
+                ("1.0", ";", false),
+                ("1.0", "", true),
+                ("1.0", ";", true),
+                ("2.7", ";", false),
+            ] {
+                let source = format!(
+                    "parameters p q;{end}p={p}{separator} q=2;{end}var y; model; y=p+q; end;"
+                );
+                let fresh = check_parse(&crate::parse(&source));
+                ws.update_document("root.mod", source.clone());
+                PARSE_CHECKS.set(0);
+                let current = check_parse(ws.get_effective_model("root.mod").unwrap());
+                assert_eq!(current, fresh, "{source:?}");
+                assert_eq!(
+                    current.iter().any(|row| row.code == "E001"),
+                    separator.is_empty(),
+                    "{source:?}"
+                );
+                assert_eq!(PARSE_CHECKS.get(), usize::from(inspect), "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn edits_to_many_calibrations_refresh_every_value_and_undo_together() {
+        // Crossing a chunk or a statement boundary must not stop validation
+        // early, or leave later numeric values from the preceding revision.
+        use crate::engine::analysis::assignment_values::assignment_values;
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        let root = "untitled:many-parameters.mod";
+        for n in [2, 19, 401] {
+            let names = (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>();
+            let source = |d| {
+                let mut text = format!("var y; parameters {};\n", names.join(" "));
+                for (i, name) in names.iter().enumerate() {
+                    text.push_str(&format!("{name}=0.{d}{i:03};\n"));
+                }
+                text.push_str("model; y=p0*y(-1); end;");
+                text
+            };
+            let mut ws = Workspace::new();
+            ws.update_document_at(root.into(), source(1), true);
+            ws.get_model(root).unwrap();
+            for (text, reusable) in [
+                (source(2), true),
+                (source(1), true),
+                (source(3).replace("y=p0", "y=p1"), false),
+            ] {
+                let fresh = crate::parse(&text);
+                PARSE_EXPANDED_BUILDS.set(0);
+                ws.update_document_at(root.into(), text, true);
+                let current = ws.effective_model_snapshot(root).unwrap();
+                assert_eq!(PARSE_EXPANDED_BUILDS.get() == 0, reusable);
+                assert_eq!(assignment_values(&current), assignment_values(&fresh));
+                assert_eq!(current.numeric_literal_texts, fresh.numeric_literal_texts);
+                assert_eq!(current.equations[0].rhs, fresh.equations[0].rhs);
+                assert_eq!(crate::analyze(&current), crate::analyze(&fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_digits_reuse_only_independent_syntax() {
+        use crate::engine::analysis::{
+            assignment_values::assignment_values, model_info::model_info_json,
+        };
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+
+        let root = "untitled:edit-coefficients.mod";
+        for nl in ["\n", "\r\n", "\r"] {
+            for (before, after, suffix, independent) in [
+                ("0.95", "0.81", "", true),
+                ("0.95", "0.81", "var z (long_name='new output');", true),
+                ("1", "0", "shocks; var e; stderr p; end;", true),
+                ("1", "2", "shocks; var e=p; end;", false),
+                ("1", "2", "estimated_params; q,p,0,2; end;", false),
+                ("1", "2", "ramsey_model(planner_discount=p);", false),
+                ("0.95", "0.81", "q=p+0.81;", false),
+                ("1", "2", "q=1/0;", false),
+                ("1", "10", "", false),
+                ("3+4", "3+5", "", false),
+                ("1", "2", "@#define k = 1", false),
+                ("1; q=1", "2; q=2", "", true),
+                ("1; q=1e2", "2; q=3e4", "", true),
+                ("1; q=1; p=3", "2; q=2; p=4", "", true),
+                ("1; q=1e002", "2; q=1e999", "", false),
+                ("1; q=1", "2; p=2", "", false),
+                ("1; q=1", "2; q=2", "q=p+1;", false),
+                ("1; q=1", "2; q=2", "shocks; var e=q; end;", false),
+            ] {
+                let source = |value: &str| {
+                    format!(
+                    "// λ😀\nvar y; varexo e; parameters p q;\np = {value};\nmodel; y=p*y(-1)+e; end;\n{suffix}\n"
+                ).replace('\n', nl)
+                };
+                for busy in [false, true] {
+                    let mut ws = Workspace::new();
+                    ws.update_document_at(root.into(), source(before), true);
+                    let old = ws.effective_model_snapshot(root).unwrap();
+                    let offsets = old.expanded_tokens.as_ptr();
+                    let previous = model_info_json(&old);
+                    let _ = crate::analyze(&old);
+                    let held = busy.then_some(old);
+                    let text = source(after);
+                    let mut fresh = Workspace::new();
+                    fresh.update_document_at(root.into(), text.clone(), true);
+                    let expected = fresh.effective_model_snapshot(root).unwrap();
+                    PARSE_EXPANDED_BUILDS.set(0);
+                    ws.update_document_at(root.into(), text.clone(), true);
+                    let updated = ws.effective_model_snapshot(root).unwrap();
+                    let parses = PARSE_EXPANDED_BUILDS.get();
+                    if independent && !busy {
+                        // A checked plain body already has a private copy
+                        // of the offsets. Read the new spelling through it.
+                        assert_eq!(updated.expanded_tokens.as_ptr(), offsets, "{text:?}");
+                        let words = |m: &Model| {
+                            m.expanded_tokens
+                                .iter()
+                                .map(|t| (t.kind, t.span, t.text(&m.source).to_owned()))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(words(&updated), words(&expected), "{text:?}");
+                        // A quoted label keeps a mapped source. It must
+                        // contain the current digits even for earlier rows.
+                        for (token, fresh) in updated
+                            .expanded_tokens
+                            .iter()
+                            .zip(&expected.expanded_tokens)
+                        {
+                            assert_eq!(
+                                token.emitted.as_ref().map(|e| (&e.source.text, e.span)),
+                                fresh.emitted.as_ref().map(|e| (&e.source.text, e.span)),
+                                "{text:?}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        model_info_json(&updated),
+                        model_info_json(&expected),
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        assignment_values(&updated),
+                        assignment_values(&expected),
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        crate::analyze(&updated),
+                        crate::analyze(&expected),
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        updated.numeric_literals, expected.numeric_literals,
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        updated.numeric_literal_texts, expected.numeric_literal_texts,
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        updated.planner_discount, expected.planner_discount,
+                        "{text:?}"
+                    );
+                    assert!(
+                        updated
+                            .estimated_params
+                            .iter()
+                            .map(|p| p.init)
+                            .eq(expected.estimated_params.iter().map(|p| p.init)),
+                        "{text:?}"
+                    );
+                    assert!(
+                        updated
+                            .shock_stmts
+                            .iter()
+                            .map(|s| s.rhs)
+                            .eq(expected.shock_stmts.iter().map(|s| s.rhs)),
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        ws.input_revision(root),
+                        fresh.input_revision(root),
+                        "{text:?}"
+                    );
+                    if let Some(model) = held {
+                        assert_eq!(model_info_json(&model), previous, "{text:?}");
+                    }
+                    assert_eq!(parses == 0, independent && !busy, "busy={busy} {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edited_spellings_reuse_only_matching_raw_boundaries_and_reparse_the_new_values() {
+        // Guards rescanning identical boundaries, retaining old spellings or
+        // sharing tokens across a newly formed exponent or macro directive.
+        use crate::engine::language::lexer::{TOKENIZED_BYTES, tokenize};
+        let root = "untitled:coefficients.mod";
+        for nl in ["\n", "\r\n", "\r"] {
+            for (old, new, compatible) in [
+                ("rho=0.9;", "rho=0.8;", true),
+                ("rho=4E-4;", "rho=5d-3;", true),
+                ("rho=x1+wx;", "rho=x2+zy;", true),
+                ("rho=x1; % 2", "rho=x2; % 5", true),
+                ("rho='12';", "rho='34';", true),
+                ("rho=1x2;", "rho=1e2;", false),
+                ("rho=1e2;", "rho=1x2;", false),
+                ("rho=1+2;", "rho=102;", false),
+                ("rho=1-2;", "rho=1+2;", false),
+                ("rho=1;", "rho=12;", false),
+                ("rho=1; /*X*/", "rho=1; /*X**", false),
+                ("rho=1;", "@#if 1", false),
+            ] {
+                let body = |assignment: &str| {
+                    format!(
+                        "var x; parameters rho; % 🚀{nl}{assignment}{nl}model; x=rho*x(-1); end;{nl}"
+                    )
+                };
+                let map =
+                    |text| Workspace::overlay_documents(&BTreeMap::from([(root.to_owned(), text)]));
+                let mut before = map(body(old));
+                before.input_revision(root).unwrap();
+                let prior = before.effective_model_snapshot(root).unwrap();
+                let initial = prior.macro_source.as_ref().unwrap();
+                initial.raw_tokens(&initial.original);
+                let text = body(new);
+                let mut live = map(text.clone());
+                live.reuse_comparison_sources(&before, root);
+                TOKENIZED_BYTES.set(0);
+                let current = live.effective_model_snapshot(root).unwrap();
+                assert!(!Arc::ptr_eq(&prior, &current));
+                let source = current.macro_source.as_ref().unwrap();
+                let raw = source.raw_tokens(&text);
+                if compatible {
+                    assert_eq!(TOKENIZED_BYTES.get(), 0, "{nl:?} {old} -> {new}");
+                }
+                assert!(
+                    raw.iter()
+                        .map(|t| (t.kind, t.span, t.text(&text)))
+                        .eq(tokenize(&text)
+                            .iter()
+                            .map(|t| (t.kind, t.span, t.text(&text)))),
+                    "{nl:?} {old} -> {new}"
+                );
+                let mut fresh = map(text);
+                let reference = fresh.effective_model_snapshot(root).unwrap();
+                assert!(
+                    current
+                        .expanded_tokens
+                        .iter()
+                        .map(|t| (t.kind, t.span, t.text(&current.source)))
+                        .eq(reference.expanded_tokens.iter().map(|t| (
+                            t.kind,
+                            t.span,
+                            t.text(&reference.source)
+                        ))),
+                    "{nl:?} {old} -> {new}"
+                );
+                assert_eq!(live.input_revision(root), fresh.input_revision(root));
+            }
+        }
+    }
+
+    #[test]
+    fn a_trailing_note_moves_only_the_last_raw_token() {
+        // Replaying the whole lexer on the edited model wastes an editor
+        // pass. The written token view must still use the new EOF.
+        use crate::engine::language::lexer::{TOKENIZED_BYTES, tokenize};
+        let root = "edit.mod";
+        for sep in ["\n", "\r\n"] {
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            let body = format!("var x; model;{sep}x = .5*x(-1);{sep}end;");
+            for (n, note) in ["", "// 🧭", "% ';", "// end; /*", "  ", "% */", ""]
+                .iter()
+                .enumerate()
+            {
+                let text = format!("{body}{sep}{note}");
+                let fresh = tokenize(&text);
+                ws.update_document(root, &text);
+                TOKENIZED_BYTES.set(0);
+                // A queued hover can reach the written lexer before the
+                // diagnostic worker even starts parsing the active model.
+                let prior_read = (n % 2 == 1).then(|| {
+                    ws.docs[root]
+                        .macro_source(&mut MacroBudget::new())
+                        .unwrap()
+                        .raw_tokens(&text)
+                });
+                let model = ws.get_model(root).unwrap();
+                let actual = model.written_tokens();
+                if let Some(tokens) = prior_read {
+                    assert!(Arc::ptr_eq(&tokens, &actual));
+                }
+                assert!(
+                    actual
+                        .iter()
+                        .map(|t| (t.kind, t.span, t.text(&text)))
+                        .eq(fresh.iter().map(|t| (t.kind, t.span, t.text(&text)))),
+                    "{text:?}"
+                );
+                if n != 0 {
+                    assert!(TOKENIZED_BYTES.get() < body.len(), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn written_hover_can_recover_the_unchanged_body_before_diagnostics_start() {
+        // The lexer may already be ready when the diagnostics worker is
+        // scheduled. An earlier written request must not parse that body.
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        let root = "edit.mod";
+        for end in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            let before = format!("var y;{end}model;{end}y=1;{end}end;");
+            ws.update_document(root, &before);
+            assert!(ws.get_model(root).unwrap().parse_completed);
+            for note in ["// 🧭", "% note", "// model;\n// end;", ""] {
+                let text = format!("{before}{end}{}", note.replace('\n', end));
+                let fresh = Workspace::overlay_documents(&BTreeMap::from([(
+                    root.to_string(),
+                    text.clone(),
+                )]));
+                let clean = fresh.source_inventory(root).unwrap();
+                ws.update_document(root, &text);
+                PARSE_EXPANDED_BUILDS.set(0);
+                let inventory = ws.source_inventory(root).unwrap();
+                assert_eq!(inventory.folds, clean.folds, "{text:?}");
+                assert_eq!(inventory.items, clean.items, "{text:?}");
+                assert_eq!(inventory.source_revision, clean.source_revision, "{text:?}");
+                assert_eq!(inventory.work_used, clean.work_used, "{text:?}");
+                assert!(ws.get_model(root).unwrap().parse_completed);
+                assert_eq!(PARSE_EXPANDED_BUILDS.get(), 0, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_notes_reuse_the_same_calls_but_resolve_companions_again() {
+        // Adding a helper between edits must change input ownership. Only
+        // the local call sites, timing and parse callbacks are still valid.
+        use crate::engine::analysis::{named_callbacks, timing::TimingAnalysis};
+        use crate::engine::workspace::companion::SITE_SCANS;
+        let root = "root.mod";
+        for end in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            let mut prior = None;
+            for (note, found) in [
+                ("", false),
+                ("// helper", false),
+                ("% new", true),
+                ("// λ", true),
+            ] {
+                if found {
+                    ws.update_document("helper.m", "function y=helper(x)\ny=x;\nend;");
+                }
+                let text =
+                    format!("var y; parameters p; p=helper(1); model; y=p*y(-1); end;{end}{note}");
+                ws.update_document(root, &text);
+                SITE_SCANS.set(0);
+                let records = ws.companion_records(root).unwrap();
+                assert_eq!(
+                    records
+                        .iter()
+                        .any(|record| record.name == "helper" && record.path.is_some()),
+                    found,
+                    "{text:?}"
+                );
+                assert_eq!(SITE_SCANS.get(), usize::from(prior.is_none()), "{text:?}");
+                let model = ws.get_effective_model(root).unwrap();
+                let facts = (
+                    named_callbacks::collect(model),
+                    TimingAnalysis::for_model(model),
+                );
+                if let Some((callbacks, timing)) = prior.replace(facts.clone()) {
+                    assert!(Arc::ptr_eq(&facts.0, &callbacks));
+                    assert!(Arc::ptr_eq(&facts.1, &timing));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_macro_markers_and_body_edits_still_refresh_shock_warnings() {
+        // W060 also looks at raw marker text. Identical parser tokens or
+        // identically sized sources alone cannot prove unchanged checks.
+        use crate::engine::diagnostics::check_in_workspace_with_origins;
+        let root = "model.mod";
+        for sep in ["\n", "\r\n", "\r"] {
+            let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+            for (irf, note) in [
+                (5, "// ok"),
+                (5, "// @#"),
+                (5, "// @{"),
+                (5, "% 💡"),
+                (0, "% 💡"),
+                (6, "% 💡"),
+                (6, "// ok"),
+            ] {
+                let text = format!(
+                    "var y; varexo e; model; y=e; end;{sep}stoch_simul(irf={irf});{sep}{note}"
+                );
+                ws.update_document(root, &text);
+                let mut fresh = Workspace::overlay_documents(&BTreeMap::from([(
+                    root.to_owned(),
+                    text.clone(),
+                )]));
+                let live = check_in_workspace_with_origins(&mut ws, root);
+                let clean = check_in_workspace_with_origins(&mut fresh, root);
+                assert_eq!(live.diagnostics, clean.diagnostics, "{text:?}");
+                assert_eq!(
+                    live.diagnostics.iter().any(|d| d.code == "W060"),
+                    irf > 0 && !note.contains('@'),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trivia_reuse_never_changes_a_retained_document_or_hides_a_new_token() {
+        use crate::engine::diagnostics::check_in_workspace_with_origins;
+        let root = "model.mod";
+        for initial in [
+            "var y; model; y=0; end;",
+            "var y; model; y=0; end",
+            "var y;\ndisp('x');",
+            "@#define N=1\nvar y; model; y=@{N}; end;",
+        ] {
+            for suffix in [
+                "\n// 😀",
+                "\n/*",
+                "\n@#if 0\n",
+                "\nparameters p;",
+                "\n// note\nsteady;",
+                "\n@{1}",
+            ] {
+                let mut ws = Workspace::overlay_documents(&BTreeMap::new());
+                ws.update_document(root, initial);
+                let retained = ws.effective_model_snapshot(root).unwrap();
+                let text = format!("{initial}{suffix}");
+                ws.update_document(root, &text);
+                let flag = Arc::new(AtomicBool::new(true));
+                assert!(ws.docs[root].model(Some(flag)).is_none());
+                let mut fresh = Workspace::overlay_documents(&BTreeMap::from([(
+                    root.to_owned(),
+                    text.clone(),
+                )]));
+                assert_eq!(
+                    ws.expand_report_snapshot(root),
+                    fresh.expand_report_snapshot(root),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    check_in_workspace_with_origins(&mut ws, root).diagnostics,
+                    check_in_workspace_with_origins(&mut fresh, root).diagnostics,
+                    "{text:?}"
+                );
+                assert_eq!(retained.source, initial);
+                assert_eq!(ws.get_effective_model(root).unwrap().source, text);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_document_reads_share_one_completed_parse() {
+        // Racing syntax and symbol requests could all miss the same model
+        // cell and parse identical bytes. Cancellation must not fill the cell.
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        use std::sync::Barrier;
+        for prefix in ["", "@#define flag=1\n"] {
+            let root = "model.mod";
+            let source = format!("{prefix}var y; model; y=1{}; end;", "+y(-1)".repeat(500));
+            let files = BTreeMap::from([(root.to_owned(), source)]);
+            let workspace = Workspace::overlay_documents(&files);
+            let doc = &workspace.docs[root];
+            assert!(doc.model(Some(Arc::new(AtomicBool::new(true)))).is_none());
+            let start = Barrier::new(4);
+            let readers = std::thread::scope(|scope| {
+                let requests: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            PARSE_EXPANDED_BUILDS.with(|count| count.set(0));
+                            start.wait();
+                            let model = doc.model(None).unwrap();
+                            (
+                                Arc::clone(model),
+                                PARSE_EXPANDED_BUILDS.with(std::cell::Cell::get),
+                            )
+                        })
+                    })
+                    .collect();
+                requests
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(
+                readers
+                    .iter()
+                    .all(|(model, _)| model.parse_completed && Arc::ptr_eq(model, &readers[0].0))
+            );
+            assert_eq!(readers.iter().map(|(_, count)| count).sum::<usize>(), 1);
+        }
+    }
+
+    #[test]
+    fn written_reader_joins_a_plain_parse_and_retries_an_interrupted_one() {
+        // Start the written request after the model parser reserved the same
+        // document. The written lexer completes before the parse is released.
+        for interrupt in [false, true] {
+            let text = "var y;\nmodel;\ny=0;\nend;\n";
+            let doc = Doc::new(Arc::new(text.into()), Default::default(), Some(1));
+            let flag = Arc::new(AtomicBool::new(false));
+            let budget = MacroBudget::with_limit(doc.work_limit, Some(Arc::clone(&flag)));
+            let (waiter, joined) = std::sync::mpsc::channel();
+            doc.parsing.waiter.set(waiter).unwrap();
+            let inventory = std::thread::scope(|scope| {
+                let producer = doc.parsing.begin(None).unwrap();
+                let reader = scope.spawn(|| doc.source_inventory(None).unwrap());
+                joined
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                flag.store(interrupt, Ordering::Relaxed);
+                assert_eq!(doc.build_model(producer, budget, None).is_none(), interrupt);
+                reader.join().unwrap()
+            });
+            assert_eq!(inventory.parse_passes, usize::from(interrupt));
+            assert!(inventory.structure_complete());
+            assert!(doc.model(None).unwrap().parse_completed);
+        }
+    }
+
+    #[test]
+    fn source_readers_never_wait_for_other_inputs_or_after_cancellation() {
+        // A branch or a different work allowance requires its own source
+        // pass. A cancelled reader must also leave the producer untouched.
+        let limit = MacroWorkLimit::new(100_000).unwrap();
+        let plain = "var y; model; y=0; end;";
+        for (text, work_limit, cancel) in [
+            (
+                "@#if 0\nvar hidden;\n@#endif\nvar y;",
+                Default::default(),
+                false,
+            ),
+            (plain, limit, false),
+            (plain, Default::default(), true),
+        ] {
+            let doc = Doc::new(Arc::new(text.into()), Default::default(), Some(1));
+            let flag = Arc::new(AtomicBool::new(false));
+            let (waiter, joined) = std::sync::mpsc::channel();
+            doc.parsing.waiter.set(waiter).unwrap();
+            let (done, finished) = std::sync::mpsc::channel();
+            let timeout = std::time::Duration::from_secs(5);
+            std::thread::scope(|scope| {
+                let _producer = doc.parsing.begin(None).unwrap();
+                scope.spawn(|| {
+                    let read = doc.source_inventory_with_limit(work_limit, Some(Arc::clone(&flag)));
+                    done.send(read.is_some_and(|inventory| inventory.structure_complete()))
+                        .unwrap();
+                });
+                if cancel {
+                    joined.recv_timeout(timeout).unwrap();
+                    flag.store(true, Ordering::Relaxed);
+                }
+                assert_eq!(finished.recv_timeout(timeout).unwrap(), !cancel);
+            });
+            assert!(doc.model(None).unwrap().parse_completed);
+        }
+    }
+
+    #[test]
+    fn native_line_boundaries_are_identical_in_cold_and_warm_written_views() {
+        // A standalone token carries emitted-source metadata. A pure copied
+        // span must still leave the same helpers, native text and Dynare
+        // commands visible as a fresh written-only request in either order.
+        let root = "native.mod";
+        for native in [
+            "fprintf('end; var hidden;');",
+            "x=1; var hidden;",
+            "x=[1,2,...\n 3]; var hidden;",
+            "x = mat(2:end)' + y;",
+            "foo = 1 ... % pause\n+ 2; model; hidden=0;",
+            "if foo, disp('x'); end",
+            "{foo}; model;",
+            "% foo='bar'; x=0;",
+            "verbatim;\nx=1; var hidden;\nend;",
+            "a=foo/* one\n two */(3);",
+            "a=foo('*/'); // bar",
+        ] {
+            for ending in ["\n", "\r\n", "\r"] {
+                for suffix in [
+                    "var y; model; y=0; end;",
+                    "parameters p; p=1;\nmodel;\ny=p;",
+                ] {
+                    let text = format!("% λ\n{native}\n{suffix}\n").replace('\n', ending);
+                    let files = BTreeMap::from([(root.to_owned(), text.clone())]);
+                    let fresh = Workspace::overlay_documents(&files)
+                        .source_inventory(root)
+                        .unwrap();
+                    let warm = Workspace::overlay_documents(&files);
+                    warm.model_snapshot(root).unwrap();
+                    let checked = warm.source_inventory(root).unwrap();
+                    assert_eq!(fresh.items, checked.items, "{text:?}");
+                    assert_eq!(fresh.folds, checked.folds, "{text:?}");
+                    assert_eq!(fresh.named_sites, checked.named_sites, "{text:?}");
+                    assert_eq!(fresh.work_used, checked.work_used, "{text:?}");
+                    assert_eq!(
+                        fresh.structure_complete(),
+                        checked.structure_complete(),
+                        "{text:?}"
+                    );
+                    for token in fresh.lexical_tokens.iter() {
+                        assert_eq!(
+                            fresh.is_proven_native(token.span),
+                            checked.is_proven_native(token.span),
+                            "{text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn written_inventory_reuses_snapshot_work_and_invalidates_changed_inputs() {
         // Guards repeated source parsing on snapshot requests and stale source
         // ranges after edits or a changed work allowance.
@@ -5998,6 +8670,53 @@ mod workspace_snapshot_tests {
         let inventory = workspace.source_inventory(uri).unwrap();
         assert!(inventory.coverage_cause.is_none());
         assert!(!inventory.items.is_empty());
+    }
+
+    #[test]
+    fn overlay_input_proofs_share_bytes_and_survive_replacement_without_changing_revisions() {
+        // Rechecking a large unsaved file must not copy its contents. An
+        // already captured proof must stay immutable across a same-size edit.
+        for prefix in ["", "% λ\r\n", "% 模型\n"] {
+            let text = format!("{prefix}var y; model; y=1; end;");
+            let mut workspace =
+                Workspace::overlay_documents(&BTreeMap::from([("root.mod".into(), text.clone())]));
+            let before = workspace.input_revision("root.mod").unwrap();
+            let captured = workspace.input_file("root.mod");
+            let bytes = captured.bytes.as_deref().unwrap();
+            assert_eq!(bytes.as_ptr(), workspace.docs["root.mod"].source.as_ptr());
+            fn hash(value: &impl Hash) -> u64 {
+                let mut state = std::collections::hash_map::DefaultHasher::new();
+                value.hash(&mut state);
+                state.finish()
+            }
+            assert_eq!(hash(&captured.bytes), hash(&Some(text.as_bytes().to_vec())));
+            workspace.update_document("root.mod", text.replace("=1", "=2"));
+            assert_ne!(workspace.input_revision("root.mod").unwrap(), before);
+            assert_eq!(bytes, text.as_bytes());
+            workspace.update_document("root.mod", text);
+            assert_eq!(workspace.input_revision("root.mod").unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn supplied_snapshots_share_keys_until_an_overlay_changes() {
+        // Full map snapshots must not copy caller paths for every checked
+        // root, or expose edits and removals through the shared index.
+        for folder in ["models", "モデル", &"x".repeat(4096)] {
+            let file = format!("{folder}/shared.inc");
+            let mut parent = Workspace::overlay_documents(&BTreeMap::from([
+                ("a.mod".into(), "var a;".into()),
+                (file.clone(), "var before;".into()),
+            ]));
+            let mut child = parent.snapshot_with_root_settings("a.mod");
+            let key = |ws: &Workspace| ws.docs.get_key_value(&file).unwrap().0.as_ptr();
+            assert_eq!(key(&parent), key(&child));
+            parent.update_document(&file, "var after;");
+            assert_eq!(child.get_source(&file), Some("var before;"));
+            child.remove_document(&file);
+            assert_eq!(child.get_source(&file), None);
+            assert_eq!(parent.get_source(&file), Some("var after;"));
+        }
     }
 
     #[test]
@@ -6085,6 +8804,43 @@ mod supplied_compare_revision_tests {
 mod editor_input_reuse_tests {
     use super::*;
     use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+
+    #[test]
+    fn undo_cannot_pin_closed_sources_or_bypass_a_new_work_limit() {
+        // Keep at most one plain parse for the editor. Closing the URI,
+        // changing the budget or exceeding the text cap must release it.
+        let root = "untitled:undo-limit.mod";
+        let plain = "var x; model; x=0; end;";
+        for (text, retained) in [
+            (plain.to_owned(), true),
+            (format!("{}{}", " ".repeat(256 * 1024), plain), false),
+            (format!("@#define A = 0\n{plain}"), false),
+        ] {
+            for close in [true, false] {
+                let mut workspace = Workspace::new();
+                workspace.update_document_at(root.into(), text.clone(), true);
+                let model = workspace.effective_model_snapshot(root).unwrap();
+                let prior = Arc::downgrade(&model);
+                drop(model);
+                workspace.update_document_at(root.into(), plain.replace('0', "1"), true);
+                assert_eq!(prior.upgrade().is_some(), retained);
+                if close {
+                    workspace.remove_document(root);
+                } else {
+                    let limit = MacroWorkLimit::new(1).unwrap();
+                    workspace.set_root_macro_work_limit(root, limit);
+                    workspace.update_document_at(root.into(), text.clone(), true);
+                    let mut fresh = Workspace::new();
+                    fresh.set_root_macro_work_limit(root, limit);
+                    fresh.update_document(root, text.clone());
+                    let live = workspace.get_model(root).map(Model::macro_incomplete);
+                    assert_ne!(live, Some(false));
+                    assert_eq!(live, fresh.get_model(root).map(Model::macro_incomplete));
+                }
+                assert!(prior.upgrade().is_none());
+            }
+        }
+    }
 
     #[test]
     fn edited_overlays_defer_parse_and_preserve_independent_root_analysis() {

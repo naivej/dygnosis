@@ -70,10 +70,25 @@ impl ModelLocals {
     }
 
     pub(crate) fn collect_before(model: &Model, stop: Option<usize>) -> Self {
-        let accepted_events = stop.map(|_| {
-            crate::engine::diagnostics::parse_preflight::accepted_symbol_events(model, stop)
-        });
+        let accepted_events =
+            crate::engine::diagnostics::parse_preflight::accepted_symbol_events(model, stop);
+        Self::collect_accepted(model, stop, &accepted_events)
+    }
+
+    pub(crate) fn collect_accepted(
+        model: &Model,
+        stop: Option<usize>,
+        accepted_events: &crate::engine::diagnostics::parse_preflight::AcceptedEvents,
+    ) -> Self {
         let mut facts = Self::default();
+        let indexed = model.history.local_reads.as_deref();
+        if indexed == Some(&[])
+            && model.model_local_variables.is_empty()
+            && model.valid_model_local_targets.is_empty()
+        {
+            return facts;
+        }
+        let mut declarations = HashMap::new();
         for (declaration_index, row) in model.written_declarations.iter().enumerate() {
             if crate::engine::control::cancelled() {
                 break;
@@ -82,20 +97,19 @@ impl ModelLocals {
                 continue;
             }
             let decl = &row.declaration;
-            if accepted_events.as_ref().is_some_and(|events| {
-                !events.contains(&decl.symbol_type_context.index().saturating_sub(1))
-            }) {
+            if !accepted_events.contains(&decl.symbol_type_context.index().saturating_sub(1)) {
                 continue;
             }
             // A refused different-type declaration is not a local binding.
-            let earlier = model.symbol_type_events
-                [..decl.symbol_type_context.index().saturating_sub(1)]
-                .iter()
-                .rev()
-                .find(|event| event.name == decl.name);
-            if earlier.is_some_and(|event| event.kind.as_str() != "model_local_variable") {
+            let earlier = model
+                .symbol_events_rev(decl.name)
+                .find(|(index, _)| *index < decl.symbol_type_context.index().saturating_sub(1));
+            if earlier.is_some_and(|(_, event)| event.kind.as_str() != "model_local_variable") {
                 continue;
             }
+            declarations
+                .entry(decl.name)
+                .or_insert(facts.declarations.len());
             facts.declarations.push(LocalDeclaration {
                 name: decl.name,
                 span: decl.span,
@@ -140,21 +154,47 @@ impl ModelLocals {
                 dimension: row.dimension,
                 equation_index,
                 rhs_expr,
-                declaration: facts.declarations.iter().position(|decl| decl.name == name),
+                declaration: declarations.get(&name).copied(),
             });
         }
-        let mut reads: Vec<_> = model.model_expression_uses.iter().collect();
+        let mut reads: Vec<_> = if let Some(indices) = indexed {
+            indices
+                .iter()
+                .map(|&index| &model.model_expression_uses[index])
+                .collect()
+        } else {
+            model
+                .model_expression_uses
+                .iter()
+                .take_while(|_| !crate::engine::control::cancelled())
+                .filter(|read| {
+                    model.symbol_kind_in_context(read.name, read.context)
+                        == Some("model_local_variable")
+                })
+                .collect()
+        };
+        if reads.is_empty() {
+            return facts;
+        }
         reads.sort_by_key(|read| read.parse_order);
         for (equation_index, row) in model.written_equations.iter().enumerate() {
             if crate::engine::control::cancelled() {
                 break;
             }
             let eq = &row.equation;
-            let roots = if eq.is_local {
-                vec![eq.rhs_expr]
-            } else {
-                vec![eq.lhs_expr, eq.rhs_expr]
-            };
+            let first = reads.partition_point(|read| read.parse_order < eq.active_tokens.start);
+            let end = stop.map_or(eq.active_tokens.end, |s| s.min(eq.active_tokens.end));
+            let candidates = &reads[first..];
+            let candidates =
+                &candidates[..candidates.partition_point(|read| read.parse_order < end)];
+            if candidates.is_empty() {
+                continue;
+            }
+            // Recovery can retain a read outside the completed expression.
+            // Check tree membership only when this equation has candidates.
+            #[cfg(test)]
+            LOCAL_WALKS.update(|n| n + 1);
+            let roots = [if eq.is_local { None } else { eq.lhs_expr }, eq.rhs_expr];
             let names: HashSet<_> = roots
                 .into_iter()
                 .flatten()
@@ -165,16 +205,9 @@ impl ModelLocals {
                         .map(|read| (read.name, read.span))
                 })
                 .collect();
-            let first = reads.partition_point(|read| read.parse_order < eq.active_tokens.start);
-            for read in reads[first..]
+            for read in candidates
                 .iter()
-                .take_while(|read| read.parse_order < eq.active_tokens.end)
-                .filter(|read| {
-                    stop.is_none_or(|stop| read.parse_order < stop)
-                        && names.contains(&(read.name, read.span))
-                        && model.symbol_kind_in_context(read.name, read.context)
-                            == Some("model_local_variable")
-                })
+                .filter(|read| names.contains(&(read.name, read.span)))
             {
                 let definition = definitions.get(&(row.dimension, read.name)).copied();
                 // A definition already establishes this binding. Later explicit
@@ -182,7 +215,17 @@ impl ModelLocals {
                 // declaration available before its execution.
                 let declaration = definition
                     .and_then(|index| facts.definitions[index].declaration)
-                    .or_else(|| facts.declaration_before(read.name, read.parse_order));
+                    .or_else(|| {
+                        let &index = declarations.get(&read.name)?;
+                        if facts.declarations[index].parse_order <= read.parse_order {
+                            Some(index)
+                        } else if indexed.is_none() {
+                            // Owned declarations may have been reordered.
+                            facts.declaration_before(read.name, read.parse_order)
+                        } else {
+                            None
+                        }
+                    });
                 facts.uses.push(LocalUse {
                     name: read.name,
                     span: read.span,
@@ -255,10 +298,78 @@ pub fn is_local_name(name: &str) -> bool {
     crate::engine::language::parser::is_model_local_name(name)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCAL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SCOPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn local_binding_checks_visit_only_equations_with_local_reads() {
+    // Reading local bindings used to walk all expression trees, even if
+    // no local was in scope. Repeated macro sites must retain each read.
+    for width in [1, 9, 61] {
+        for copies in [0, 1, 3] {
+            let local = if copies == 0 {
+                String::new()
+            } else {
+                format!("#t=p;\n@#for i in 1:{copies}\ny=t+y;\n@#endfor\n")
+            };
+            let text = format!(
+                "var y; parameters p; model;\n{local}{}end;",
+                "y=p*y(-1);\n".repeat(width)
+            );
+            let mut ws = crate::Workspace::new();
+            ws.update_document("test.mod", &text);
+            let model = ws.get_model("test.mod").unwrap();
+            LOCAL_WALKS.set(0);
+            let facts = ModelLocals::collect(model);
+            assert_eq!(facts.definitions.len(), usize::from(copies > 0));
+            assert_eq!(facts.uses.len(), copies);
+            assert!(facts.uses.iter().all(|read| read.definition == Some(0)));
+            assert!(
+                facts
+                    .uses
+                    .windows(2)
+                    .all(|pair| pair[0].parse_order < pair[1].parse_order)
+            );
+            assert!(
+                LOCAL_WALKS.get() <= copies,
+                "{} trees for {copies} local reads",
+                LOCAL_WALKS.get()
+            );
+            let mut copy = model.clone();
+            let rebuilt = ModelLocals::collect(&copy);
+            let links = |f: &ModelLocals| {
+                f.uses
+                    .iter()
+                    .map(|u| (u.parse_order, u.equation_index, u.definition, u.declaration))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(links(&facts), links(&rebuilt));
+            copy.model_expression_uses.clear();
+            assert!(ModelLocals::collect(&copy).uses.is_empty());
+        }
+    }
+}
+
 /// Current aggregate or dimension model body, including incomplete input.
 /// `None` means outside a model body; `Some(None)` is the aggregate model.
 pub fn scope_at_order(model: &Model, order: usize) -> Option<Option<Name>> {
-    let statement = model.statements.iter().find(|statement| {
+    // An unfinished body may extend one token beyond its recorded range
+    // at EOF. Ordinary cursor positions use the ordered parent index.
+    let candidates = if model
+        .expanded_tokens
+        .get(order)
+        .is_some_and(|token| token.kind == crate::engine::language::lexer::TokenKind::Eof)
+    {
+        model.statements.as_slice()
+    } else {
+        model.statement_candidates_at(order)
+    };
+    let statement = candidates.iter().find(|statement| {
+        #[cfg(test)]
+        SCOPE_VISITS.with(|count| count.set(count.get() + 1));
         if !matches!(statement.name.as_str(), "model" | "model_replace") {
             return false;
         }

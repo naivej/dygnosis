@@ -1,24 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::engine::analysis::model_info::AssignedNumbers;
-use crate::engine::analysis::timing::TimingAnalysis;
+use crate::engine::analysis::model_info::Calibration;
 use crate::engine::comparison::{
-    ModelDiff, ShockSetting, final_symbol_declarations, normalize_equation, normalize_expr,
-    parameter_value_changed,
+    ModelDiff, ShockSetting, SymbolTable, normalize_equation, parameter_value_changed,
+    same_expression,
 };
 use crate::engine::language::model::{Decl, Model};
 
 use super::schema::*;
 
-pub(super) fn populate(
-    before: &Model,
-    after: &Model,
-    values_before: &AssignedNumbers<'_>,
-    values_after: &AssignedNumbers<'_>,
-    diff: &mut ModelDiff,
-) {
-    parameters(before, after, values_before, values_after, diff);
-    symbols(before, after, values_before, values_after, diff);
+pub(super) fn populate(tables: &[SymbolTable<'_>; 2], diff: &mut ModelDiff) {
+    let (before, after) = (tables[0].model, tables[1].model);
+    parameters(tables, diff);
+    symbols(tables, diff);
     equation_fields(diff);
     shocks(before, after, diff);
     diff.coverage.families = vec![
@@ -85,54 +79,53 @@ fn coverage(family: SemanticFamily, fields: &[&str]) -> FamilyCoverage {
     }
 }
 
-fn assignment_expression(model: &Model, values: &AssignedNumbers<'_>, name: &str) -> FieldState {
-    values
-        .assignment(model, name)
+fn assignment_expression(facts: Calibration<'_>) -> FieldState {
+    facts
+        .assignment
         .map(|assignment| FieldState::text(&assignment.expression))
         .unwrap_or_else(FieldState::absent)
 }
 
-fn evaluated_value(model: &Model, values: &AssignedNumbers<'_>, name: &str) -> FieldState {
-    if values.assignment(model, name).is_none() {
+fn evaluated_value(facts: Calibration<'_>) -> FieldState {
+    if facts.assignment.is_none() {
         return FieldState::absent();
     }
-    FieldState::number(values.value(model, name))
+    FieldState::number(facts.value)
 }
 
-fn parameters(
-    before: &Model,
-    after: &Model,
-    values_before: &AssignedNumbers<'_>,
-    values_after: &AssignedNumbers<'_>,
-    diff: &mut ModelDiff,
-) {
-    let changed: BTreeMap<_, _> = diff
-        .changed_parameter_values
-        .iter()
-        .map(|change| (change.name.as_str(), change))
-        .collect();
-    for (index, change) in diff.changed_parameter_values.iter().enumerate() {
+fn parameters([old, new]: &[SymbolTable<'_>; 2], diff: &mut ModelDiff) {
+    let (before, after) = (old.model, new.model);
+    let changes = &diff.changed_parameter_values;
+    let find_change = |name: &str| {
+        changes
+            .binary_search_by(|p| p.name.as_str().cmp(name))
+            .ok()
+            .map(|i| &changes[i])
+    };
+    for (index, change) in changes.iter().enumerate() {
+        let left = old.values.named(before, &change.name);
+        let right = new.values.named(after, &change.name);
         let mut row = SemanticRow::new(
             SemanticFamily::Parameters,
             ChangeKind::Changed,
             &change.name,
         );
         row.pointer = format!("/changed_parameter_values/{index}");
-        row.before = Some(parameter_side(before, values_before, &change.name));
-        row.after = Some(parameter_side(after, values_after, &change.name));
+        row.before = Some(parameter_side(before, left, &change.name));
+        row.after = Some(parameter_side(after, right, &change.name));
         let mut expression = FieldChange::new(
             "expression",
             "Assigned expression",
-            assignment_expression(before, values_before, &change.name),
-            assignment_expression(after, values_after, &change.name),
+            assignment_expression(left),
+            assignment_expression(right),
         );
-        expression.changed = normalize_expr(&change.old_raw) != normalize_expr(&change.new_raw)
-            || expression.before.state != expression.after.state;
+        let same_text = same_expression(&change.old_raw, &change.new_raw);
+        expression.changed = !same_text || expression.before.state != expression.after.state;
         let mut value = FieldChange::new(
             "evaluated_value",
             "Evaluated value",
-            evaluated_value(before, values_before, &change.name),
-            evaluated_value(after, values_after, &change.name),
+            evaluated_value(left),
+            evaluated_value(right),
         );
         value.changed = parameter_value_changed(change.old_value, change.new_value)
             || value.before.state != value.after.state;
@@ -149,15 +142,15 @@ fn parameters(
             row.facets.push(ChangeFacet::ParameterValue);
         }
         row.fields = vec![expression, value];
-        if normalize_expr(&change.old_raw) == normalize_expr(&change.new_raw)
+        if same_text
             && change.old_value.is_some()
             && change.new_value.is_some()
             && parameter_value_changed(change.old_value, change.new_value)
-            && let Some(parent) = values_before.direct_producer(before, &change.name)
+            && let Some(parent) = left.producer.map(|id| before.name(id))
             && parent != change.name
-            && values_after.direct_producer(after, &change.name) == Some(parent)
-            && let Some(parent_change) = changed.get(parent)
-            && normalize_expr(&parent_change.old_raw) != normalize_expr(&parent_change.new_raw)
+            && right.producer.map(|id| after.name(id)) == Some(parent)
+            && let Some(parent_change) = find_change(parent)
+            && !same_expression(&parent_change.old_raw, &parent_change.new_raw)
         {
             row.fields.push(FieldChange::new(
                 "dependent_on",
@@ -170,30 +163,39 @@ fn parameters(
     }
 }
 
-fn parameter_side(model: &Model, values: &AssignedNumbers<'_>, name: &str) -> RowSide {
+#[cfg(test)]
+thread_local! {
+    pub(super) static SYMBOL_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PARAMETER_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parameter_side(model: &Model, facts: Calibration<'_>, name: &str) -> RowSide {
     let mut side = RowSide::named(name, ComparisonScope::global());
-    side.provenance = values
-        .assignment(model, name)
-        .map(|assignment| OccurrenceProvenance {
-            span: assignment.span,
-            parse_order: Some(assignment.active_tokens.start),
-            equation_id: None,
-            statement_id: model
-                .statements
-                .iter()
-                .find(|statement| {
-                    !assignment.active_tokens.is_empty()
-                        && statement.token_range.start <= assignment.active_tokens.start
-                        && assignment.active_tokens.end <= statement.token_range.end
-                })
-                .map(|statement| statement.id),
-        });
+    side.provenance = facts.assignment.map(|assignment| OccurrenceProvenance {
+        span: assignment.span,
+        parse_order: Some(assignment.active_tokens.start),
+        equation_id: None,
+        statement_id: model
+            .statement_candidates_at(assignment.active_tokens.start)
+            .iter()
+            .find(|statement| {
+                #[cfg(test)]
+                PARAMETER_CANDIDATES.update(|n| n + 1);
+                !assignment.active_tokens.is_empty()
+                    && statement.token_range.start <= assignment.active_tokens.start
+                    && assignment.active_tokens.end <= statement.token_range.end
+            })
+            .map(|statement| statement.id),
+    });
     side
 }
 
-fn symbol_side(model: &Model, decl: &Decl) -> RowSide {
-    let dimension = model
-        .final_heterogeneity(decl)
+fn symbol_side(table: &SymbolTable<'_>, decl: &Decl) -> RowSide {
+    let model = table.model;
+    let dimension = table
+        .timing
+        .symbols
+        .heterogeneity(decl)
         .map(|name| model.name(name).to_string());
     let mut side = RowSide::named(
         model.name(decl.name),
@@ -212,76 +214,61 @@ fn symbol_side(model: &Model, decl: &Decl) -> RowSide {
         span: decl.span,
         parse_order: Some(decl.parse_order),
         equation_id: None,
-        statement_id: model
-            .written_declarations
-            .iter()
-            .find(|written| {
-                written.declaration.parse_order == decl.parse_order
-                    && written.declaration.name == decl.name
-            })
+        statement_id: table
+            .written_at(decl.parse_order, decl.name)
+            .first()
             .map(|written| written.statement_id),
     });
     side
 }
 
-fn symbol_values(
-    model: &Model,
-    decl: Option<&&Decl>,
-    timing: &TimingAnalysis,
+fn symbol_values<'a>(
+    table: &SymbolTable<'a>,
+    decl: Option<&'a Decl>,
 ) -> BTreeMap<&'static str, FieldState> {
+    #[cfg(test)]
+    SYMBOL_FIELDS.update(|n| n + 1);
     let Some(decl) = decl else {
         return BTreeMap::new();
     };
-    let kind = model.final_kind_or_written_if_excluded(decl.name);
-    let dimension = model.final_heterogeneity(decl).map(|name| model.name(name));
+    let fields = table.fields(decl);
     BTreeMap::from([
-        ("kind", FieldState::optional_text(kind)),
-        ("dimension", FieldState::optional_text(dimension)),
-        (
-            "long_name",
-            FieldState::optional_text(decl.long_name.as_deref()),
-        ),
-        (
-            "tex_name",
-            FieldState::optional_text(decl.tex_name.as_deref()),
-        ),
+        ("kind", FieldState::optional_text(Some(fields.kind))),
+        ("dimension", FieldState::optional_text(fields.dimension)),
+        ("long_name", FieldState::optional_text(fields.long_name)),
+        ("tex_name", FieldState::optional_text(fields.tex_name)),
         ("log_transform", FieldState::boolean(decl.log_transform)),
         (
             "predetermined",
-            FieldState::boolean(timing.is_predetermined(decl.name)),
+            FieldState::boolean(table.timing.is_predetermined(decl.name)),
         ),
     ])
 }
 
-fn symbols(
-    before: &Model,
-    after: &Model,
-    values_before: &AssignedNumbers<'_>,
-    values_after: &AssignedNumbers<'_>,
-    diff: &mut ModelDiff,
-) {
-    let old_timing = TimingAnalysis::new(before);
-    let new_timing = TimingAnalysis::new(after);
-    let old = final_symbol_declarations(before);
-    let new = final_symbol_declarations(after);
-    let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-    for name in names {
-        let old_decl = old.get(name);
-        let new_decl = new.get(name);
-        let old_fields = symbol_values(before, old_decl, &old_timing);
-        let new_fields = symbol_values(after, new_decl, &new_timing);
-        if old_fields == new_fields {
-            continue;
-        }
+fn symbols(tables: &[SymbolTable<'_>; 2], diff: &mut ModelDiff) {
+    for (name, old_decl, new_decl) in tables[0].paired(&tables[1]) {
         let change = match (old_decl, new_decl) {
             (None, _) => ChangeKind::Added,
             (_, None) => ChangeKind::Removed,
             _ => ChangeKind::Changed,
         };
+        // The sorted structural diff already compares kind, dimension
+        // and both labels. Only the two independent flags can still differ.
+        let pointer = symbol_structural_pointer(diff, name, change);
+        if pointer.is_none()
+            && let (Some(a), Some(b)) = (old_decl, new_decl)
+            && a.log_transform == b.log_transform
+            && tables[0].timing.is_predetermined(a.name)
+                == tables[1].timing.is_predetermined(b.name)
+        {
+            continue;
+        }
+        let old_fields = symbol_values(&tables[0], old_decl);
+        let new_fields = symbol_values(&tables[1], new_decl);
         let mut row = SemanticRow::new(SemanticFamily::Symbols, change, name);
-        row.before = old_decl.map(|decl| symbol_side(before, decl));
-        row.after = new_decl.map(|decl| symbol_side(after, decl));
-        row.pointer = symbol_structural_pointer(diff, name, change).unwrap_or_default();
+        row.before = old_decl.map(|decl| symbol_side(&tables[0], decl));
+        row.after = new_decl.map(|decl| symbol_side(&tables[1], decl));
+        row.pointer = pointer.unwrap_or_default();
         for (field, label, facet) in [
             ("kind", "Symbol kind", ChangeFacet::SymbolKind),
             ("dimension", "Dimension", ChangeFacet::Scope),
@@ -314,43 +301,26 @@ fn symbols(
         // A new/removed parameter or a kind transition has no shared
         // structural calibration row. Keep its calibration with its owning object row.
         if change != ChangeKind::Changed
-            || !diff
+            || diff
                 .changed_parameter_values
-                .iter()
-                .any(|parameter| parameter.name == *name)
+                .binary_search_by(|parameter| parameter.name.as_str().cmp(name))
+                .is_err()
         {
-            let old_is_parameter = old_decl
-                .is_some_and(|decl| before.final_symbol_kind(decl.name) == Some("parameters"));
-            let new_is_parameter = new_decl
-                .is_some_and(|decl| after.final_symbol_kind(decl.name) == Some("parameters"));
-            if old_is_parameter || new_is_parameter {
+            let old = parameter_calibration(&tables[0], old_decl);
+            let new = parameter_calibration(&tables[1], new_decl);
+            if old.is_some() || new.is_some() {
+                let (a, b) = (old.unwrap_or_default(), new.unwrap_or_default());
                 row.fields.push(FieldChange::new(
                     "expression",
                     "Assigned expression",
-                    if old_is_parameter {
-                        assignment_expression(before, values_before, name)
-                    } else {
-                        FieldState::absent()
-                    },
-                    if new_is_parameter {
-                        assignment_expression(after, values_after, name)
-                    } else {
-                        FieldState::absent()
-                    },
+                    assignment_expression(a),
+                    assignment_expression(b),
                 ));
                 row.fields.push(FieldChange::new(
                     "evaluated_value",
                     "Evaluated value",
-                    if old_is_parameter {
-                        evaluated_value(before, values_before, name)
-                    } else {
-                        FieldState::absent()
-                    },
-                    if new_is_parameter {
-                        evaluated_value(after, values_after, name)
-                    } else {
-                        FieldState::absent()
-                    },
+                    evaluated_value(a),
+                    evaluated_value(b),
                 ));
             }
         }
@@ -358,12 +328,20 @@ fn symbols(
     }
 }
 
+fn parameter_calibration<'a>(
+    table: &SymbolTable<'a>,
+    decl: Option<&Decl>,
+) -> Option<Calibration<'a>> {
+    let name = decl?.name;
+    (table.timing.symbols.kind(name) == Some("parameters")).then(|| table.values.calibration(name))
+}
+
 fn symbol_structural_pointer(diff: &ModelDiff, name: &str, change: ChangeKind) -> Option<String> {
     if change == ChangeKind::Changed {
         return diff
             .symbols_changed
-            .iter()
-            .position(|row| row.name == name)
+            .binary_search_by(|row| row.name.as_str().cmp(name))
+            .ok()
             .map(|index| format!("/symbols_changed/{index}"));
     }
     let lists = if change == ChangeKind::Added {
@@ -380,8 +358,8 @@ fn symbol_structural_pointer(diff: &ModelDiff, name: &str, change: ChangeKind) -
         ]
     };
     lists.into_iter().find_map(|(key, rows)| {
-        rows.iter()
-            .position(|row| row == name)
+        rows.binary_search_by(|row| row.as_str().cmp(name))
+            .ok()
             .map(|index| format!("/{key}/{index}"))
     })
 }

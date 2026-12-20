@@ -121,7 +121,7 @@ impl Workspace {
                 ..DeclarationLookup::default()
             };
         }
-        let limit = self.root_macro_work_limit(root);
+        let limit = self.work_limit_for_key(&root_key);
         let mut search = Search {
             lookup: file.lookup.as_ref().cloned().unwrap_or_else(|| {
                 Arc::new(SourceLookup {
@@ -520,6 +520,7 @@ impl Search<'_> {
                             .as_ref()
                             .map_or(0, |refusal| refusal.message.capacity())
                         + macro_source.tokens.len() * std::mem::size_of::<Token>()
+                        + macro_source.cached_bytes()
                         + macro_source
                             .sites
                             .iter()

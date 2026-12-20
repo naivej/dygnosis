@@ -161,7 +161,7 @@ impl Workspace {
         key.hash(&mut hash);
         self.overlay_only.hash(&mut hash);
         self.root_paths(&key).hash(&mut hash);
-        self.root_macro_work_limit(&key).hash(&mut hash);
+        self.work_limit_for_key(&key).hash(&mut hash);
         let selection = self
             .root_analyses
             .get(&key)
@@ -203,9 +203,7 @@ impl Workspace {
             if !self.docs.get(&file).is_some_and(|doc| doc.overlay) {
                 if let Some(bytes) = state.bytes.as_ref() {
                     charge(&mut budget, bytes.len().saturating_mul(2).saturating_add(1))?;
-                    let text = String::from_utf8(bytes.clone()).unwrap_or_else(|error| {
-                        error.into_bytes().into_iter().map(char::from).collect()
-                    });
+                    let text = bytes.decoded();
                     if self
                         .docs
                         .get(&file)
@@ -213,16 +211,11 @@ impl Workspace {
                     {
                         self.docs.insert(
                             file.clone(),
-                            Arc::new(Doc {
-                                source: Arc::new(text),
-                                source_index: OnceLock::new(),
-                                model: OnceLock::new(),
-                                source_inventory: Mutex::new(Vec::new()),
-                                macro_source: Mutex::new(None),
-                                work_limit: self.root_macro_work_limit(&key),
-                                overlay: false,
-                                input_generation: 0,
-                            }),
+                            Arc::new(Doc::new(
+                                Arc::new(text.into_owned()),
+                                self.work_limit_for_key(&key),
+                                None,
+                            )),
                         );
                         changed = true;
                     }
@@ -237,16 +230,11 @@ impl Workspace {
                     if let Some(text) = text {
                         self.docs.insert(
                             file.clone(),
-                            Arc::new(Doc {
-                                source: Arc::new(text),
-                                source_index: OnceLock::new(),
-                                model: OnceLock::new(),
-                                source_inventory: Mutex::new(Vec::new()),
-                                macro_source: Mutex::new(None),
-                                work_limit: self.root_macro_work_limit(&key),
-                                overlay: false,
-                                input_generation: 0,
-                            }),
+                            Arc::new(Doc::new(
+                                Arc::new(text),
+                                self.work_limit_for_key(&key),
+                                None,
+                            )),
                         );
                         changed = true;
                     }

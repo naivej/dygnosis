@@ -358,9 +358,8 @@ fn outgoing_current(
     let bindings: HashMap<_, _> = context
         .view
         .binding_inventory()
-        .iter()
         .filter(|binding| binding.is_ordinary())
-        .map(|binding| (binding.name.as_str(), binding))
+        .map(|entry| (entry.name, entry))
         .collect();
     let mut grouped: BTreeMap<&str, Vec<Range>> = BTreeMap::new();
     let mut locations = Locations::new(inner, &context);
@@ -371,9 +370,11 @@ fn outgoing_current(
         if site.declaration || !tokens.contains(&site.order) || !bindings.contains_key(name) {
             continue;
         }
-        let (file, span) = site.written.as_ref().ok_or_else(|| refusal(MAPPING))?;
+        let (file, span) = site
+            .written(&context.view)
+            .ok_or_else(|| refusal(MAPPING))?;
         let location = locations
-            .location(file, *span)
+            .location(file, span)
             .ok_or_else(|| refusal(MAPPING))?;
         if location.uri == item.uri
             && item.range.start <= location.range.start
@@ -389,7 +390,11 @@ fn outgoing_current(
             ranges.dedup();
             Ok(CallHierarchyOutgoingCall {
                 to: locations
-                    .variable(bindings[name])
+                    .variable(
+                        bindings[name]
+                            .binding()
+                            .ok_or_else(Error::request_cancelled)?,
+                    )
                     .ok_or_else(|| refusal(MAPPING))?,
                 from_ranges: ranges,
             })

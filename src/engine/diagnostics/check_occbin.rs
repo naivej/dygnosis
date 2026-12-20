@@ -173,8 +173,8 @@ fn equation_parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
         let context = eq
             .rhs_expr
             .or(eq.lhs_expr)
-            .and_then(|id| model.constructor_contexts.get(&id))
-            .copied()
+            .and_then(|id| model.constructor_receipts.get(&id))
+            .map(|receipt| receipt.symbols)
             .unwrap_or_default();
         let order = eq.active_tokens.end
             + usize::from(
@@ -338,8 +338,8 @@ fn check_mcp_form(model: &Model, eq: &Equation, out: &mut Vec<Diagnostic>) {
     let context = eq
         .rhs_expr
         .or(eq.lhs_expr)
-        .and_then(|id| model.constructor_contexts.get(&id))
-        .copied();
+        .and_then(|id| model.constructor_receipts.get(&id))
+        .map(|receipt| receipt.symbols);
     check_mcp_form_at(model, eq, context, false, out);
 }
 
@@ -655,7 +655,7 @@ fn check_constraint_rows(model: &Model, out: &mut Vec<Diagnostic>) {
         }
     }
     if !model.occbin_constraints_blocks.is_empty() {
-        let tokens = tokenize(&model.source);
+        let tokens = model.written_tokens();
         for &block in &model.occbin_constraints_blocks {
             if crate::engine::control::cancelled() {
                 return Default::default();

@@ -215,35 +215,56 @@ fn equation_selection_composes_with_macro_inputs_and_forced_branch_origins() {
 fn worker_snapshots_do_not_reuse_effective_models_from_another_configuration() {
     // Guards a background snapshot keeping Source parser facts after the root
     // selects a different analysis configuration before the worker commits.
-    let source = "@#ifndef FULL_MODEL\n@#define FULL_MODEL = 1\n@#endif\n@#if FULL_MODEL == 0\nvar small; model; small=0; end;\n@#else\nvar a; var b; model; a=0; b=0; end;\n@#endif\n";
-    let mut ws = workspace(source, &[]);
-    assert_eq!(
-        ws.get_effective_model("main.mod").unwrap().endogenous.len(),
-        2
-    );
-    let worker = ws.snapshot_for_root_with_limit(
-        "main.mod",
-        ws.root_paths("main.mod").to_vec(),
-        ws.root_macro_work_limit("main.mod"),
-    );
-    ws.set_root_analysis_configuration(
-        "main.mod",
-        AnalysisConfiguration {
-            defines: vec![InitialDefinition {
-                name: "FULL_MODEL".into(),
-                expression: "0".into(),
-            }],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    ws.adopt_root_analysis("main.mod", worker);
-    assert_eq!(
-        ws.get_effective_model("main.mod").unwrap().endogenous.len(),
-        1
-    );
+    for size in [2, 3, 9] {
+        let mut source = String::from(
+            "@#ifndef FULL_MODEL\n@#define FULL_MODEL = 1\n@#endif\n@#if FULL_MODEL == 0\nvar small; model; small=0; end;\n@#else\n",
+        );
+        for i in 0..size {
+            source.push_str(&format!("var x{i};\n"));
+        }
+        source.push_str("model;\n");
+        for i in 0..size {
+            source.push_str(&format!("x{i}={i};\n"));
+        }
+        source.push_str("end;\n@#endif\n");
+        let root = "main.mod";
+        let mut ws = workspace(&source, &[]);
+        let mut current = size;
+        for full in [false, true, false, true] {
+            let model = ws.get_effective_model(root).unwrap();
+            assert_eq!(model.endogenous.len(), current);
+            let worker = ws.snapshot_for_root_with_limit(
+                root,
+                ws.root_paths(root).to_vec(),
+                ws.root_macro_work_limit(root),
+            );
+            ws.set_root_analysis_configuration(
+                root,
+                AnalysisConfiguration {
+                    defines: if full {
+                        Vec::new()
+                    } else {
+                        vec![InitialDefinition {
+                            name: "FULL_MODEL".into(),
+                            expression: "0".into(),
+                        }]
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            ws.adopt_root_analysis(root, worker);
+            current = if full { size } else { 1 };
+            let model = ws.get_effective_model(root).unwrap();
+            assert_eq!(model.endogenous.len(), current);
+            assert_eq!(model.equations.len(), current);
+            assert_eq!(
+                model.name(model.endogenous[0].name),
+                if full { "x0" } else { "small" }
+            );
+        }
+    }
 }
-
 #[test]
 fn analysis_choices_and_paths_commit_together_after_one_validation() {
     // Guards native selection changing include paths after rejecting choices,
@@ -977,9 +998,12 @@ fn source_document_availability_retains_successful_empty_substitutions() {
     assert!(
         occurrences
             .iter()
-            .all(|region| region.active && region.loops.len() == 1)
+            .all(|region| region.active && region.context.loops.len() == 1)
     );
-    assert_ne!(occurrences[0].include_call, occurrences[1].include_call);
+    assert_ne!(
+        occurrences[0].context.include_call,
+        occurrences[1].context.include_call
+    );
 
     for (source, expected) in [
         (

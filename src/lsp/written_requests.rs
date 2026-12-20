@@ -30,21 +30,8 @@ pub(super) fn hover_at(
         return Some(None);
     }
     let (word, span) = syntax_intel::candidate_word_at(text, byte)?;
-    if !crate::engine::catalog::syntax::records()
-        .iter()
-        .any(|record| {
-            record.name.eq_ignore_ascii_case(word)
-                || record.kind == "macro_directive"
-                    && record
-                        .name
-                        .trim_start_matches("@#")
-                        .eq_ignore_ascii_case(word)
-                || record
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(word))
-        })
-    {
+    let reference = crate::engine::catalog::syntax::editor_reference();
+    if !reference.known(word) {
         return None;
     }
     let range = Some(span_range(index, text, span));
@@ -57,13 +44,7 @@ pub(super) fn hover_at(
         {
             return None;
         }
-        let result =
-            crate::engine::catalog::syntax::query(&crate::engine::catalog::syntax::SyntaxQuery {
-                name: Some(word.into()),
-                kind: Some("macro_directive".into()),
-                ..Default::default()
-            });
-        return result.records.first().map(|record| {
+        return reference.directive(word).map(|record| {
             Some(markdown_hover(
                 syntax_intel::documentation(record, Some(word)),
                 range,
@@ -101,8 +82,7 @@ pub(super) fn hover_at(
             return None;
         }
         let command = item.name.as_deref()?;
-        let option =
-            syntax_intel::options(command).find(|option| option.name.eq_ignore_ascii_case(word))?;
+        let option = crate::engine::catalog::syntax::option_record(command, word)?;
         let assigned = inventory
             .lexical_tokens
             .get(at + 1)

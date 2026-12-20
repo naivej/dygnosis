@@ -1,20 +1,33 @@
 //! Successful named Parse actions over retained grammar/diagnostic receipts.
 //! Queries and completeness use this one gate; recovery rows remain unchanged.
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::engine::diagnostics::parse_preflight::ParseRefusal;
 use crate::engine::language::model::{Model, NamedSlotOwner};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Accepted {
     pub slots: HashSet<usize>,
     pub dotted: HashSet<usize>,
     pub subsamples: HashSet<usize>,
     pub complete: bool,
     pub refusal: Option<ParseRefusal>,
+    pub equation_diagnostics: Option<Vec<crate::engine::diagnostics::Diagnostic>>,
 }
 
-pub(crate) fn collect(model: &Model) -> Accepted {
+pub(crate) fn collect(model: &Model) -> Arc<Accepted> {
+    model.callbacks.get_or_compute(|| build(model))
+}
+
+#[cfg(any(test, feature = "mcp-perf"))]
+thread_local! {
+    pub(crate) static CALLBACK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn build(model: &Model) -> Accepted {
+    #[cfg(any(test, feature = "mcp-perf"))]
+    CALLBACK_BUILDS.with(|count| count.set(count.get() + 1));
     let pac = crate::engine::diagnostics::check_d_pac::named_callbacks(model);
     let dotted = crate::engine::diagnostics::check_d_ms::named_callbacks(model);
     let mut frontier = pac.frontier.into_iter().chain(dotted.frontier).min();
@@ -33,7 +46,9 @@ pub(crate) fn collect(model: &Model) -> Accepted {
     {
         refusal = Some(dotted);
     }
-    if let Some(ordinary) = crate::engine::diagnostics::parse_preflight::ordinary_refusal(model)
+    let (equations, all_rows) = crate::engine::diagnostics::check_e020::parse_refusals(model);
+    if let Some(ordinary) =
+        crate::engine::diagnostics::parse_preflight::ordinary_refusal(model, &equations)
         && refusal
             .as_ref()
             .is_none_or(|prior| ordinary.order < prior.order)
@@ -46,8 +61,7 @@ pub(crate) fn collect(model: &Model) -> Accepted {
     let to_order = |order| {
         model
             .expanded_token_origins
-            .iter()
-            .position(|range| range.start <= order && order < range.end)
+            .parser_index(order)
             .unwrap_or(model.expanded_tokens.len())
     };
     for (issue, order) in &model.parse_issue_callbacks {
@@ -60,7 +74,7 @@ pub(crate) fn collect(model: &Model) -> Accepted {
         frontier = Some(frontier.map_or(*order, |prior| prior.min(*order)));
         if refusal.as_ref().is_none_or(|prior| *order < prior.order)
             && let Some(diagnostic) =
-                crate::engine::diagnostics::check_parse::recorded_refusal(model, issue)
+                crate::engine::diagnostics::check_parse::recorded_refusal(model, issue, *order)
         {
             refusal = Some(ParseRefusal {
                 order: *order,
@@ -84,7 +98,14 @@ pub(crate) fn collect(model: &Model) -> Accepted {
             });
         }
     }
+    let rows = equations
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
     let mut accepted = Accepted {
+        equation_diagnostics: (all_rows
+            && crate::engine::diagnostics::small_local_diagnostics(&rows))
+        .then_some(rows),
         complete: pac.complete && dotted.complete && refusal.is_none(),
         refusal,
         dotted: dotted.dotted,

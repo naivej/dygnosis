@@ -61,9 +61,21 @@ fn select_target(ws: &mut Workspace, root: &str, file: &str) -> AnalysisSelectio
 fn evicted_configurations_reacquire_targets_without_accepting_changed_text() {
     // Guards treating cache eviction as a missing target, and trusting a
     // reloaded target whose bytes no longer match the accepted source guard.
+    for original in ["@#define FLAG=0\n", "// 😀\r\n@#define FLAG=0\r\n"] {
+        for edited in [
+            original.replace("FLAG=0", "FLAG=2"),
+            format!("{original}% extra\n"),
+            format!("\n{original}"),
+        ] {
+            check_evicted_guard(original, &edited);
+        }
+    }
+}
+
+fn check_evicted_guard(original: &str, edited: &str) {
     let files = Fixture::new();
     let root = files.write("main.mod", "var y; model; y=0; end;\n");
-    let target = files.write("dormant.inc", "@#define FLAG=0\n");
+    let target = files.write("dormant.inc", original);
     let mut ws = Workspace::new();
     let selected = select_target(&mut ws, &root, &target);
     assert!(ws.analysis_metadata(&root).unwrap().model_complete);
@@ -84,9 +96,9 @@ fn evicted_configurations_reacquire_targets_without_accepting_changed_text() {
     assert!(!ws.docs[&target].overlay);
 
     ws.retain_analysis_roots(&HashSet::new());
-    files.write("dormant.inc", "@#define FLAG=2\n");
+    files.write("dormant.inc", edited);
     let AnalysisSelectionState::Stale { selection, cause } = ws.analysis_selection(&root) else {
-        panic!("changed evicted target was accepted");
+        panic!("changed evicted target was accepted after {original:?} -> {edited:?}");
     };
     assert_eq!(selection, selected);
     assert_eq!(cause.code, "ANALYSIS_TARGET_STALE");

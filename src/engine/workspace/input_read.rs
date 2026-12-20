@@ -28,7 +28,7 @@ impl InputRead {
             && memo
                 .revisions
                 .keys()
-                .all(|root| workspace.input_snapshot_is_current(root))
+                .all(|root| workspace.input_snapshot_is_current_at(root))
     }
 }
 
@@ -86,6 +86,31 @@ mod tests {
             "root.mod".into(),
             "var y; model; y=1; end;".into(),
         )]))
+    }
+
+    #[test]
+    fn unchanged_read_checks_each_input_at_entry_and_exit_only() {
+        // A synchronous read must detect writes during projection, without
+        // immediately rereading each unchanged source to capture its revision.
+        for count in [0, 1, 5] {
+            let mut files = BTreeMap::new();
+            let mut source = String::from("var y;\nmodel;\n");
+            for i in 0..count {
+                files.insert(format!("body{i}.inc"), format!("#m{i}=y;\n"));
+                source.push_str(&format!("@#include \"body{i}.inc\"\n"));
+            }
+            source.push_str("y=0; end;");
+            let root = "main.mod";
+            files.insert(root.into(), source);
+            let mut ws = Workspace::overlay_documents(&files);
+            let revision = ws.input_revision(root).unwrap();
+            let observed = ws.input_snapshots[root].len();
+            INPUT_FILE_READS.set(0);
+            let read = ws.begin_input_read();
+            assert_eq!(ws.input_revision(root).unwrap(), revision);
+            assert!(read.is_current(&ws));
+            assert_eq!(INPUT_FILE_READS.get(), 2 * observed, "{count} includes");
+        }
     }
 
     #[test]
@@ -178,6 +203,43 @@ mod tests {
         drop(read);
         assert_ne!(workspace.input_revision(&root).unwrap(), present);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_stored_root_cannot_validate_against_another_open_document() {
+        // Opening both spellings while the target is missing gives each
+        // overlay its own key. When the file appears the first path now
+        // resolves to the second key. Both snapshots can exist at once.
+        use include_resolver::PATH_LOOKUPS;
+        let dir = std::env::temp_dir().join(format!("dygnosis-stored-root-{}", std::process::id()));
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["one.mod", "β #2 %.mod"] {
+            let path = dir.join(name);
+            let alias = sub.join("..").join(name);
+            let old = path_key(&alias);
+            let new = path_key(&path);
+            assert_ne!(old, new);
+            let mut ws = Workspace::new();
+            ws.update_document(&old, "var x; model; x=1; end;");
+            ws.update_document(&new, "var y; model; y=2; end;");
+            let read = ws.begin_input_read();
+            let first = ws.input_revision(&old).unwrap();
+            assert!(read.is_current(&ws));
+            std::fs::write(&path, "var y; model; y=2; end;").unwrap();
+            assert_eq!(path_key(&alias), new);
+            assert_ne!(ws.input_revision(&new).unwrap(), first);
+            assert!(ws.input_snapshot_is_current(&new));
+            PATH_LOOKUPS.set(0);
+            assert!(
+                !read.is_current(&ws),
+                "accepted an unrelated root for {name}"
+            );
+            assert_eq!(PATH_LOOKUPS.get(), 0);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(sub).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

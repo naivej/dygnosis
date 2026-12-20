@@ -14,10 +14,17 @@ const OP_CHARS: &[char] = &[
     '=', '+', '-', '*', '/', '^', ',', '(', ')', '[', ']', '<', '>',
 ];
 
-pub(crate) fn check_shape(model: &Model) -> Vec<Diagnostic> {
-    let index = LineIndex::new(&model.source);
-    let mut out = check_e050(model, &index);
-    out.extend(check_e052(model, &index));
+pub(super) fn check_shape(
+    model: &Model,
+    calibration: &super::calibration::Calibration<'_>,
+) -> Vec<Diagnostic> {
+    let index = model.line_index();
+    let mut out = super::equation_check(model, &model.history.unique_equations, || {
+        check_e050(model, &index)
+    });
+    if calibration.targets().repeated {
+        out.extend(check_e052(model, &index));
+    }
     out.extend(check_e051(model));
     out.extend(check_e053(model, &index));
     out.extend(check_w042(model));
@@ -31,11 +38,16 @@ pub(crate) fn check_shape(model: &Model) -> Vec<Diagnostic> {
     out
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static DUPLICATE_WALKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
 fn check_e050(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
+    #[cfg(test)]
+    DUPLICATE_WALKS.update(|n| n + 1);
     if model.equations.is_empty() {
         return Vec::new();
     }
-    let mut seen: HashMap<(String, Vec<String>), (&Equation, Span, u32)> = HashMap::new();
+    let mut seen = HashMap::new();
     let mut diagnostics = Vec::new();
     for eq in &model.equations {
         if crate::engine::control::cancelled() {
@@ -45,8 +57,16 @@ fn check_e050(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
             continue;
         }
         let key = (normalize_eq_text(&eq.text), tag_class(eq));
-        if let Some(&(first_equation, first_span, first_line)) = seen.get(&key) {
-            diagnostics.push(Diagnostic {
+
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(eq);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let first_equation: &Equation = slot.get();
+                let first_span = first_equation.span;
+                let first_line = index.line(first_span.start) + 1;
+                diagnostics.push(Diagnostic {
                 span: eq.span,
                 severity: Severity::Warning,
                 code: "W054".to_string(),
@@ -60,62 +80,41 @@ fn check_e050(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
                 display_keyword: None,
                 writing: None,
             });
-        } else {
-            let line = index.position(&model.source, eq.span.start).line + 1;
-            seen.insert(key, (eq, eq.span, line));
+            }
         }
     }
     diagnostics
 }
 
-fn tag_class(eq: &Equation) -> Vec<String> {
-    let mut tags: Vec<String> = eq
-        .tags
-        .iter()
-        .filter(|t| *t == "static" || *t == "dynamic")
-        .cloned()
-        .collect();
-    tags.sort();
-    tags.dedup();
-    tags
+fn tag_class(eq: &Equation) -> (bool, bool) {
+    (
+        eq.tags.iter().any(|t| t == "static"),
+        eq.tags.iter().any(|t| t == "dynamic"),
+    )
 }
 
 fn normalize_eq_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if crate::engine::control::cancelled() {
+    let mut operand = false;
+    let mut space = false;
+    for (i, ch) in text.chars().enumerate() {
+        if i % 128 == 0 && crate::engine::control::cancelled() {
             return Default::default();
         }
-        if OP_CHARS.contains(&chars[i]) {
-            while out.ends_with(' ') {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                out.pop();
-            }
-            out.push(chars[i]);
-            i += 1;
-            while i < chars.len() && chars[i].is_whitespace() {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                i += 1;
-            }
+        if ch.is_whitespace() {
+            space = operand;
             continue;
         }
-        if chars[i].is_whitespace() {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
+        // A separator matters only between non-operators. Delay the
+        // decision until the next character so trailing space disappears.
+        operand = !OP_CHARS.contains(&ch);
+        if space && operand {
+            out.push(' ');
         }
-        out.push(chars[i]);
-        i += 1;
+        space = false;
+        out.push(ch);
     }
-    out.trim().to_string()
+    out
 }
 
 fn check_e051(model: &Model) -> Vec<Diagnostic> {
@@ -131,7 +130,11 @@ fn check_e051(model: &Model) -> Vec<Diagnostic> {
         if text.starts_with('#') {
             continue;
         }
-        if let Some((lhs_val, rhs_val)) = match_number_eq(text)
+        let Some((lhs, rhs)) = text.split_once('=') else {
+            continue;
+        };
+        if let Some(lhs_val) = parse_signed_decimal(lhs.trim())
+            && let Some(rhs_val) = parse_signed_decimal(rhs.trim())
             && lhs_val != rhs_val
         {
             diagnostics.push(Diagnostic {
@@ -150,42 +153,29 @@ fn check_e051(model: &Model) -> Vec<Diagnostic> {
             });
             continue;
         }
-        if let Some((lhs, rhs)) = text.split_once('=') {
-            let lhs_norm: String = lhs.chars().filter(|c| !c.is_whitespace()).collect();
-            let rhs_norm: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
-            if !lhs_norm.is_empty() && lhs_norm == rhs_norm {
-                diagnostics.push(Diagnostic {
-                    span: eq.span,
-                    severity: Severity::Warning,
-                    code: "W055".to_string(),
-                    message: format!(
-                        "Trivially true equation '{text}' (LHS = RHS). Fix: remove this equation."
-                    ),
-                    fix: None,
-                    related: Vec::new(),
-                    tags: Vec::new(),
-                    model_dimension: None,
-                    display_keyword: None,
-                    writing: None,
-                });
-            }
+        if !lhs.trim().is_empty()
+            && lhs
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .eq(rhs.chars().filter(|c| !c.is_whitespace()))
+        {
+            diagnostics.push(Diagnostic {
+                span: eq.span,
+                severity: Severity::Warning,
+                code: "W055".to_string(),
+                message: format!(
+                    "Trivially true equation '{text}' (LHS = RHS). Fix: remove this equation."
+                ),
+                fix: None,
+                related: Vec::new(),
+                tags: Vec::new(),
+                model_dimension: None,
+                display_keyword: None,
+                writing: None,
+            });
         }
     }
     diagnostics
-}
-
-fn match_number_eq(text: &str) -> Option<(f64, f64)> {
-    let (lhs, rhs) = text.split_once('=')?;
-    let lhs_val = parse_signed_decimal(lhs.trim())?;
-    let rhs_val = parse_signed_decimal(rhs.trim())?;
-    if !is_signed_decimal(lhs.trim()) || !is_signed_decimal(rhs.trim()) {
-        return None;
-    }
-    Some((lhs_val, rhs_val))
-}
-
-fn is_signed_decimal(s: &str) -> bool {
-    parse_signed_decimal(s).is_some() && signed_decimal_consumes_all(s)
 }
 
 fn signed_decimal_consumes_all(s: &str) -> bool {
@@ -212,56 +202,149 @@ fn parse_signed_decimal(s: &str) -> Option<f64> {
     if !signed_decimal_consumes_all(s) {
         return None;
     }
-    s.replace(' ', "").parse().ok()
+    if s.contains(' ') {
+        s.replace(' ', "").parse().ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+#[cfg(test)]
+thread_local! { static REPEAT_FOLDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+#[test]
+fn one_write_per_parameter_needs_no_duplicate_value_walk() {
+    // A steady-state target supplies a missing value but cannot duplicate
+    // a top-level write. A real repeat can depend on all previous writes.
+    for count in [1, 7, 67] {
+        let names = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let mut body = format!("parameters {} q r;\np0=1;\n", names.join(" "));
+        for n in 1..count {
+            body.push_str(&format!("p{n}=p{};\n", n - 1));
+        }
+        for repeat in [false, true] {
+            let extra = if repeat {
+                format!("p0=p{};", count - 1)
+            } else {
+                String::new()
+            };
+            let source = format!("{body}{extra}steady_state_model; q=1; p0=1; end;");
+            let model = crate::parse(&source);
+            REPEAT_FOLDS.set(0);
+            let rows = crate::engine::diagnostics::analyze(&model);
+            assert_eq!(
+                rows.iter().filter(|d| d.code == "W056").count(),
+                usize::from(repeat),
+                "{source}: {rows:?}"
+            );
+            let missing = rows.iter().filter(|d| d.code == "W010").collect::<Vec<_>>();
+            assert_eq!(missing.len(), 1, "{source}: {rows:?}");
+            assert!(missing[0].message.contains("'r'"));
+            if !repeat {
+                assert_eq!(REPEAT_FOLDS.get(), 0, "{count}");
+            }
+        }
+    }
 }
 
 fn check_e052(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
-    let mut known: HashMap<String, f64> = HashMap::new();
-    let mut seen: HashMap<Name, Vec<(f64, u32, String)>> = HashMap::new();
+    let mut known = HashMap::new();
+    let mut first: HashMap<(Name, u64), u32> = HashMap::new();
     let mut diagnostics = Vec::new();
     for a in &model.param_assignments {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
-        let name = model.name(a.name).to_string();
-        let value = fold_numeric(&a.expression, &known);
-        if let Some(v) = value {
-            known.insert(name.clone(), v);
+        #[cfg(test)]
+        REPEAT_FOLDS.update(|n| n + 1);
+        let name = model.name(a.name);
+        // A single number already has a verified spelling. Preserve this
+        // check's decimal conversion, including its treatment of D exponents.
+        let value = if a
+            .expr
+            .and_then(|id| model.numeric_literal_texts.get(&id))
+            .map(AsRef::as_ref)
+            == Some(a.expression.as_str())
+        {
+            a.expression.parse().ok()
+        } else {
+            fold_numeric(&a.expression, &known)
+        };
+        let Some(value) = value else {
+            known.remove(name);
+            continue;
+        };
+        let unchanged = known.insert(name, value) == Some(value);
+        // Use the same equality as the original f64 comparison. Signed
+        // zeros match and a NaN never matches, even another NaN.
+        if value.is_nan() {
+            continue;
         }
-        if let Some(v) = value {
-            if let Some(prev) = seen.get(&a.name)
-                && let Some((_, first_line, _)) = prev.iter().find(|(pv, _, _)| *pv == v)
-            {
-                diagnostics.push(Diagnostic {
-                        span: a.span,
-                        severity: Severity::Warning,
-                        code: "W056".to_string(),
-                        message: format!(
-                            "Duplicate parameter assignment '{name} = {}' (same value as line {first_line}); the later assignment is redundant. Remove it to avoid confusion.",
-                            a.expression
-                        ),
-                        fix: None,
-                        related: Vec::new(),
-                        tags: Vec::new(),
-                        model_dimension: None,
-                        display_keyword: None,
-                        writing: None,
-                    });
+        let bits = if value == 0.0 { 0 } else { value.to_bits() };
+        match first.entry((a.name, bits)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(a.span.start);
             }
-            let line = index.position(&model.source, a.span.start).line + 1;
-            seen.entry(a.name)
-                .or_default()
-                .push((v, line, a.expression.clone()));
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let first_line = index.line(*slot.get()) + 1;
+                let advice = if unchanged {
+                    "The later assignment repeats the current value."
+                } else {
+                    "Check whether you meant to restore this earlier value."
+                };
+                diagnostics.push(Diagnostic {
+                    span: a.span,
+                    severity: Severity::Warning,
+                    code: "W056".to_string(),
+                    message: format!(
+                        "Duplicate parameter assignment '{name} = {}' (same value as line {first_line}). {advice}",
+                        a.expression
+                    ),
+                    fix: None,
+                    related: Vec::new(),
+                    tags: Vec::new(),
+                    model_dimension: None,
+                    display_keyword: None,
+                    writing: None,
+                });
+            }
         }
     }
     diagnostics
 }
 
-fn fold_numeric(expr: &str, known: &HashMap<String, f64>) -> Option<f64> {
-    let tokens: Vec<_> = tokenize(expr)
-        .into_iter()
-        .filter(|t| t.kind != TokenKind::Eof)
-        .collect();
+#[cfg(test)]
+#[test]
+fn duplicate_literal_checks_reuse_verified_spelling_at_every_calibration() {
+    // A long calibration history must not restart the source lexer for
+    // every already-parsed number. The final duplicate points to its first line.
+    use crate::engine::language::lexer::TOKENIZED_BYTES;
+    use crate::engine::language::parser::parse;
+
+    for count in [1, 17, 257] {
+        for suffix in ["", ".0", "e0", "E+0"] {
+            let mut text = String::from("parameters p;\n");
+            for i in 1..=count {
+                text.push_str(&format!("p={i}{suffix};\n"));
+            }
+            text.push_str("p=1.00;");
+            let model = parse(&text);
+            let index = model.line_index();
+            TOKENIZED_BYTES.set(0);
+            let rows = check_e052(&model, &index);
+            assert_eq!(rows.len(), 1, "{count} {suffix}: {rows:?}");
+            assert_eq!(rows[0].code, "W056");
+            assert!(rows[0].message.contains("line 2)"), "{rows:?}");
+            assert_eq!(index.line(rows[0].span.start), count + 1);
+            assert_eq!(TOKENIZED_BYTES.get(), 0, "{count} {suffix}");
+        }
+    }
+}
+
+fn fold_numeric(expr: &str, known: &HashMap<&str, f64>) -> Option<f64> {
+    let mut tokens = tokenize(expr);
+    tokens.pop(); // EOF
     if tokens.is_empty() {
         return None;
     }
@@ -282,7 +365,7 @@ struct FoldParser<'a> {
     src: &'a str,
     tokens: &'a [crate::engine::language::lexer::Token],
     i: usize,
-    known: &'a HashMap<String, f64>,
+    known: &'a HashMap<&'a str, f64>,
 }
 
 impl FoldParser<'_> {
@@ -355,104 +438,117 @@ impl FoldParser<'_> {
     }
 }
 
-fn check_e053(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
-    let mut block_lines = HashSet::new();
-    for span in [
-        model.model_block,
-        model.ss_block,
-        model.initval_block,
-        model.endval_block,
-        model.shocks_block,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let start = index.position(&model.source, span.start).line;
-        let end = index
-            .position(&model.source, span.end.saturating_sub(1).max(span.start))
-            .line;
-        for line in start..=end {
-            if crate::engine::control::cancelled() {
-                return Default::default();
+#[cfg(test)]
+thread_local! { static STRAY_LINE_LOOKUPS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+#[test]
+fn stray_equalities_need_a_whole_written_line_but_ignore_unrelated_tokens() {
+    // A multi-line sign, a comment and a numeric subexpression in a real
+    // equation must not be joined or stripped into a stray equality.
+    for width in [1, 17, 127] {
+        for (tail, hit) in [
+            ("+1=-2;", true),
+            ("1 = +2", true),
+            ("1=-\n2;", false),
+            ("-1\n=2;", false),
+            ("1=2; 3=4;", false),
+            ("1=2 +3;", false),
+            ("// -1=2;", false),
+        ] {
+            let text = format!(
+                "var y; parameters p; p=.5;\nmodel;\ny=p{};\nend;\n% 5=6;\n{tail}",
+                "+p*y(-1)".repeat(width)
+            );
+            let model = crate::parse(&text);
+            STRAY_LINE_LOOKUPS.set(0);
+            let warnings: Vec<_> = crate::analyze(&model)
+                .into_iter()
+                .filter(|d| d.code == "W057")
+                .collect();
+            assert_eq!(warnings.len(), usize::from(hit), "{tail:?}: {warnings:?}");
+            if let Some(warning) = warnings.first() {
+                assert_eq!(
+                    &text[warning.span.start as usize..warning.span.end as usize],
+                    tail
+                );
+                assert!(warning.message.contains("line 6)"));
             }
-            block_lines.insert(line);
+            assert!(
+                STRAY_LINE_LOOKUPS.get() <= 2,
+                "{} unrelated token lookups for {tail:?}",
+                STRAY_LINE_LOOKUPS.get()
+            );
         }
     }
+}
 
-    let mut skip_lines = HashSet::new();
-    for a in model
-        .param_assignments
-        .iter()
-        .chain(&model.helper_assignments)
-    {
-        skip_lines.insert(index.position(&model.source, a.span.start).line);
-    }
-    for d in model
-        .endogenous
-        .iter()
-        .chain(&model.exogenous)
-        .chain(&model.parameters)
-    {
-        skip_lines.insert(index.position(&model.source, d.span.start).line);
-    }
-
+fn check_e053(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
+    let all = model.written_tokens();
+    let tokens = match all.as_slice() {
+        [body @ .., eof] if eof.kind == TokenKind::Eof => body,
+        body => body,
+    };
+    let skip_lines = std::cell::OnceCell::new();
     let mut diagnostics = Vec::new();
-    let mut line: Option<u32> = None;
-    let mut line_toks: Vec<Token> = Vec::new();
-    for tok in tokenize(&model.source) {
+    for pair in tokens.windows(2) {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
-        if tok.kind == TokenKind::Eof {
-            break;
+        // Even a signed left-hand side ends in a number. Raw tokens are
+        // ordered by source position, so recover the entire candidate line
+        // only at that edge. A partial match within a line is never enough.
+        if pair[0].kind != TokenKind::Number || pair[1].kind != TokenKind::Eq {
+            continue;
         }
-        let tok_line = index.position(&model.source, tok.span.start).line;
-        if line != Some(tok_line) {
-            flush_e053_line(
-                &model.source,
-                line,
-                &line_toks,
-                &block_lines,
-                &skip_lines,
-                &mut diagnostics,
-            );
-            line = Some(tok_line);
-            line_toks.clear();
+        #[cfg(test)]
+        STRAY_LINE_LOOKUPS.update(|n| n + 1);
+        let line = index.line(pair[1].span.start);
+        let start = index.line_start(line).unwrap_or(0);
+        let end = index.line_start(line + 1).unwrap_or(model.source.len());
+        let first = tokens.partition_point(|t| (t.span.start as usize) < start);
+        let last = tokens.partition_point(|t| (t.span.start as usize) < end);
+        let Some(span) = stray_number_eq_span(&tokens[first..last]) else {
+            continue;
+        };
+        if [
+            model.model_block,
+            model.ss_block,
+            model.initval_block,
+            model.endval_block,
+            model.shocks_block,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            index.line(s.start) <= line && line <= index.line(s.end.saturating_sub(1).max(s.start))
+        }) {
+            continue;
         }
-        line_toks.push(tok);
-    }
-    flush_e053_line(
-        &model.source,
-        line,
-        &line_toks,
-        &block_lines,
-        &skip_lines,
-        &mut diagnostics,
-    );
-    diagnostics
-}
-
-fn flush_e053_line(
-    source: &str,
-    line: Option<u32>,
-    toks: &[Token],
-    block_lines: &HashSet<u32>,
-    skip_lines: &HashSet<u32>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let Some(line) = line else {
-        return;
-    };
-    if toks.is_empty() || block_lines.contains(&line) || skip_lines.contains(&line) {
-        return;
-    }
-    let Some(span) = stray_number_eq_span(toks) else {
-        return;
-    };
-    let shown = source[span.start as usize..span.end as usize]
-        .trim_end_matches(';')
-        .trim();
-    diagnostics.push(Diagnostic {
+        let skip = skip_lines.get_or_init(|| {
+            let assignments = model
+                .param_assignments
+                .iter()
+                .chain(&model.helper_assignments)
+                .map(|a| a.span.start);
+            let declarations = model
+                .endogenous
+                .iter()
+                .chain(&model.exogenous)
+                .chain(&model.parameters)
+                .map(|d| d.span.start);
+            assignments
+                .chain(declarations)
+                .take_while(|_| !crate::engine::control::cancelled())
+                .map(|start| index.line(start))
+                .collect::<HashSet<_>>()
+        });
+        if skip.contains(&line) {
+            continue;
+        }
+        let shown = model.source[span.start as usize..span.end as usize]
+            .trim_end_matches(';')
+            .trim();
+        diagnostics.push(Diagnostic {
         span,
         severity: Severity::Warning,
         code: "W057".to_string(),
@@ -467,6 +563,8 @@ fn flush_e053_line(
         display_keyword: None,
         writing: None,
     });
+    }
+    diagnostics
 }
 
 fn stray_number_eq_span(toks: &[Token]) -> Option<Span> {
@@ -526,12 +624,7 @@ fn check_w042(model: &Model) -> Vec<Diagnostic> {
     {
         return Vec::new();
     }
-    let static_eqs: Vec<&Equation> = model
-        .equations
-        .iter()
-        .filter(|eq| is_static_eq(eq))
-        .collect();
-    if !model.equations.is_empty() && static_eqs.is_empty() {
+    if !model.equations.is_empty() && !model.equations.iter().any(is_static_eq) {
         return Vec::new();
     }
 
@@ -559,20 +652,12 @@ fn check_w042(model: &Model) -> Vec<Diagnostic> {
         })
         .map(|instrument| instrument.name)
         .collect();
-    let missing: Vec<String> = model
-        .final_endogenous()
-        .iter()
-        .filter(|d| !ramsey_instruments.contains(&d.name))
-        .map(|d| model.name(d.name).to_string())
-        .filter(|n| !assigned.contains(n))
-        .collect();
-    if missing.is_empty() {
-        return Vec::new();
-    }
-
     let span_block = model.ss_block;
-    missing
+    model
+        .final_endogenous()
         .into_iter()
+        .filter(|d| !ramsey_instruments.contains(&d.name) && !assigned.contains(&d.name))
+        .map(|d| model.name(d.name))
         .map(|name| Diagnostic {
             span: span_block.unwrap_or_else(|| fallback_span(model)),
             severity: Severity::Warning,
@@ -592,31 +677,116 @@ fn is_static_eq(eq: &Equation) -> bool {
     !eq.text.trim().starts_with('#') && !eq.dynamic_tag && !eq.tags.iter().any(|t| t == "dynamic")
 }
 
-fn ss_assigned_names(model: &Model) -> HashSet<String> {
+fn ss_assigned_names(model: &Model) -> HashSet<Name> {
     model
         .steady_state_equations
         .iter()
         .flat_map(|eq| &eq.steady_state_targets)
-        .map(|target| model.name(target.name).to_string())
+        .map(|target| target.name)
         .collect()
 }
 
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn initial_value_hint_checks_local_visibility_without_copying_equations() {
+    // Asking whether a local shadows a name or appears too late used to
+    // sort all equations and allocate a vector of reads for each one.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [1, 31, 289] {
+        let names = (0..n)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rest = (1..n).map(|i| format!("v{i}=v0;")).collect::<String>();
+        for (body, suffix, hint) in [
+            ("v0=1;", "", true),
+            ("#u=1;v0=u;", "", true),
+            ("v0=u;#u=1;", "", false),
+            ("#u=1;#u=2;v0=u;", "", false),
+            ("#v0=1;v0=1;", "", false),
+            ("v0=1;v0=2;", "", false),
+            ("v0=1;", "initval;v0=0;end;", false),
+            ("v0=1;", "steady_state_model;v0=0;end;", false),
+        ] {
+            let model = crate::parse(&format!("var {names};model;{body}{rest}end;{suffix}"));
+            let owner = Owner::new();
+            let rows = {
+                let _scope = Scope::enter(owner.clone());
+                check_i050(&model)
+            };
+            assert!(
+                rows.iter()
+                    .map(|d| d.code.as_str())
+                    .eq(hint.then_some("I050")),
+                "{n} {body} {suffix}: {rows:?}"
+            );
+            assert!(
+                owner.peak_bytes() <= 4096,
+                "{} bytes for {n} equations, {body} {suffix}",
+                owner.peak_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn steady_state_coverage_copies_only_missing_names() {
+    // Long assigned spellings must not be copied into two temporary sets.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [1, 53, 131] {
+        let measure = |suffix: &str| {
+            let names = (0..n).map(|i| format!("x{i}{suffix}")).collect::<Vec<_>>();
+            let assigned = names
+                .iter()
+                .map(|name| format!("{name}=1;"))
+                .collect::<String>();
+            let model = crate::parse(&format!(
+                "var {} missing;steady_state_model;{assigned}end;",
+                names.join(" ")
+            ));
+            let owner = Owner::new();
+            let rows = {
+                let _scope = Scope::enter(owner.clone());
+                check_w042(&model)
+            };
+            assert!(
+                rows.iter().map(|d| d.code.as_str()).eq(["W042"]),
+                "{rows:?}"
+            );
+            assert!(rows[0].message.contains("'missing'"));
+            owner.peak_bytes()
+        };
+        let ordinary = measure("");
+        let long = measure(&"z".repeat(51));
+        assert!(
+            long <= ordinary + 512,
+            "{n} names grew from {ordinary} to {long} bytes"
+        );
+    }
+}
+
 fn check_i050(model: &Model) -> Vec<Diagnostic> {
-    let static_eqs: Vec<&Equation> = model
-        .equations
-        .iter()
-        .filter(|eq| is_static_eq(eq))
-        .collect();
-    if static_eqs.is_empty() {
+    if !model.steady_state_equations.is_empty()
+        || !model.initval.is_empty()
+        || model.endogenous.is_empty()
+    {
         return Vec::new();
     }
-    if !model_local_gate_empty(model) {
-        return Vec::new();
+    let mut count = 0;
+    let mut definitions = HashMap::new();
+    for eq in &model.equations {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        count += usize::from(is_static_eq(eq));
+        if let Some(name) = model_local_name(model, eq)
+            && definitions.insert(name, eq.span.start).is_some()
+        {
+            return Vec::new();
+        }
     }
-    if !model.steady_state_equations.is_empty() || !model.initval.is_empty() {
-        return Vec::new();
-    }
-    if static_eqs.len() != model.endogenous.len() {
+    if count != model.endogenous.len() || !model_local_gate_empty(model, &definitions) {
         return Vec::new();
     }
     vec![Diagnostic {
@@ -633,77 +803,34 @@ fn check_i050(model: &Model) -> Vec<Diagnostic> {
     }]
 }
 
-fn model_local_gate_empty(model: &Model) -> bool {
-    let declared: HashSet<Name> = model
+fn model_local_gate_empty(model: &Model, definitions: &HashMap<Name, u32>) -> bool {
+    if definitions.is_empty() {
+        return true;
+    }
+    if model
         .endogenous
         .iter()
         .chain(&model.exogenous)
         .chain(&model.parameters)
-        .map(|d| d.name)
-        .collect();
-
-    let mut eqs: Vec<&Equation> = model.equations.iter().collect();
-    eqs.sort_by_key(|eq| (eq.span.start, eq.span.end));
-
-    let mut first_definition: HashMap<Name, u32> = HashMap::new();
-    for eq in &eqs {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let Some(name) = model_local_name(model, eq) else {
-            continue;
-        };
-        if first_definition.contains_key(&name) {
-            return false;
-        }
-        first_definition.insert(name, eq.span.start);
-        if declared.contains(&name) {
-            return false;
-        }
+        .any(|d| definitions.contains_key(&d.name))
+    {
+        return false;
     }
 
-    let mut visible_locals = HashSet::new();
-    let mut seen_early = HashSet::new();
-    for eq in &eqs {
+    // Each name has a single definition. The previous source-order walk
+    // rejected exactly the reads with a strictly smaller written start.
+    // Equal spans, including repeated macro locations, are not early reads.
+    for eq in &model.equations {
         if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let local = model_local_name(model, eq);
-        for r in model.ident_refs(eq) {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            if local == Some(r.name) {
-                continue;
-            }
-            let Some(&def_start) = first_definition.get(&r.name) else {
-                continue;
-            };
-            if visible_locals.contains(&r.name)
-                || declared.contains(&r.name)
-                || seen_early.contains(&r.name)
-            {
-                continue;
-            }
-            if eq.span.start >= def_start {
-                continue;
-            }
-            seen_early.insert(r.name);
             return false;
         }
-        if let Some(n) = local {
-            visible_locals.insert(n);
-        }
-    }
-
-    for eq in &model.steady_state_equations {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let Some(name) = model_local_name(model, eq) else {
-            continue;
-        };
-        if declared.contains(&name) {
+        let mut early = false;
+        model.visit_ident_refs(eq, &mut |read| {
+            early |= definitions
+                .get(&read.name)
+                .is_some_and(|start| eq.span.start < *start);
+        });
+        if early {
             return false;
         }
     }

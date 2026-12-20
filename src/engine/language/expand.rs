@@ -3,14 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool};
 
-use crate::engine::analysis::equations::equations;
-use crate::engine::language::lexer::{Token, tokenize};
+use crate::engine::analysis::equations::is_counted;
+use crate::engine::language::lexer::{Token, TokenKind, tokenize};
 #[cfg(test)]
 use crate::engine::language::macro_expand::expand_macros_traced_with_lines_and_evaluations_budget;
 use crate::engine::language::macro_expand::{FrameRec, MacroMessage, MacroReplay, TokenTrace};
 #[cfg(test)]
 use crate::engine::language::parser::parse_expanded_controlled;
-use crate::engine::language::parser::{join_lexemes_recorded, normalize_newlines};
+use crate::engine::language::parser::{join_lexemes_recorded, normalized_source};
 use crate::engine::language::span::Span;
 use crate::engine::workspace::model_map::{
     EquationOccurrence, SourceFrame, SourceOccurrence, WrittenModelMap, WrittenSegment,
@@ -213,15 +213,54 @@ pub(crate) fn splice_evaluations_configured(
 }
 
 pub fn expand_report(text: &str) -> ExpandReport {
-    let source = normalize_newlines(text);
-    let map = vec![SpliceSegment {
-        spliced: Span::new(0, source.len()),
+    expand_report_from_spliced(text, &standalone_segments(text), None)
+}
+
+fn standalone_segments(text: &str) -> [SpliceSegment; 1] {
+    // Normalization replaces a lone CR with one LF, preserving byte offsets.
+    let span = Span::new(0, text.len());
+    [SpliceSegment {
+        spliced: span,
         file: None,
-        origin: Span::new(0, source.len()),
+        origin: span,
         line: 1,
         evaluation: None,
-    }];
-    expand_report_from_spliced(&source, &map, None)
+    }]
+}
+
+/// Standalone callers that need both views have one segment at line one,
+/// no supplied definitions or include replay and the default work limit.
+/// The renderer charges a completed trace and verifies the parser stream
+/// exactly as it does for a checked workspace report.
+pub(crate) fn parse_and_expand(
+    text: &str,
+) -> (crate::engine::language::model::Model, ExpandReport) {
+    use crate::engine::language::parser::{ParseReuse, parse_configured_capturing};
+    let mut trace = None;
+    let model = parse_configured_capturing(
+        text,
+        &[],
+        &[],
+        &mut crate::engine::language::macro_expr::MacroBudget::new(),
+        None,
+        ParseReuse::default(),
+        Some(&mut trace),
+    )
+    .into_editable();
+    let report = expand_report_from_spliced_configured(
+        text,
+        &standalone_segments(text),
+        None,
+        None,
+        Default::default(),
+        Some(&model),
+        None,
+        model.macro_source.clone(),
+        trace,
+        MapRequest::Full,
+    )
+    .expect("uncontrolled expansion");
+    (model, report)
 }
 
 /// Normalize an already emitted fatal prefix without running macro processing.
@@ -234,7 +273,7 @@ pub(crate) fn compact_emitted_prefix(prefix: &str) -> String {
             copied: true,
             frames: Vec::new(),
         }],
-        comment_checkpoints: Vec::new(),
+        comment_checkpoints: Default::default(),
     });
     let mut tokens = tokenize(prefix);
     for token in &mut tokens {
@@ -255,18 +294,18 @@ pub(crate) fn compact_emitted_prefix(prefix: &str) -> String {
     join_lexemes_recorded(prefix, &tokens, |_, _| {})
 }
 
-pub(crate) enum NavigationSource {
+pub(crate) enum NavigationSource<'a> {
     Unavailable,
     Mapped {
-        text: String,
-        segments: Vec<SpliceSegment>,
+        text: &'a str,
+        segments: &'a [SpliceSegment],
     },
 }
 
 pub(crate) fn expand_report_from_spliced(
     spliced: &str,
     map: &[SpliceSegment],
-    written_navigation: Option<&NavigationSource>,
+    written_navigation: Option<&NavigationSource<'_>>,
 ) -> ExpandReport {
     expand_report_from_spliced_controlled(
         spliced,
@@ -281,7 +320,7 @@ pub(crate) fn expand_report_from_spliced(
 pub(crate) fn expand_report_from_spliced_controlled(
     spliced: &str,
     map: &[SpliceSegment],
-    written_navigation: Option<&NavigationSource>,
+    written_navigation: Option<&NavigationSource<'_>>,
     cancellation: Option<Arc<AtomicBool>>,
     work_limit: crate::engine::macro_work::MacroWorkLimit,
 ) -> Result<ExpandReport, crate::engine::control::Cancelled> {
@@ -300,7 +339,7 @@ pub(crate) fn expand_report_from_spliced_controlled(
 pub(crate) fn expand_report_from_spliced_model_controlled(
     spliced: &str,
     map: &[SpliceSegment],
-    written_navigation: Option<&NavigationSource>,
+    written_navigation: Option<&NavigationSource<'_>>,
     cancellation: Option<Arc<AtomicBool>>,
     work_limit: crate::engine::macro_work::MacroWorkLimit,
     parsed_model: Option<&crate::engine::language::model::Model>,
@@ -315,6 +354,7 @@ pub(crate) fn expand_report_from_spliced_model_controlled(
         None,
         None,
         None,
+        MapRequest::Full,
     )
 }
 
@@ -323,13 +363,14 @@ pub(crate) fn expand_report_from_spliced_model_controlled(
 pub(crate) fn expand_report_from_spliced_configured(
     spliced: &str,
     map: &[SpliceSegment],
-    written_navigation: Option<&NavigationSource>,
+    written_navigation: Option<&NavigationSource<'_>>,
     cancellation: Option<Arc<AtomicBool>>,
     work_limit: crate::engine::macro_work::MacroWorkLimit,
     parsed_model: Option<&crate::engine::language::model::Model>,
     inputs: Option<Arc<crate::engine::analysis_configuration::MacroExecutionInputs>>,
     cached: Option<Arc<crate::engine::language::macro_source::MacroSource>>,
     trace: Option<crate::engine::language::macro_expand::CompletedMacroTrace>,
+    request: MapRequest<'_>,
 ) -> Result<ExpandReport, crate::engine::control::Cancelled> {
     crate::engine::control::run(cancellation.clone(), || {
         expand_spliced(
@@ -342,6 +383,7 @@ pub(crate) fn expand_report_from_spliced_configured(
             inputs,
             cached,
             trace,
+            request,
         )
     })
 }
@@ -350,15 +392,22 @@ pub(crate) fn expand_report_from_spliced_configured(
 fn expand_spliced(
     spliced: &str,
     map: &[SpliceSegment],
-    written_navigation: Option<&NavigationSource>,
+    written_navigation: Option<&NavigationSource<'_>>,
     cancellation: Option<Arc<AtomicBool>>,
     work_limit: crate::engine::macro_work::MacroWorkLimit,
     parsed_model: Option<&crate::engine::language::model::Model>,
     inputs: Option<Arc<crate::engine::analysis_configuration::MacroExecutionInputs>>,
     cached: Option<Arc<crate::engine::language::macro_source::MacroSource>>,
     trace: Option<crate::engine::language::macro_expand::CompletedMacroTrace>,
+    request: MapRequest<'_>,
 ) -> ExpandReport {
-    let source = normalize_newlines(spliced);
+    debug_assert!(
+        map.windows(2)
+            .all(|pair| pair[0].spliced.end <= pair[1].spliced.start)
+    );
+    #[cfg(test)]
+    PREVIEW_BUILDS.update(|n| n + 1);
+    let source = normalized_source(spliced);
     let retain_overrides = inputs
         .as_ref()
         .is_some_and(|inputs| inputs.analysis.selection.preview);
@@ -369,7 +418,6 @@ fn expand_spliced(
     let (tokens, traces, arena, incomplete, macro_navigation_complete, messages, discarded) = trace
         .and_then(|trace| trace.replay(&mut expansion_budget))
         .unwrap_or_else(|| {
-            let raw = tokenize(&source);
             let line_segments: Vec<(Span, u32)> = map
                 .iter()
                 .filter(|segment| !segment.spliced.is_empty())
@@ -378,7 +426,6 @@ fn expand_spliced(
             let evaluations = splice_evaluations_configured(map, retain_overrides);
             crate::engine::language::macro_expand::expand_macros_traced_configured(
                 &source,
-                raw,
                 &line_segments,
                 &evaluations,
                 &mut expansion_budget,
@@ -390,22 +437,39 @@ fn expand_spliced(
         return ExpandReport::default();
     }
     let macro_messages = locate_macro_messages(map, messages);
-    debug_assert_eq!(tokens.len(), traces.len());
-    let reusable = parsed_model.filter(|model| {
-        !incomplete
-            && macro_navigation_complete
-            && same_completed_parser_input(model, &source, &tokens, work_limit)
-    });
-    let owned_parse = reusable.is_none().then(|| {
-        let (mut model, mut ranges) =
-            crate::engine::language::parser::parse_expanded_context_controlled(
-                &source,
-                tokens.clone(),
-                cancellation.clone(),
-                work_limit,
-                inputs.clone(),
-                (!discarded.is_empty()).then(|| Arc::from(discarded)),
-            );
+    debug_assert!(tokens.len() == traces.len() || (arena.is_empty() && traces.is_empty()));
+    use crate::engine::workspace::model_map::{SourceParse, source_parse};
+    let reusable = parsed_model
+        .filter(|model| {
+            !incomplete
+                && macro_navigation_complete
+                && same_completed_parser_input(model, &source, &tokens, work_limit)
+        })
+        .and_then(|model| match source_parse(model) {
+            SourceParse::Complete => Some((model, true)),
+            // Keep refused rows partial. A configured invocation can have
+            // distinct selection or callback inputs, so retain its fallback.
+            SourceParse::Refused
+                if inputs.is_none()
+                    && model.analysis_context.is_none()
+                    && model.invocation_analysis.is_none() =>
+            {
+                Some((model, false))
+            }
+            _ => None,
+        });
+    let owned_parse;
+    let (model, parsed_complete) = if let Some(pair) = reusable {
+        pair
+    } else {
+        let mut model = crate::engine::language::parser::parse_expanded_context_controlled(
+            &source,
+            tokens.as_ref().clone(),
+            cancellation.clone(),
+            work_limit,
+            inputs.clone(),
+            (!discarded.is_empty()).then(|| Arc::from(discarded)),
+        );
         // This is the existing fallback for a different parser stream. Its
         // model facts cannot reuse the original input's selection proof.
         if !incomplete
@@ -424,47 +488,19 @@ fn expand_spliced(
                 selection,
                 &mut expansion_budget,
             );
-            ranges.aggregate = model
-                .equations
-                .iter()
-                .map(|equation| equation.active_tokens.clone())
-                .collect();
         }
-        (model, ranges)
-    });
-    let reused_ranges;
-    let (model, ranges) = if let Some((model, ranges)) = &owned_parse {
-        (model, ranges)
-    } else {
-        let model = reusable.expect("verified parser input");
-        // Each reader stores this exact range on its equation. Surgery keeps
-        // the equation and range vectors with the same removal predicate.
-        reused_ranges = crate::engine::language::parser::EquationTokenRanges {
-            aggregate: model
-                .equations
-                .iter()
-                .map(|eq| eq.active_tokens.clone())
-                .collect(),
-            heterogeneous: model
-                .heterogeneous_models
-                .iter()
-                .map(|block| {
-                    block
-                        .equations
-                        .iter()
-                        .map(|eq| eq.active_tokens.clone())
-                        .collect()
-                })
-                .collect(),
-            original_tokens: model.expanded_token_origins.clone(),
-        };
-        (model, &reused_ranges)
+        if crate::engine::control::cancelled() {
+            return ExpandReport::default();
+        }
+        owned_parse = model;
+        let complete =
+            !incomplete && crate::engine::workspace::model_map::parser_complete(&owned_parse);
+        (&owned_parse, complete)
     };
     if crate::engine::control::cancelled() {
         return ExpandReport::default();
     }
-    let map_complete = (reusable.is_some()
-        || (!incomplete && crate::engine::workspace::model_map::parser_complete(model)))
+    let map_complete = parsed_complete
         && parsed_model.is_none_or(|model| {
             model
                 .invocation_analysis
@@ -472,16 +508,31 @@ fn expand_spliced(
                 .is_none_or(|analysis| analysis.failure.is_none())
         });
     let parsed_tokens = &model.expanded_tokens;
-    let parsed_traces =
-        project_token_traces(parsed_tokens, ranges, &traces, &arena, retain_overrides);
+    let parsed_traces = project_token_traces(model, traces, &arena, retain_overrides);
     let render_tokens = if map_complete {
         parsed_tokens.as_slice()
     } else {
         &tokens
     };
     let mut emitted = vec![None; render_tokens.len()];
+    let mut projection = TokenProjection {
+        tokens: parsed_tokens,
+        map,
+        ordered: 0,
+    };
+    let direct = map_complete && arena.is_empty() && map.len() == 1;
+    let mut edge = map.first().map_or(0, |segment| segment.spliced.start);
     let effective_text = join_lexemes_recorded(&source, render_tokens, |index, span| {
         emitted[index] = Some(span);
+        // A skipped, overlapping or out-of-segment token ends the proof.
+        // With a complete map the renderer sees the exact parser stream.
+        if direct && index == projection.ordered {
+            let raw = parsed_tokens[index].span;
+            if edge <= raw.start && raw.start < raw.end && raw.end <= map[0].spliced.end {
+                edge = raw.end;
+                projection.ordered += 1;
+            }
+        }
     });
     let invocation_unavailable = model
         .invocation_analysis
@@ -495,12 +546,11 @@ fn expand_spliced(
         });
     let mut model_map = build_model_map(
         model,
-        ranges,
-        parsed_tokens,
         &parsed_traces,
         &arena,
-        map,
+        &projection,
         map_complete,
+        request,
     );
     if !incomplete && macro_navigation_complete {
         model_map.native_ranges = map_native_ranges(model, parsed_tokens, map);
@@ -516,12 +566,18 @@ fn expand_spliced(
     // the same expander and parser; each projection is parsed once.
     // Identical text and every source segment imply the same traced tokens and
     // parser proof. A different projection retains its independent check.
-    let identical_navigation = matches!(written_navigation, Some(NavigationSource::Mapped {text,segments}) if text == &source && segments.as_slice() == map);
+    // Both projections normalize lone CR before lexing, without moving any
+    // byte offsets. The raw text can be identical even when it differs from
+    // the normalized parser input.
+    let identical_navigation = matches!(written_navigation,
+        Some(NavigationSource::Mapped { text, segments })
+            if (std::ptr::eq(*segments, map) || *segments == map)
+                && (std::ptr::eq(*text, spliced) || *text == spliced || *text == source));
     let verified = (|| {
         if identical_navigation {
             None
         } else if let Some(NavigationSource::Mapped { text, segments }) = written_navigation {
-            let text = normalize_newlines(text);
+            let text = normalized_source(text);
             let navigation_lines: Vec<(Span, u32)> = segments
                 .iter()
                 .filter(|segment| !segment.spliced.is_empty())
@@ -554,7 +610,6 @@ fn expand_spliced(
                 discarded,
             ) = crate::engine::language::macro_expand::expand_macros_traced_configured(
                 &text,
-                tokenize(&text),
                 &navigation_lines,
                 &navigation_evaluations,
                 &mut navigation_budget,
@@ -564,17 +619,17 @@ fn expand_spliced(
             let matches = !incomplete
                 && macro_navigation_complete
                 && actual.len() == tokens.len()
-                && actual.iter().zip(&tokens).all(|(actual, legacy)| {
+                && actual.iter().zip(tokens.iter()).all(|(actual, legacy)| {
                     actual.kind == legacy.kind && actual.text(&text) == legacy.text(&source)
                 });
             if matches {
                 // Raw terminators and Dynare strings can split or join ordinary
                 // lexer tokens. Compare completed parser streams, then use the
                 // independently parsed projection's exact written positions.
-                let (actual_model, actual_ranges) =
+                let actual_model =
                     crate::engine::language::parser::parse_expanded_context_controlled(
                         &text,
-                        actual,
+                        Arc::unwrap_or_clone(actual),
                         cancellation,
                         work_limit,
                         navigation_inputs,
@@ -590,9 +645,8 @@ fn expand_spliced(
                         },
                     );
                 let actual_traces = project_token_traces(
-                    &actual_model.expanded_tokens,
-                    &actual_ranges,
-                    &actual_traces,
+                    &actual_model,
+                    actual_traces,
                     &actual_arena,
                     retain_overrides,
                 );
@@ -600,7 +654,7 @@ fn expand_spliced(
                     actual_model.expanded_tokens,
                     actual_traces,
                     actual_arena,
-                    segments.as_slice(),
+                    *segments,
                 ))
             } else {
                 None
@@ -635,25 +689,34 @@ fn expand_spliced(
                 let start = spans.iter().flatten().next()?.start;
                 let end = spans.iter().flatten().next_back()?.end;
                 let mut frame_ids = Vec::new();
-                let mut seen_frames = HashSet::new();
-                for trace in &navigation_traces[range.clone()] {
-                    for &id in &trace.frames {
-                        if seen_frames.insert(id) {
-                            frame_ids.push(id);
+                if !navigation_arena.is_empty() {
+                    let mut seen_frames = HashSet::new();
+                    for trace in &navigation_traces[range.clone()] {
+                        for &id in &trace.frames {
+                            if seen_frames.insert(id) {
+                                frame_ids.push(id);
+                            }
                         }
                     }
                 }
                 let mut equation = equation.clone();
-                let anchors = map_token_segments(navigation_map, &navigation_tokens[anchor]);
-                equation.source = SourceOccurrence {
-                    segments: map_token_segments(navigation_map, &navigation_tokens[range]),
-                    anchor: if anchors.len() == 1 {
-                        anchors.into_iter().next()
-                    } else {
-                        None
-                    },
-                    origin_frames: Vec::new(),
-                };
+                // The model map already holds this exact row's segments and
+                // anchor. Only a separately verified projection can differ.
+                // Preview frames below use the complete row, not the anchor.
+                if verified.is_none() {
+                    equation.source.origin_frames.clear();
+                } else {
+                    let anchors = map_token_segments(navigation_map, &navigation_tokens[anchor]);
+                    equation.source = SourceOccurrence {
+                        segments: map_token_segments(navigation_map, &navigation_tokens[range]),
+                        anchor: if anchors.len() == 1 {
+                            anchors.into_iter().next()
+                        } else {
+                            None
+                        },
+                        origin_frames: Vec::new(),
+                    };
+                }
                 Some(PreviewRow {
                     equation,
                     effective_span: Span { start, end },
@@ -699,68 +762,68 @@ fn expand_spliced(
             macro_messages: macro_messages.clone(),
         };
     }
-    debug_assert_eq!(model.equations.len(), ranges.aggregate.len());
-    debug_assert_eq!(model.heterogeneous_models.len(), ranges.heterogeneous.len());
-    let counted = equations(model);
-    let mut pending = Vec::new();
-    let mut counted_i = 0usize;
-    for (eq_index, eq) in model.equations.iter().enumerate() {
-        let range = &ranges.aggregate[eq_index];
-        let origin = origin_for_row(
-            counted_i,
-            &parsed_tokens[range.start..range.end],
-            &parsed_traces[range.start..range.end],
-            &arena,
-            map,
-            retain_overrides,
-        );
-        pending.push((
-            range.start,
-            None,
-            eq_index,
-            !eq.static_tag && !eq.is_local,
-            origin,
-        ));
-        if !eq.static_tag && !eq.is_local {
-            counted_i += 1;
-        }
-    }
-    debug_assert_eq!(counted.len(), counted_i);
-    let mut dimension_indices = HashMap::new();
-    for (block_index, (block, block_ranges)) in model
-        .heterogeneous_models
-        .iter()
-        .zip(ranges.heterogeneous.iter())
-        .enumerate()
-    {
-        debug_assert_eq!(block.equations.len(), block_ranges.len());
-        let scope_index = dimension_indices.entry(block.dimension).or_insert(0usize);
-        for (eq_index, (eq, range)) in block.equations.iter().zip(block_ranges.iter()).enumerate() {
-            let mut origin = origin_for_row(
-                *scope_index,
-                &parsed_tokens[range.start..range.end],
-                &parsed_traces[range.start..range.end],
+    let origin_for_range = |index, range: &std::ops::Range<usize>| {
+        if let Some(WrittenSegment { file, span }) = projection.direct(range) {
+            EquationOrigin {
+                index,
+                scope_index: index,
+                dimension: None,
+                block_index: None,
+                origin_span: span,
+                origin_uri: file,
+                origin_frames: Vec::new(),
+                written_span: span,
+                ambiguous: false,
+                loop_copy: false,
+            }
+        } else {
+            origin_for_row(
+                index,
+                &parsed_tokens[range.clone()],
+                if arena.is_empty() {
+                    &[]
+                } else {
+                    &parsed_traces[range.clone()]
+                },
                 &arena,
                 map,
                 retain_overrides,
-            );
+            )
+        }
+    };
+    let mut pending = Vec::new();
+    let mut counted_i = 0usize;
+    for (eq_index, eq) in model.equations.iter().enumerate() {
+        let range = &eq.active_tokens;
+        let origin = origin_for_range(counted_i, range);
+        pending.push((range.start, None, eq_index, is_counted(eq), origin));
+        if is_counted(eq) {
+            counted_i += 1;
+        }
+    }
+    let mut dimension_indices = HashMap::new();
+    for (block_index, block) in model.heterogeneous_models.iter().enumerate() {
+        let scope_index = dimension_indices.entry(block.dimension).or_insert(0usize);
+        for (eq_index, eq) in block.equations.iter().enumerate() {
+            let range = &eq.active_tokens;
+            let mut origin = origin_for_range(*scope_index, range);
             origin.dimension = Some(model.name(block.dimension).to_string());
             origin.block_index = Some(block_index);
             pending.push((
                 range.start,
                 Some(block_index),
                 eq_index,
-                !eq.static_tag && !eq.is_local,
+                is_counted(eq),
                 origin,
             ));
-            if !eq.static_tag && !eq.is_local {
+            if is_counted(eq) {
                 *scope_index += 1;
             }
         }
     }
     pending.sort_by_key(|(token_start, _, _, _, _)| *token_start);
     let mut origins = Vec::with_capacity(pending.len());
-    let mut aggregate_origins = Vec::with_capacity(counted.len());
+    let mut aggregate_origins = Vec::with_capacity(counted_i);
     let mut heterogeneous_origins = vec![Vec::new(); model.heterogeneous_models.len()];
     let mut aggregate_row_origins = vec![None; model.equations.len()];
     let mut heterogeneous_row_origins = model
@@ -787,7 +850,7 @@ fn expand_spliced(
             aggregate_row_origins[eq_index] = row;
         }
     }
-    debug_assert_eq!(counted.len(), aggregate_origins.len());
+    debug_assert_eq!(counted_i, aggregate_origins.len());
     ExpandReport {
         model_map,
         complete: true,
@@ -806,7 +869,7 @@ fn expand_spliced(
 
 /// Reuse only an unchanged parser stream. Rewritten streams, macro errors and
 /// interrupted parses use the existing parser path.
-fn same_completed_parser_input(
+pub(crate) fn same_completed_parser_input(
     model: &crate::engine::language::model::Model,
     source: &str,
     tokens: &[Token],
@@ -830,13 +893,13 @@ fn same_completed_parser_input(
         .expanded_tokens
         .iter()
         .zip(tokens)
-        .zip(&model.expanded_token_origins)
+        .zip(model.expanded_token_origins.iter())
         .enumerate()
     {
         if index % 256 == 0 && crate::engine::control::cancelled() {
             return false;
         }
-        if *origin != (index..index + 1)
+        if origin != (index..index + 1)
             || old.kind != new.kind
             || old.span != new.span
             || old.lexeme != new.lexeme
@@ -866,7 +929,7 @@ fn same_completed_parser_input(
             _ => return false,
         }
     }
-    crate::engine::workspace::model_map::source_parser_complete(model)
+    true
 }
 
 fn same_emitted_source(
@@ -874,7 +937,6 @@ fn same_emitted_source(
     new: &crate::engine::language::native_line::EmittedSource,
 ) -> bool {
     old.text == new.text
-        && old.comment_checkpoints == new.comment_checkpoints
         && old.origins.len() == new.origins.len()
         && old
             .origins
@@ -893,16 +955,20 @@ fn same_emitted_source(
 /// A joined token has only the macro context shared by all its source tokens.
 /// This cannot turn a string crossing a loop boundary into one loop occurrence.
 fn project_token_traces(
-    tokens: &[Token],
-    ranges: &crate::engine::language::parser::EquationTokenRanges,
-    traces: &[TokenTrace],
+    model: &crate::engine::language::model::Model,
+    traces: Vec<TokenTrace>,
     arena: &[FrameRec],
     retain_overrides: bool,
 ) -> Vec<TokenTrace> {
-    ranges
-        .original_tokens
+    // A parser rewrite cannot introduce a macro frame.
+    if arena.is_empty() {
+        debug_assert!(traces.iter().all(|trace| trace.frames.is_empty()));
+        return Vec::new();
+    }
+    model
+        .expanded_token_origins
         .iter()
-        .zip(tokens)
+        .zip(&model.expanded_tokens)
         .map(|(range, token)| {
             let mut frames = if let Some(emitted) = &token.emitted {
                 emitted.source.common_frames(emitted.span)
@@ -990,23 +1056,183 @@ fn locate_macro_messages(map: &[SpliceSegment], messages: Vec<MacroMessage>) -> 
         .collect()
 }
 
+/// Written spans for this exact parser stream. A nonempty prefix is
+/// certified during rendering only on a single splice with no frames.
+struct TokenProjection<'a> {
+    tokens: &'a [Token],
+    map: &'a [SpliceSegment],
+    ordered: usize,
+}
+
+impl TokenProjection<'_> {
+    fn span(&self, range: &std::ops::Range<usize>) -> Option<Span> {
+        if range.is_empty() || range.end > self.ordered {
+            return None;
+        }
+        let segment = &self.map[0];
+        let span = Span {
+            start: self.tokens[range.start].span.start,
+            end: self.tokens[range.end - 1].span.end,
+        };
+        segment.written_intersection(span)
+    }
+    fn direct(&self, range: &std::ops::Range<usize>) -> Option<WrittenSegment> {
+        Some(WrittenSegment {
+            span: self.span(range)?,
+            file: self.map[0].file.clone(),
+        })
+    }
+    fn segments(&self, range: &std::ops::Range<usize>) -> Vec<WrittenSegment> {
+        if let Some(segment) = self.direct(range) {
+            vec![segment]
+        } else {
+            map_token_segments(self.map, &self.tokens[range.clone()])
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MODEL_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Full expansion callers need the owned map immediately. Inspections
+/// can retain one path and just the proven spans for the non-equation rows.
+pub(crate) enum MapRequest<'a> {
+    Full,
+    Inspect(&'a mut Option<DirectSources>),
+}
+
+#[derive(Debug)]
+pub(crate) struct DirectSources {
+    file: String,
+    statements: Vec<(Option<Span>, Option<Span>)>,
+    declarations: Vec<Option<Span>>,
+    type_events: Vec<(usize, Option<Span>)>,
+    writes: Vec<Option<Span>>,
+}
+
+impl DirectSources {
+    fn capture(model: &crate::Model, projection: &TokenProjection<'_>) -> Option<Self> {
+        // The ordered prefix is established during rendering, only for a
+        // complete single splice without frames. Bound the extra layout
+        // that can coexist with a subsequently requested full report.
+        let tail = &projection.tokens[projection.ordered..];
+        let eof_only = matches!(tail, [t] if t.kind == TokenKind::Eof && t.span.is_empty());
+        if projection.ordered == 0
+            || !(tail.is_empty() || eof_only)
+            || projection.ordered > 65_536
+            || model.source.len() > 256 * 1024
+        {
+            return None;
+        }
+        // A trailing empty EOF contributes no written intersection.
+        let span = |range: &std::ops::Range<usize>| {
+            projection.span(&(range.start..range.end.min(projection.ordered)))
+        };
+        Some(Self {
+            file: projection.map[0].file.clone()?,
+            statements: model
+                .statements
+                .iter()
+                .map(|row| (span(&row.token_range), span(&row.opener_range)))
+                .collect(),
+            declarations: model
+                .written_declarations
+                .iter()
+                .map(|row| span(&row.token_range))
+                .collect(),
+            type_events: model
+                .type_event_occurrences
+                .iter()
+                .map(|(i, range)| (*i, span(range)))
+                .collect(),
+            writes: model
+                .write_targets
+                .iter()
+                .map(|row| span(&row.token_range))
+                .collect(),
+        })
+    }
+
+    fn source(&self, span: Option<Span>, anchor: Option<Span>) -> SourceOccurrence {
+        let segment = |span| WrittenSegment {
+            file: Some(self.file.clone()),
+            span,
+        };
+        SourceOccurrence {
+            segments: span.into_iter().map(segment).collect(),
+            anchor: anchor.map(segment),
+            origin_frames: Vec::new(),
+        }
+    }
+
+    pub(crate) fn statement_count(&self) -> usize {
+        self.statements.len()
+    }
+
+    pub(crate) fn declaration_count(&self) -> usize {
+        self.declarations.len()
+    }
+
+    pub(crate) fn statement(&self, index: usize) -> Option<SourceOccurrence> {
+        self.statements.get(index).map(|&(s, a)| self.source(s, a))
+    }
+
+    pub(crate) fn declaration(&self, index: usize) -> Option<SourceOccurrence> {
+        self.declarations.get(index).map(|&s| self.source(s, s))
+    }
+
+    pub(crate) fn type_event(&self, index: usize) -> Option<SourceOccurrence> {
+        self.type_events
+            .iter()
+            .find(|(id, _)| *id == index)
+            .map(|&(_, s)| self.source(s, s))
+    }
+
+    pub(crate) fn fill(&self, map: &mut WrittenModelMap) {
+        map.statements = self
+            .statements
+            .iter()
+            .map(|&(s, a)| self.source(s, a))
+            .collect();
+        map.declarations = self
+            .declarations
+            .iter()
+            .map(|&s| self.source(s, s))
+            .collect();
+        map.type_events = self
+            .type_events
+            .iter()
+            .map(|&(i, s)| (i, self.source(s, s)))
+            .collect();
+        map.writes = self.writes.iter().map(|&s| self.source(s, s)).collect();
+    }
+}
+
 fn build_model_map(
     model: &crate::engine::language::model::Model,
-    ranges: &crate::engine::language::parser::EquationTokenRanges,
-    tokens: &[Token],
     traces: &[TokenTrace],
     arena: &[FrameRec],
-    map: &[SpliceSegment],
+    projection: &TokenProjection<'_>,
     complete: bool,
+    request: MapRequest<'_>,
 ) -> WrittenModelMap {
+    #[cfg(test)]
+    MODEL_MAP_BUILDS.update(|n| n + 1);
+    let map = projection.map;
     let source = |range: &std::ops::Range<usize>, anchor: &std::ops::Range<usize>| {
-        let frames = traces[anchor.clone()]
-            .iter()
-            .max_by_key(|trace| trace.frames.len())
-            .map(|trace| trace.frames.as_slice())
-            .unwrap_or_default();
+        let frames = if arena.is_empty() {
+            &[][..]
+        } else {
+            traces[anchor.clone()]
+                .iter()
+                .max_by_key(|trace| trace.frames.len())
+                .map(|trace| trace.frames.as_slice())
+                .unwrap_or_default()
+        };
         let mut override_frames = Vec::new();
-        if model.is_analysis_preview() {
+        if !arena.is_empty() && model.is_analysis_preview() {
             for trace in &traces[range.clone()] {
                 for &id in &trace.frames {
                     if arena[id].kind.starts_with("override_")
@@ -1018,14 +1244,25 @@ fn build_model_map(
                 }
             }
         }
-        let anchors = map_token_segments(map, &tokens[anchor.clone()]);
-        SourceOccurrence {
-            segments: map_token_segments(map, &tokens[range.clone()]),
-            anchor: if anchors.len() == 1 {
+        let segments = projection.segments(range);
+        let anchor = if range == anchor {
+            match segments.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            }
+        } else if let Some(one) = projection.direct(anchor) {
+            Some(one)
+        } else {
+            let anchors = projection.segments(anchor);
+            if anchors.len() == 1 {
                 anchors.into_iter().next()
             } else {
                 None
-            },
+            }
+        };
+        SourceOccurrence {
+            segments,
+            anchor,
             origin_frames: frames
                 .iter()
                 .copied()
@@ -1055,7 +1292,8 @@ fn build_model_map(
         .as_ref()
         .is_none_or(|analysis| analysis.failure.is_none());
     let mut number = 0;
-    for (equation, range) in model.equations.iter().zip(&ranges.aggregate) {
+    for equation in &model.equations {
+        let range = &equation.active_tokens;
         if membership_available {
             active.insert(range.start);
         }
@@ -1065,9 +1303,10 @@ fn build_model_map(
         }
     }
     let mut dimension_numbers = HashMap::new();
-    for (block, block_ranges) in model.heterogeneous_models.iter().zip(&ranges.heterogeneous) {
+    for block in &model.heterogeneous_models {
         let number = dimension_numbers.entry(block.dimension).or_insert(0);
-        for (equation, range) in block.equations.iter().zip(block_ranges) {
+        for equation in &block.equations {
+            let range = &equation.active_tokens;
             if membership_available {
                 active.insert(range.start);
             }
@@ -1079,21 +1318,10 @@ fn build_model_map(
     }
     let (statement_objects, statement_children) =
         crate::engine::workspace::model_map::outline_occurrences(model, source);
-    WrittenModelMap {
+    let mut result = WrittenModelMap {
         complete,
-        native_ranges: Vec::new(),
         statement_objects,
         statement_children,
-        statements: model
-            .statements
-            .iter()
-            .map(|statement| source(&statement.token_range, &statement.opener_range))
-            .collect(),
-        declarations: model
-            .written_declarations
-            .iter()
-            .map(|decl| source(&decl.token_range, &decl.token_range))
-            .collect(),
         equations: model
             .written_equations
             .iter()
@@ -1114,17 +1342,35 @@ fn build_model_map(
                 ),
             })
             .collect(),
-        type_events: model
-            .type_event_occurrences
-            .iter()
-            .map(|(index, range)| (*index, source(range, range)))
-            .collect(),
-        writes: model
-            .write_targets
-            .iter()
-            .map(|write| source(&write.token_range, &write.token_range))
-            .collect(),
+        ..WrittenModelMap::default()
+    };
+    if let MapRequest::Inspect(target) = request
+        && let Some(sources) = DirectSources::capture(model, projection)
+    {
+        *target = Some(sources);
+        return result;
     }
+    result.statements = model
+        .statements
+        .iter()
+        .map(|statement| source(&statement.token_range, &statement.opener_range))
+        .collect();
+    result.declarations = model
+        .written_declarations
+        .iter()
+        .map(|decl| source(&decl.token_range, &decl.token_range))
+        .collect();
+    result.type_events = model
+        .type_event_occurrences
+        .iter()
+        .map(|(index, range)| (*index, source(range, range)))
+        .collect();
+    result.writes = model
+        .write_targets
+        .iter()
+        .map(|write| source(&write.token_range, &write.token_range))
+        .collect();
+    result
 }
 
 /// A written byte receives tint only if every emitted copy was native.
@@ -1226,48 +1472,73 @@ fn map_native_ranges(
     result
 }
 
-/// Group tokens by the include segment they actually came from. Clipping makes
-/// cross-file rows safe; one file's range cannot run into another file's bytes.
+#[cfg(test)]
+thread_local! {
+    static OWNED_ORIGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAPPED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEGMENT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PREVIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Splicing appends disjoint ranges in joined order. Empty replay points
+/// never intersect a token. Token order itself can rewind for a macro loop.
+fn intersections(map: &[SpliceSegment], span: Span) -> impl Iterator<Item = (usize, Span)> + '_ {
+    let first = map.partition_point(|s| s.spliced.end <= span.start);
+    map[first..]
+        .iter()
+        .enumerate()
+        .take_while(move |(_, s)| s.spliced.start < span.end)
+        .filter_map(move |(offset, segment)| {
+            #[cfg(test)]
+            SEGMENT_VISITS.update(|n| n + 1);
+            Some((first + offset, segment.written_intersection(span)?))
+        })
+}
+
+/// Group by segment, not file. Repeated inclusions of one file have
+/// independent origins, and a token crossing a boundary must be clipped.
 fn map_token_segments(map: &[SpliceSegment], tokens: &[Token]) -> Vec<WrittenSegment> {
-    let mut grouped: Vec<(usize, WrittenSegment)> = Vec::new();
+    #[cfg(test)]
+    MAPPED_TOKENS.update(|n| n + tokens.len());
+    let cover = |a: Span, b: Span| Span {
+        start: a.start.min(b.start),
+        end: a.end.max(b.end),
+    };
+    if let [segment] = map {
+        return tokens
+            .iter()
+            .filter_map(|token| segment.written_intersection(token.span))
+            .reduce(cover)
+            .map(|span| WrittenSegment {
+                file: segment.file.clone(),
+                span,
+            })
+            .into_iter()
+            .collect();
+    }
+    let mut grouped = std::collections::BTreeMap::new();
     for token in tokens {
-        for (index, segment) in map.iter().enumerate() {
-            let start = token.span.start.max(segment.spliced.start);
-            let end = token.span.end.min(segment.spliced.end);
-            if start >= end {
-                continue;
-            }
-            let span = Span {
-                start: segment.origin.start + start - segment.spliced.start,
-                end: segment.origin.start + end - segment.spliced.start,
-            };
-            if let Some((_, existing)) = grouped.iter_mut().find(|(id, _)| *id == index) {
-                existing.span.start = existing.span.start.min(span.start);
-                existing.span.end = existing.span.end.max(span.end);
-            } else {
-                grouped.push((
-                    index,
-                    WrittenSegment {
-                        file: segment.file.clone(),
-                        span,
-                    },
-                ));
-            }
+        for (index, span) in intersections(map, token.span) {
+            grouped
+                .entry(index)
+                .and_modify(|current| *current = cover(*current, span))
+                .or_insert(span);
         }
     }
-    grouped.sort_by_key(|(index, _)| *index);
-    grouped.into_iter().map(|(_, segment)| segment).collect()
+    grouped
+        .into_iter()
+        .map(|(index, span)| WrittenSegment {
+            file: map[index].file.clone(),
+            span,
+        })
+        .collect()
 }
 
 pub(crate) fn map_written_segments(map: &[SpliceSegment], span: Span) -> Vec<WrittenSegment> {
-    map.iter()
-        .filter_map(|segment| {
-            segment
-                .written_intersection(span)
-                .map(|span| WrittenSegment {
-                    file: segment.file.clone(),
-                    span,
-                })
+    intersections(map, span)
+        .map(|(index, span)| WrittenSegment {
+            file: map[index].file.clone(),
+            span,
         })
         .collect()
 }
@@ -1280,22 +1551,23 @@ fn origin_for_row(
     map: &[SpliceSegment],
     retain_overrides: bool,
 ) -> EquationOrigin {
-    debug_assert_eq!(tokens.len(), traces.len());
-    let mapped: Vec<(Option<String>, Span)> =
-        tokens.iter().map(|t| map_span(map, t.span)).collect();
-
-    let mut files: Vec<String> = Vec::new();
+    debug_assert!(tokens.len() == traces.len() || (arena.is_empty() && traces.is_empty()));
+    // Borrow each path from the splice map until the origin has been
+    // selected. Repeated inclusions can share a file but differ in span.
+    #[cfg(test)]
+    MAPPED_TOKENS.update(|n| n + tokens.len());
+    let mapped: Vec<_> = tokens.iter().map(|t| map_span(map, t.span)).collect();
+    let mut first_file = None;
+    let mut multiple = false;
     let mut saw_missing = false;
-    for (file, _) in &mapped {
-        if let Some(f) = file {
-            if !files.iter().any(|e| e == f) {
-                files.push(f.clone());
-            }
+    for &(file, _) in &mapped {
+        if let Some(uri) = file {
+            multiple |= *first_file.get_or_insert(uri) != uri;
         } else {
             saw_missing = true;
         }
     }
-    let ambiguous = files.len() > 1 || (saw_missing && !files.is_empty());
+    let ambiguous = multiple || (saw_missing && first_file.is_some());
 
     let mut best: &[usize] = &[];
     let mut override_frames = Vec::new();
@@ -1320,16 +1592,14 @@ fn origin_for_row(
         }
     }
 
-    let origin_uri = if files.len() == 1 {
-        Some(files[0].clone())
-    } else if files.len() > 1 {
+    let origin_uri = if multiple {
         if let Some(&id) = best.last() {
             map_span(map, arena[id].body_span).0
         } else {
-            mapped.first().and_then(|(f, _)| f.clone())
+            mapped.first().and_then(|row| row.0)
         }
     } else {
-        None
+        first_file
     };
 
     let has_shorter = traces.iter().any(|t| if retain_overrides {t.frames.iter().take_while(|&&id|arena[id].kind!="override_definition").count()}else{t.frames.len()} < best.len());
@@ -1361,7 +1631,7 @@ fn origin_for_row(
             );
             OriginFrame {
                 origin_span: span,
-                origin_uri: uri,
+                origin_uri: own_origin(uri),
                 kind: rec.kind.to_string(),
                 variable: origin.variable.clone(),
                 value: origin.value.clone(),
@@ -1369,13 +1639,13 @@ fn origin_for_row(
         })
         .collect();
 
-    let written_span = covering(&mapped, origin_uri.as_deref());
+    let written_span = covering(&mapped, origin_uri);
     let origin_span = match best.last() {
-        None => covering(&mapped, origin_uri.as_deref()),
+        None => written_span,
         Some(&id) => {
             let innermost = &arena[id];
             if innermost.kind == "for" && has_shorter {
-                covering(&mapped, origin_uri.as_deref())
+                written_span
             } else {
                 map_span(map, innermost.body_span).1
             }
@@ -1388,7 +1658,7 @@ fn origin_for_row(
         dimension: None,
         block_index: None,
         origin_span,
-        origin_uri,
+        origin_uri: own_origin(origin_uri),
         origin_frames,
         written_span,
         ambiguous,
@@ -1396,12 +1666,18 @@ fn origin_for_row(
     }
 }
 
-fn covering(mapped: &[(Option<String>, Span)], origin_uri: Option<&str>) -> Span {
+fn own_origin(uri: Option<&str>) -> Option<String> {
+    #[cfg(test)]
+    OWNED_ORIGINS.update(|n| n + usize::from(uri.is_some()));
+    uri.map(str::to_owned)
+}
+
+fn covering(mapped: &[(Option<&str>, Span)], origin_uri: Option<&str>) -> Span {
     let mut start = u32::MAX;
     let mut end = 0u32;
     let mut any = false;
     for (file, span) in mapped {
-        if file.as_deref() != origin_uri {
+        if *file != origin_uri {
             continue;
         }
         any = true;
@@ -1415,7 +1691,7 @@ fn covering(mapped: &[(Option<String>, Span)], origin_uri: Option<&str>) -> Span
     }
 }
 
-fn map_span(map: &[SpliceSegment], span: Span) -> (Option<String>, Span) {
+fn map_span(map: &[SpliceSegment], span: Span) -> (Option<&str>, Span) {
     let Some(seg) = lookup(map, span.start) else {
         return (None, span);
     };
@@ -1425,12 +1701,12 @@ fn map_span(map: &[SpliceSegment], span: Span) -> (Option<String>, Span) {
         start: seg.origin.start + delta,
         end: seg.origin.start + delta + len,
     };
-    (seg.file.clone(), origin)
+    (seg.file.as_deref(), origin)
 }
 
 fn lookup(map: &[SpliceSegment], pos: u32) -> Option<&SpliceSegment> {
-    map.iter()
-        .find(|s| pos >= s.spliced.start && pos < s.spliced.end)
+    map.get(map.partition_point(|s| s.spliced.end <= pos))
+        .filter(|s| pos >= s.spliced.start)
         .or_else(|| map.last().filter(|s| pos == s.spliced.end))
 }
 
@@ -1442,6 +1718,151 @@ mod parser_reuse_tests {
     use crate::engine::language::parser::{PARSE_EXPANDED_BUILDS, parse, parse_with_budget};
     use crate::engine::macro_work::MacroWorkLimit;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn row_origins_keep_include_ambiguity_without_copying_a_path_per_token() {
+        // Missing tokens and two different files are both ambiguous. A
+        // loop still chooses its own body for navigation across files.
+        use crate::engine::language::lexer::TokenKind;
+        for copies in [1, 13, 103] {
+            for (files, plain, wrapped, ambiguous) in [
+                ([None, None, None], None, None, false),
+                (
+                    [Some("a"), Some("a"), Some("a")],
+                    Some("a"),
+                    Some("a"),
+                    false,
+                ),
+                ([None, Some("a"), Some("a")], Some("a"), Some("a"), true),
+                (
+                    [Some("a"), Some("b"), Some("a")],
+                    Some("a"),
+                    Some("b"),
+                    true,
+                ),
+                ([None, Some("b"), Some("a")], None, Some("b"), true),
+            ] {
+                let map: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, file)| SpliceSegment {
+                        spliced: Span::new(2 * i, 2 * i + 2),
+                        origin: Span::new(10 * i, 10 * i + 2),
+                        file: file.map(str::to_string),
+                        line: 1,
+                        evaluation: None,
+                    })
+                    .collect();
+                let tokens: Vec<_> = (0..copies * 3)
+                    .map(|i| Token::new(TokenKind::Ident, Span::new(2 * (i % 3), 2 * (i % 3) + 1)))
+                    .collect();
+                let arena = [FrameRec {
+                    kind: "for",
+                    directive_span: Span::new(0, 1),
+                    body_span: Span::new(2, 4),
+                    variable: Some("i".into()),
+                    value: Some("1".into()),
+                }];
+                for (frames, target) in [(vec![], plain), (vec![0], wrapped)] {
+                    let traces = vec![TokenTrace { frames }; tokens.len()];
+                    OWNED_ORIGINS.set(0);
+                    let row = origin_for_row(0, &tokens, &traces, &arena, &map, false);
+                    assert_eq!(row.ambiguous, ambiguous, "{files:?}");
+                    assert_eq!(row.origin_uri.as_deref(), target, "{files:?}");
+                    let mut used = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| **f == target)
+                        .map(|(i, _)| i * 10);
+                    let first = used.next().unwrap();
+                    let last = used.next_back().unwrap_or(first);
+                    assert_eq!(row.written_span, Span::new(first, last + 1));
+                    assert!(
+                        OWNED_ORIGINS.get() <= 1 + row.origin_frames.len(),
+                        "{} paths for {files:?}",
+                        OWNED_ORIGINS.get()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn range_projection_matches_each_written_include_even_after_token_reordering() {
+        // Evaluation points, gaps, repeated files and macro rewinds must
+        // preserve the old first-hit, clipping and per-segment grouping rules.
+        use crate::engine::language::lexer::TokenKind;
+        for n in [1, 4, 17, 128] {
+            let mut map = Vec::new();
+            let mut tokens = Vec::new();
+            let mut end = 0;
+            for i in 0..n {
+                let start = end + i % 3;
+                end = start + 1 + i % 5;
+                for stop in [start, end] {
+                    map.push(SpliceSegment {
+                        spliced: Span::new(start, stop),
+                        origin: Span::new(10, 10 + stop - start),
+                        file: (i % 4 != 0).then(|| format!("part{}.inc", i % 3)),
+                        line: 1,
+                        evaluation: (stop == start).then(|| "define FLAG=1".into()),
+                    });
+                }
+                tokens.push(Token::new(
+                    TokenKind::Ident,
+                    Span::new(start.saturating_sub(1), end + 1),
+                ));
+            }
+            for pos in 0..=end as u32 + 1 {
+                let expected = map
+                    .iter()
+                    .find(|s| pos >= s.spliced.start && pos < s.spliced.end)
+                    .or_else(|| map.last().filter(|s| pos == s.spliced.end));
+                assert_eq!(lookup(&map, pos), expected);
+                for width in [0, 1, 4, 11] {
+                    let span = Span {
+                        start: pos,
+                        end: pos + width,
+                    };
+                    let expected: Vec<_> = map
+                        .iter()
+                        .filter_map(|s| {
+                            Some(WrittenSegment {
+                                file: s.file.clone(),
+                                span: s.written_intersection(span)?,
+                            })
+                        })
+                        .collect();
+                    assert_eq!(map_written_segments(&map, span), expected);
+                }
+            }
+            tokens.reverse();
+            tokens.extend_from_within(0..n / 2);
+            let expected: Vec<_> = map
+                .iter()
+                .filter_map(|s| {
+                    let span = tokens
+                        .iter()
+                        .filter_map(|t| s.written_intersection(t.span))
+                        .reduce(|a, b| Span {
+                            start: a.start.min(b.start),
+                            end: a.end.max(b.end),
+                        })?;
+                    Some(WrittenSegment {
+                        file: s.file.clone(),
+                        span,
+                    })
+                })
+                .collect();
+            SEGMENT_VISITS.set(0);
+            assert_eq!(map_token_segments(&map, &tokens), expected);
+            assert!(
+                SEGMENT_VISITS.get() <= tokens.len() * 5,
+                "{n} fragments, {} visits",
+                SEGMENT_VISITS.get()
+            );
+        }
+    }
 
     fn segments(source: &str) -> Vec<SpliceSegment> {
         vec![SpliceSegment {
@@ -1474,6 +1895,47 @@ mod parser_reuse_tests {
             "{source}"
         );
         actual
+    }
+
+    #[test]
+    fn a_refused_name_keeps_the_exact_partial_map_without_a_second_parse() {
+        // A typo stops navigation. It does not change the token stream or
+        // justify rerunning a completed parser just to rediscover the refusal.
+        for nl in ["\n", "\r\n", "\r"] {
+            for statement in [
+                "x=oops;",
+                "x=ghost+x(-1); x=missing;",
+                "x=foo; #foo=1;",
+                "@#for i in 1:2\nx=foo@{i};\n@#endfor",
+            ] {
+                let source = format!("var x;\nmodel;\n{statement}\nend;\n").replace('\n', nl);
+                let model = parse(&source);
+                let map = segments(&source);
+                let nav = NavigationSource::Mapped {
+                    text: &source,
+                    segments: &map,
+                };
+                let limit = MacroWorkLimit::default();
+                let expected =
+                    expand_report_from_spliced_controlled(&source, &map, Some(&nav), None, limit)
+                        .unwrap();
+                assert!(expected.complete, "{source:?}");
+                assert!(!expected.model_map.complete, "{source:?}");
+                assert!(!expected.navigation_complete, "{source:?}");
+                PARSE_EXPANDED_BUILDS.set(0);
+                let actual = expand_report_from_spliced_model_controlled(
+                    &source,
+                    &map,
+                    Some(&nav),
+                    None,
+                    limit,
+                    Some(&model),
+                )
+                .unwrap();
+                assert_eq!(actual, expected, "{source:?}");
+                assert_eq!(PARSE_EXPANDED_BUILDS.get(), 0, "{source:?}");
+            }
+        }
     }
 
     #[test]
@@ -1587,7 +2049,7 @@ mod parser_reuse_tests {
         let source = "var y; model; y=y(-1); end;\n";
         let flag = Arc::new(AtomicBool::new(false));
         crate::engine::control::cancel_after(&flag, 0);
-        let (interrupted, _) = parse_expanded_controlled(
+        let interrupted = parse_expanded_controlled(
             source,
             tokenize(source),
             Some(flag.clone()),
@@ -1628,6 +2090,113 @@ mod parser_reuse_tests {
     }
 
     #[test]
+    fn a_single_ordered_source_maps_equation_endpoints_once() {
+        // The renderer already sees every token. Rewalking a long row for
+        // its statement, anchor and active equation must not multiply work.
+        // An empty trailing splice keeps all coordinates but forces the
+        // general path, including on loop copies and syntactic recovery.
+        for shift in [0, 41] {
+            let mut short = None;
+            for count in [1, 9, 67] {
+                let terms = " + rho*y(-1)".repeat(count);
+                for body in [
+                    format!("y=1{terms};"),
+                    format!("@#for j in 1:2\ny=@{{j}}{terms};\n@#endfor"),
+                    format!("y=1{terms}+;"),
+                ] {
+                    let text =
+                        format!("// π\nvar y; parameters rho; rho=0.5;\nmodel;\n{body}\nend;");
+                    let end = text.len();
+                    let segment = SpliceSegment {
+                        spliced: Span::new(0, end),
+                        file: Some("model.mod".into()),
+                        origin: Span::new(shift, shift + end),
+                        line: 1,
+                        evaluation: None,
+                    };
+                    let empty = SpliceSegment {
+                        spliced: Span::new(end, end),
+                        origin: Span::new(shift + end, shift + end),
+                        ..segment.clone()
+                    };
+                    let reference =
+                        expand_report_from_spliced(&text, &[segment.clone(), empty], None);
+                    MAPPED_TOKENS.set(0);
+                    let actual = expand_report_from_spliced(&text, &[segment], None);
+                    assert_eq!(actual, reference, "{shift} {count} {body}");
+                    if body.starts_with("y=1") && !body.ends_with("+;") {
+                        assert!(actual.model_map.complete && actual.navigation_complete);
+                        assert_eq!(actual.origins.len(), 1);
+                        let work = MAPPED_TOKENS.get();
+                        assert_eq!(*short.get_or_insert(work), work, "{shift} {count}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_navigation_keeps_every_origin_without_mapping_the_tokens_again() {
+        // A preview must not map a second copy of the same model. It still
+        // needs each macro instance and the separate written anchor.
+        for count in [1, 3, 19] {
+            for wrap in [false, true] {
+                let body = if wrap {
+                    format!("@#for i in 1:{count}\ny=y(-1)+@{{i}};\n@#endfor\n")
+                } else {
+                    "y=y(-1)+1;\n".repeat(count)
+                };
+                let source = format!("var y;\nmodel;\n{body}end;\n");
+                let mid = source.find("(-1)").unwrap();
+                let map: Vec<_> = [(0, mid), (mid, source.len())]
+                    .into_iter()
+                    .map(|(start, end)| SpliceSegment {
+                        spliced: Span::new(start, end),
+                        origin: Span::new(start, end),
+                        file: Some("root.mod".into()),
+                        line: 1,
+                        evaluation: None,
+                    })
+                    .collect();
+                SEGMENT_VISITS.set(0);
+                let blind =
+                    expand_report_from_spliced(&source, &map, Some(&NavigationSource::Unavailable));
+                let work = SEGMENT_VISITS.get();
+                assert!(!blind.navigation_complete);
+                for navigation in [
+                    None,
+                    Some(NavigationSource::Mapped {
+                        text: &source,
+                        segments: &map,
+                    }),
+                ] {
+                    SEGMENT_VISITS.set(0);
+                    let full = expand_report_from_spliced(&source, &map, navigation.as_ref());
+                    assert!(full.navigation_complete, "{source}");
+                    assert_eq!(full.model_map, blind.model_map);
+                    assert_eq!(full.navigation.len(), count);
+                    assert_eq!(full.origins, blind.origins);
+                    for (row, original) in full.navigation.iter().zip(&full.model_map.equations) {
+                        assert_eq!(row.equation.source.segments, original.source.segments);
+                        assert_eq!(row.equation.source.anchor, original.source.anchor);
+                        assert!(row.equation.source.origin_frames.is_empty());
+                        assert_eq!(!row.macro_frames.is_empty(), wrap);
+                    }
+                    // Loop previews additionally map the loop directive
+                    // and body once per frame, independent of row mapping.
+                    let frame_work: usize = full
+                        .navigation
+                        .iter()
+                        .flat_map(|r| &r.macro_frames)
+                        .map(|f| f.directive_segments.len() + f.body_segments.len())
+                        .sum();
+                    assert_eq!(SEGMENT_VISITS.get(), work + frame_work, "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn report_keeps_the_independent_navigation_parse() {
         // Guards a verified core stream skipping the separate navigation
         // projection when its exact text and written segments differ.
@@ -1636,8 +2205,8 @@ mod parser_reuse_tests {
         let model = parse(source);
         let map = segments(source);
         let written = NavigationSource::Mapped {
-            text: navigation.to_string(),
-            segments: segments(navigation),
+            text: navigation,
+            segments: &segments(navigation),
         };
         let expected = expand_report_from_spliced_controlled(
             source,

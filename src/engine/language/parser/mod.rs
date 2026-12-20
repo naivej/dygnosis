@@ -7,18 +7,18 @@ use std::sync::{Arc, atomic::AtomicBool};
 use crate::engine::language::constructor::{
     ConstructorContext, ConstructorTree, DataTreeScope, NodeId,
 };
-use crate::engine::language::expr::{BinOp, ExprId, ExprKind, UnOp};
+use crate::engine::language::expr::{BinOp, ExprId, ExprKind, ExprTable, UnOp};
 use crate::engine::language::intern::{Interner, Name};
 use crate::engine::language::lexer::{Token, TokenKind, tokenize};
 use crate::engine::language::model::{
-    Assignment, CalibrationRange, ConditionalForecastPath, ConditionalForecastPaths, DataStatement,
-    Decl, DottedHead, DottedKind, DottedStatement, Equation, EstimationStatement, FamilyOption,
-    FamilyValueKind, Init2ShocksBlock, Init2ShocksRow, IrfCalibrationBlock, IrfCalibrationRow,
-    MatchedIrfsBlock, MatchedIrfsRow, MatchedIrfsWeight, MatchedIrfsWeightsBlock, MatchedMoment,
-    Model, MomStatement, MomSyntax, MomentCalibrationBlock, MomentCalibrationRow, MsStatement,
-    ObservationTrendRow, OptimWeight, ParseIssue, ParseIssueKind, ShapeRefuse, ShockGroup,
-    ShockGroupBlock, SvarEquation, SvarIdentification, SvarIdentificationElement,
-    WrittenExpression,
+    Assignment, CalibrationRange, ConditionalForecastPath, ConditionalForecastPaths,
+    ConstructorReceipt, DataStatement, Decl, DottedHead, DottedKind, DottedStatement, Equation,
+    EstimationStatement, FamilyOption, FamilyValueKind, Init2ShocksBlock, Init2ShocksRow,
+    IrfCalibrationBlock, IrfCalibrationRow, MatchedIrfsBlock, MatchedIrfsRow, MatchedIrfsWeight,
+    MatchedIrfsWeightsBlock, MatchedMoment, Model, MomStatement, MomSyntax, MomentCalibrationBlock,
+    MomentCalibrationRow, MsStatement, ObservationTrendRow, OptimWeight, ParseIssue,
+    ParseIssueKind, ShapeRefuse, ShockGroup, ShockGroupBlock, SvarEquation, SvarIdentification,
+    SvarIdentificationElement, WrittenExpression,
 };
 use crate::engine::language::model::{
     ChangeTypeKind, ChangeTypeStmt, CommandSymbol, Complementarity, ComplementarityTriple,
@@ -32,9 +32,9 @@ use crate::engine::language::model::{
     SurgeryKind, SymbolTypeEvent, TrendVar, VarRemovedName,
 };
 use crate::engine::language::model::{
-    FunctionCall, NamedSlot, NamedSlotKind, NamedSlotOwner, SubsampleUse,
+    FunctionCall, NamedSlot, NamedSlotKind, NamedSlotOwner, SubsampleUse, TokenOrigins,
 };
-use crate::engine::language::span::Span;
+use crate::engine::language::span::{Span, SpanCoverage};
 
 mod pac_parser;
 mod resid_parser;
@@ -44,10 +44,16 @@ mod statement_keywords;
 #[cfg(any(test, feature = "mcp-perf"))]
 thread_local! {
     pub(crate) static PARSE_EXPANDED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static TAG_MATCH_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static LOCAL_NAME_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static PARAMETER_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn parse(text: &str) -> Model {
-    parse_with_lines(text, &[])
+    parse_with_lines(text, &[]).into_editable()
 }
 
 pub(crate) fn parse_with_lines(
@@ -101,9 +107,23 @@ pub(crate) fn parse_configured_with_budget(
         evaluations,
         budget,
         context,
-        cached_source,
+        ParseReuse {
+            source: cached_source,
+            previous: None,
+            keep_model_names: false,
+        },
         None,
     )
+}
+
+mod reuse;
+pub(crate) use reuse::ReusableBody;
+
+#[derive(Default)]
+pub(crate) struct ParseReuse {
+    pub source: Option<Arc<crate::engine::language::macro_source::MacroSource>>,
+    pub previous: Option<ReusableBody>,
+    pub keep_model_names: bool,
 }
 
 pub(crate) fn parse_configured_capturing(
@@ -112,7 +132,7 @@ pub(crate) fn parse_configured_capturing(
     evaluations: &[crate::engine::language::macro_expand::MacroReplay],
     budget: &mut crate::engine::language::macro_expr::MacroBudget,
     context: Option<Arc<crate::engine::analysis_configuration::MacroExecutionInputs>>,
-    cached_source: Option<Arc<crate::engine::language::macro_source::MacroSource>>,
+    reuse: ParseReuse,
     capture: Option<&mut Option<crate::engine::language::macro_expand::CompletedMacroTrace>>,
 ) -> Model {
     // Reserve source work before normalization, raw token allocation, or the
@@ -138,7 +158,7 @@ pub(crate) fn parse_configured_capturing(
             ..Model::default()
         };
     }
-    let macro_source = match cached_source {
+    let macro_source = match reuse.source {
         Some(source) => source,
         None => match crate::engine::language::macro_source::MacroSource::build(
             Arc::new(text.to_owned()),
@@ -174,6 +194,15 @@ pub(crate) fn parse_configured_capturing(
         },
     };
     let source = macro_source.normalized.as_str();
+    let previous = reuse
+        .previous
+        .filter(|_| {
+            context.is_none()
+                && line_segments.is_empty()
+                && evaluations.is_empty()
+                && macro_source.is_plain()
+        })
+        .and_then(|previous| previous.recover(&macro_source));
     let (includes, includepaths, macro_directives, macro_interps) =
         collect_include_dirs(source, &macro_source.tokens);
     let (tokens, macro_type_errors, macro_incomplete_span, incomplete_reasons, discarded) =
@@ -186,14 +215,29 @@ pub(crate) fn parse_configured_capturing(
             Some(&macro_source),
             capture,
         );
-    let (mut model, _ranges) = parse_expanded_context_controlled(
-        source,
-        tokens,
-        budget.cancellation(),
-        budget.work_limit(),
-        context,
-        (!discarded.is_empty()).then(|| Arc::from(discarded)),
-    );
+    let mut model = if let Some(mut previous) = previous
+        && macro_type_errors.is_empty()
+        && macro_incomplete_span.is_none()
+        && incomplete_reasons.is_empty()
+        && discarded.is_empty()
+        && ReusableBody::refresh_tokens(&mut previous, &tokens)
+    {
+        previous.source.clear();
+        previous.source.push_str(source);
+        previous
+    } else {
+        parse_execution(
+            source,
+            Arc::unwrap_or_clone(tokens),
+            budget.cancellation(),
+            budget.work_limit(),
+            context,
+            (!discarded.is_empty()).then(|| Arc::from(discarded)),
+            reuse.keep_model_names
+                && macro_type_errors.is_empty()
+                && macro_incomplete_span.is_none(),
+        )
+    };
     model.macro_source = Some(macro_source);
     model.includes = includes;
     model.includepaths = includepaths;
@@ -205,16 +249,8 @@ pub(crate) fn parse_configured_capturing(
     model
 }
 
-pub(crate) struct EquationTokenRanges {
-    pub aggregate: Vec<Range<usize>>,
-    pub heterogeneous: Vec<Vec<Range<usize>>>,
-    /// Each parser token's range in the original expanded stream. Dynare
-    /// string matching can join newline-bounded native lexer tokens.
-    pub(crate) original_tokens: Vec<Range<usize>>,
-}
-
 #[cfg(test)]
-pub(crate) fn parse_expanded(src: &str, tokens: Vec<Token>) -> (Model, EquationTokenRanges) {
+pub(crate) fn parse_expanded(src: &str, tokens: Vec<Token>) -> Model {
     parse_expanded_controlled(src, tokens, None, Default::default())
 }
 
@@ -223,7 +259,7 @@ pub(crate) fn parse_expanded_controlled(
     tokens: Vec<Token>,
     cancellation: Option<Arc<AtomicBool>>,
     macro_work_limit: crate::engine::macro_work::MacroWorkLimit,
-) -> (Model, EquationTokenRanges) {
+) -> Model {
     parse_expanded_context_controlled(src, tokens, cancellation, macro_work_limit, None, None)
 }
 
@@ -234,14 +270,34 @@ pub(crate) fn parse_expanded_context_controlled(
     macro_work_limit: crate::engine::macro_work::MacroWorkLimit,
     context: Option<Arc<crate::engine::analysis_configuration::MacroExecutionInputs>>,
     discarded: Option<Arc<[Span]>>,
-) -> (Model, EquationTokenRanges) {
+) -> Model {
+    parse_execution(
+        src,
+        tokens,
+        cancellation,
+        macro_work_limit,
+        context,
+        discarded,
+        false,
+    )
+}
+
+fn parse_execution(
+    src: &str,
+    tokens: Vec<Token>,
+    cancellation: Option<Arc<AtomicBool>>,
+    macro_work_limit: crate::engine::macro_work::MacroWorkLimit,
+    context: Option<Arc<crate::engine::analysis_configuration::MacroExecutionInputs>>,
+    discarded: Option<Arc<[Span]>>,
+    keep_model_names: bool,
+) -> Model {
     #[cfg(any(test, feature = "mcp-perf"))]
     PARSE_EXPANDED_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let cancellation = cancellation.or_else(crate::engine::control::current);
     let mut p = Parser {
         cancellation,
         src,
-        token_origins: (0..tokens.len()).map(|i| i..i + 1).collect(),
+        token_origins: TokenOrigins::Identity(tokens.len()),
         tokens,
         i: 0,
         intern: Interner::default(),
@@ -252,18 +308,19 @@ pub(crate) fn parse_expanded_context_controlled(
             ..Model::default()
         },
         symbol_roles: HashMap::new(),
+        folded_assignments: 0,
+        known_params: HashMap::new(),
         generated_policy_discount: None,
         constructors: ConstructorTree::default(),
-        constructed: HashMap::new(),
-        constructor_spans: HashMap::new(),
+        constructed: ExprTable::default(),
+        constructor_spans: ExprTable::default(),
         refused_constructors: HashSet::new(),
         constructor_context: DataTreeScope::Dynamic,
         constructor_locals: HashMap::new(),
+        local_mentions: LocalMentions::default(),
         in_constructor_target: false,
         path_context: None,
         path_call_refs: HashMap::new(),
-        eq_token_ranges: Vec::new(),
-        hetero_eq_token_ranges: Vec::new(),
         verbatim_ranges: Vec::new(),
         raw_comment_checkpoints: None,
         native_ranges: Vec::new(),
@@ -278,6 +335,7 @@ pub(crate) fn parse_expanded_context_controlled(
         ungrouped_power_refusals: 0,
         in_native_assignment: false,
         in_steady_state_rhs: false,
+        steady_state_read_refused: false,
         in_dynare_block: false,
         in_epilogue: false,
         model_function_context: false,
@@ -285,6 +343,8 @@ pub(crate) fn parse_expanded_context_controlled(
         in_model_call_args: false,
         implicit_function_names: Vec::new(),
     };
+    p.model.history.local_reads = Some(Vec::new());
+    p.model.history.dimensions = Some(HashMap::new());
     p.parse_file();
     if !p.cancelled() {
         p.record_double_quoted_strings();
@@ -296,10 +356,14 @@ pub(crate) fn parse_expanded_context_controlled(
         .exogenous
         .sort_by_key(|d| (d.span.start, d.span.end));
     if !p.cancelled() {
-        p.record_keyword_typos();
+        let blocks = std::cell::OnceCell::new();
+        p.record_keyword_typos(&blocks);
+        if !p.cancelled() {
+            p.record_missing_assign_semis(&blocks);
+        }
     }
-    if !p.cancelled() {
-        p.record_missing_assign_semis();
+    if keep_model_names && !p.cancelled() {
+        p.keep_model_names();
     }
     p.model.parse_completed = !p.cancelled();
     let Parser {
@@ -307,22 +371,13 @@ pub(crate) fn parse_expanded_context_controlled(
         mut model,
         tokens,
         token_origins,
-        eq_token_ranges,
-        hetero_eq_token_ranges,
         ..
     } = p;
     model.source = src.to_string();
     model.intern = intern;
     model.expanded_tokens = tokens;
-    model.expanded_token_origins = token_origins.clone();
-    (
-        model,
-        EquationTokenRanges {
-            aggregate: eq_token_ranges,
-            heterogeneous: hetero_eq_token_ranges,
-            original_tokens: token_origins,
-        },
-    )
+    model.expanded_token_origins = token_origins;
+    model
 }
 
 struct TopOption {
@@ -369,6 +424,17 @@ struct ParsedTag {
 
 fn parse_int_lexeme(lex: &str) -> Option<i32> {
     lex.parse::<i32>().ok()
+}
+
+/// Built only for change_type. The constructor and surgery logs are
+/// append-only. Declaration lists can shrink between separate commands.
+#[derive(Default)]
+struct TypeChangeInputs {
+    nodes: usize,
+    exits: usize,
+    used: Vec<bool>,
+    listed: Vec<bool>,
+    end: Option<usize>,
 }
 
 fn change_type_kind(lex: &str) -> Option<ChangeTypeKind> {
@@ -742,19 +808,6 @@ const ASSIGN_BLOCK_LIKE: &[&str] = &[
     "log",
 ];
 
-const TERMINAL_COMMANDS: &[&str] = &[
-    "stoch_simul",
-    "estimation",
-    "simul",
-    "perfect_foresight_solver",
-    "ramsey_policy",
-    "discretionary_policy",
-    "osr",
-    "sensitivity",
-    "dynare_sensitivity",
-    "send_endogenous_variables_to_workspace",
-];
-
 pub(crate) const BLOCK_OPENERS: &[&str] = &[
     "model",
     "initval",
@@ -842,6 +895,38 @@ enum ExprStop {
     Semi,
 }
 
+// The written form can differ from the executed RHS even for one number.
+// Stop at the first disqualifying token without collecting the whole RHS.
+fn written_plain_number(text: &str, rhs: &[Token], src: &str) -> bool {
+    // A number already recognized in the executed stream can prove the
+    // written form only when its spelling fills the whole unsigned body.
+    // Comments, expansions and irregular gaps keep the raw lexer below.
+    if let [.., number] = rhs
+        && rhs.len() <= 2
+        && number.kind == TokenKind::Number
+        && number.lexeme.is_none()
+        && number.span.start < number.span.end
+    {
+        let spaces = [' ', '\t', '\n', '\r'];
+        let literal = text.trim_matches(spaces);
+        let unsigned = literal
+            .strip_prefix(['+', '-'])
+            .map_or(literal, |rest| rest.trim_start_matches(spaces));
+        if unsigned == number.text(src) {
+            return true;
+        }
+    }
+    #[cfg(test)]
+    RELEXED_ASSIGNMENTS.update(|n| n + 1);
+    let mut kinds =
+        crate::engine::language::lexer::tokenize_from(text, 0, None).map(|token| token.kind);
+    let number = match kinds.next() {
+        Some(TokenKind::Plus | TokenKind::Minus) => kinds.next(),
+        first => first,
+    };
+    number == Some(TokenKind::Number) && kinds.next() == Some(TokenKind::Eof)
+}
+
 fn arithmetic_gap(mut text: &str) -> bool {
     loop {
         text = text.trim_start();
@@ -862,17 +947,15 @@ fn arithmetic_gap(mut text: &str) -> bool {
 }
 
 pub(crate) fn normalize_newlines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && (i + 1 >= bytes.len() || bytes[i + 1] != b'\n') {
-            out.push('\n');
-            i += 1;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+    normalized_source(text).into_owned()
+}
+
+pub(crate) fn normalized_source(text: &str) -> std::borrow::Cow<'_, str> {
+    // Preserve byte positions. LF and CRLF are already valid parser input.
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for (i, _) in text.match_indices('\r') {
+        if text.as_bytes().get(i + 1) != Some(&b'\n') {
+            out.to_mut().replace_range(i..i + 1, "\n");
         }
     }
     out
@@ -1101,32 +1184,45 @@ fn is_ident_only(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Names reached by written equations, in execution order. Only an implicit
+/// pound declaration asks whether its target was already used. Defer the
+/// walk until then and account for each row at most once, including rows
+/// whose expressions were refused by a constructor.
+#[derive(Default)]
+struct LocalMentions {
+    through: usize,
+    names: HashSet<Name>,
+    pending: Vec<ExprId>,
+}
+
 struct Parser<'a> {
     cancellation: Option<Arc<AtomicBool>>,
     src: &'a str,
     tokens: Vec<Token>,
-    token_origins: Vec<Range<usize>>,
+    token_origins: TokenOrigins,
     i: usize,
     intern: Interner,
     model: Model,
     /// Current symbol roles in effective token order (macro copies reuse source spans).
     symbol_roles: HashMap<Name, EstimatedNameRole>,
+    /// Values in assignment order at the last row that asked for them.
+    folded_assignments: usize,
+    known_params: HashMap<Name, f64>,
     /// A policy-created parameter is known to later expressions, without a written declaration.
     generated_policy_discount: Option<Name>,
     /// Incremental Parse evidence, separate from Check's final collection tree.
     constructors: ConstructorTree,
-    constructed: HashMap<ExprId, NodeId>,
+    constructed: ExprTable<NodeId>,
     /// Completed written grouping for refusal ranges; the public AST stays intact.
-    constructor_spans: HashMap<ExprId, Span>,
+    constructor_spans: ExprTable<Span>,
     refused_constructors: HashSet<ExprId>,
     constructor_context: DataTreeScope,
     constructor_locals: HashMap<(DataTreeScope, Name), NodeId>,
+    local_mentions: LocalMentions,
     /// A pound binding target stays in the written AST, but is not a DataTree read.
     in_constructor_target: bool,
     path_context: Option<shock_parser::PathExpressionContext>,
     path_call_refs: HashMap<ExprId, crate::engine::language::model::PathReference>,
-    eq_token_ranges: Vec<Range<usize>>,
-    hetero_eq_token_ranges: Vec<Vec<Range<usize>>>,
     /// Token ranges of `verbatim; ? end;` bodies, whose text 7.1 passes through raw.
     verbatim_ranges: Vec<Range<usize>>,
     /// Standalone display proof has no emitted-source cache.
@@ -1154,6 +1250,7 @@ struct Parser<'a> {
     in_native_assignment: bool,
     /// Ordinary expression grammar while reading a steady-state assignment RHS.
     in_steady_state_rhs: bool,
+    steady_state_read_refused: bool,
     /// Dynare's reserved block tokens also apply to the opener's options.
     in_dynare_block: bool,
     in_epilogue: bool,
@@ -1187,13 +1284,47 @@ impl Parser<'_> {
         });
     }
 
+    // With no refusals, local bindings, or separate Check roots, Parse
+    // and Check use the very same constructor nodes. Keep the surviving
+    // names, never the constructor graph. A direct parameter assignment
+    // cannot change them because Check does not substitute its value.
+    fn keep_model_names(&mut self) {
+        let model = &self.model;
+        if model.equations.is_empty()
+            || model.analysis_context.is_some()
+            || !model.parse_issues.is_empty()
+            || !model.shape_refuses.is_empty()
+            || !self.refused_constructors.is_empty()
+            || !self.constructor_locals.is_empty()
+            || self.constructed.len() != model.exprs.len()
+            || !model.heterogeneous_models.is_empty()
+            || !model.model_local_variables.is_empty()
+            || !model.steady_state_equations.is_empty()
+            || !model.semi_structural_commands.is_empty()
+            || !model.pac_target_info.is_empty()
+        {
+            return;
+        }
+        self.model.history.model_names = self
+            .constructors
+            .surviving_names(
+                model.usage_roots(),
+                &self.constructed,
+                &HashMap::new(),
+                || if self.cancelled() { Err(()) } else { Ok(()) },
+            )
+            .ok();
+    }
+
     fn cancelled(&self) -> bool {
         crate::engine::control::flag_cancelled(self.cancellation.as_deref())
     }
     fn record_shape_refusal(&mut self, mut refuse: ShapeRefuse) {
         if refuse.parse_order.is_none() {
-            refuse.parse_order =
-                Some(self.token_origins[self.i.min(self.token_origins.len() - 1)].start);
+            refuse.parse_order = Some(
+                self.token_origins
+                    .order(self.i.min(self.token_origins.len() - 1)),
+            );
         }
         self.model.shape_refuses.push(refuse);
     }
@@ -1209,7 +1340,7 @@ impl Parser<'_> {
                 .type_event_occurrences
                 .push((self.model.symbol_type_events.len(), self.i - 1..self.i));
         }
-        self.model.symbol_type_events.push(SymbolTypeEvent {
+        self.model.push_symbol_event(SymbolTypeEvent {
             name,
             span,
             kind,
@@ -1219,9 +1350,12 @@ impl Parser<'_> {
 
     fn retain_last_symbol_occurrence(&mut self, token: usize) {
         let index = self.model.symbol_type_events.len() - 1;
-        self.model
-            .type_event_occurrences
-            .retain(|(event, _)| *event != index);
+        // Occurrences are appended with their events. Only the last event
+        // can have an implicit occurrence to replace.
+        let occurrences = &mut self.model.type_event_occurrences;
+        while occurrences.last().is_some_and(|(event, _)| *event == index) {
+            occurrences.pop();
+        }
         self.model
             .type_event_occurrences
             .push((index, token..token + 1));
@@ -1237,7 +1371,7 @@ impl Parser<'_> {
         self.model
             .type_event_callback_orders
             .insert(self.model.symbol_type_events.len(), self.i);
-        self.model.symbol_type_events.push(SymbolTypeEvent {
+        self.model.push_symbol_event(SymbolTypeEvent {
             name,
             span,
             kind,
@@ -1272,6 +1406,7 @@ impl Parser<'_> {
     }
 
     fn parse_file(&mut self) {
+        let mut type_changes = TypeChangeInputs::default();
         loop {
             if self.cancelled() {
                 break;
@@ -1282,12 +1417,15 @@ impl Parser<'_> {
             if self.at(TokenKind::Eof) {
                 break;
             }
-            let native_assignment = self.at(TokenKind::Ident)
-                && self.kind_at(1) == Some(TokenKind::Eq)
-                && self
-                    .intern
+            let assignment = self.looks_like_assignment_start();
+            let declared_assignment = if assignment {
+                self.intern
                     .lookup(self.tokens[self.i].text(self.src))
-                    .is_none_or(|name| self.assignment_head_is_native(name));
+                    .filter(|&name| !self.assignment_head_is_native(name))
+            } else {
+                None
+            };
+            let native_assignment = assignment && declared_assignment.is_none();
             let resid_limit = (self.at_ident_ci("resid") && self.at_statement_boundary())
                 .then(|| self.resid_syntax_limit());
             if !native_assignment && self.refuse_active_row_with_limit(false, false, resid_limit) {
@@ -1306,6 +1444,18 @@ impl Parser<'_> {
             let shapes_before = self.model.shape_refuses.len();
             let identifications_before = self.model.svar_identifications.len();
             let paths_before = self.model.conditional_forecast_paths.len();
+            // Classify the executed spelling once. Keep the original token
+            // for case-sensitive name lookup and all statement readers.
+            let written = if self.at(TokenKind::Ident) {
+                self.tokens[from].text(self.src)
+            } else {
+                ""
+            };
+            let folded = written
+                .bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| written.to_ascii_lowercase());
+            let head = folded.as_deref().unwrap_or(written);
             self.model_expression_command = [
                 "model",
                 "model_replace",
@@ -1323,25 +1473,29 @@ impl Parser<'_> {
             ]
             .iter()
             .copied()
-            .find(|word| self.at_ident_ci(word))
+            .find(|word| *word == head)
             .unwrap_or("");
             self.model_function_context = !self.model_expression_command.is_empty();
-            self.in_dynare_block = BLOCK_OPENERS.iter().any(|word| self.at_ident_ci(word))
-                || [
-                    "mshocks",
-                    "estimated_params",
-                    "model_replace",
-                    "svar_identification",
-                    "conditional_forecast_paths",
-                ]
-                .iter()
-                .any(|word| self.at_ident_ci(word));
+            #[cfg(test)]
+            STATEMENT_BLOCK_TESTS.update(|n| n + 1);
+            let block = BLOCK_OPENERS.contains(&head);
+            self.in_dynare_block = block
+                || matches!(
+                    head,
+                    "mshocks"
+                        | "estimated_params"
+                        | "model_replace"
+                        | "svar_identification"
+                        | "conditional_forecast_paths"
+                );
             // `model = 0.2;` and `steady = 0.9;` are not assignments and not
             // blocks. The `<INITIAL>` rule returns the keyword, and the grammar
             // wants `;` or `(`.
-            if self.at_ident_ci("resid") && self.at_statement_boundary() {
+            if head == "resid" && self.at_statement_boundary() {
                 recognized = self.parse_resid();
-            } else if self.at_keyword_followed_by_eq() {
+            } else if self.peek_kind(1) == Some(TokenKind::Eq)
+                && (block || INITIAL_COMMANDS.contains(&head))
+            {
                 self.record_issue(ParseIssue {
                     kind: ParseIssueKind::UnexpectedEqual,
                     span: self.tokens[self.i + 1].span,
@@ -1353,157 +1507,158 @@ impl Parser<'_> {
                 self.record_statement(from, None, None);
                 self.advance_initial_source_cursor();
                 continue;
-            } else if self.at_ident_ci("var") {
+            } else if head == "var" {
                 let decls = self.parse_declaration("var");
                 self.record_decl_roles(&decls, EstimatedNameRole::Endogenous);
                 self.model.endogenous.extend(decls);
-            } else if self.at_ident_ci("varexo_det") {
+            } else if head == "varexo_det" {
                 let decls = self.parse_declaration("varexo_det");
                 self.record_decl_roles(&decls, EstimatedNameRole::Other);
                 self.model.deterministic_exogenous.extend(decls);
-            } else if self.at_ident_ci("varexo") {
+            } else if head == "varexo" {
                 let decls = self.parse_declaration("varexo");
                 self.record_decl_roles(&decls, EstimatedNameRole::Exogenous);
                 self.model.exogenous.extend(decls);
-            } else if self.at_ident_ci("parameters") {
+            } else if head == "parameters" {
                 let decls = self.parse_declaration("parameters");
                 self.record_decl_roles(&decls, EstimatedNameRole::Parameter);
                 self.model.parameters.extend(decls);
-            } else if self.at_ident_ci("model_local_variable") {
+            } else if head == "model_local_variable" {
                 let decls = self.parse_model_local_declaration();
                 self.record_decl_roles(&decls, EstimatedNameRole::Other);
                 self.model.model_local_variables.extend(decls);
-            } else if self.at_ident_ci("predetermined_variables") {
+            } else if head == "predetermined_variables" {
                 let decls = self.parse_declaration("predetermined_variables");
                 self.model.predetermined.extend(decls);
-            } else if self.at_ident_ci("model") {
+            } else if head == "model" {
                 self.in_model = true;
                 self.parse_model_block();
                 self.in_model = false;
-            } else if let Some(kind) = self.at_semi_structural_command() {
+            } else if let Some(kind) = Self::semi_structural_command(head) {
                 self.parse_semi_structural_command(kind);
-            } else if self.at_ident_ci("pac_target_info") {
+            } else if head == "pac_target_info" {
                 self.parse_pac_target_info_block();
-            } else if self.at_ident_ci("deterministic_trends") {
+            } else if head == "deterministic_trends" {
                 self.parse_deterministic_trends_block();
-            } else if self.at_ident_ci("steady_state_model") {
+            } else if head == "steady_state_model" {
                 self.parse_ss_block();
-            } else if self.at_ident_ci("initval") {
+            } else if head == "initval" {
                 self.parse_initval_block();
-            } else if self.at_ident_ci("endval") {
+            } else if head == "endval" {
                 self.parse_endval_block();
-            } else if self.at_ident_ci("histval") {
+            } else if head == "histval" {
                 self.parse_histval_block();
-            } else if self.at_ident_ci("shocks") || self.at_ident_ci("mshocks") {
+            } else if head == "shocks" || head == "mshocks" {
                 self.parse_shocks_block(true);
-            } else if self.at_ident_ci("heteroskedastic_shocks") {
+            } else if head == "heteroskedastic_shocks" {
                 self.parse_shocks_block(false);
-            } else if self.at_ident_ci("shock_paths") {
+            } else if head == "shock_paths" {
                 self.parse_path_block(false);
-            } else if self.at_ident_ci("perfect_foresight_controlled_paths") {
+            } else if head == "perfect_foresight_controlled_paths" {
                 self.parse_path_block(true);
-            } else if self.at_ident_ci("database") && self.at_statement_boundary() {
+            } else if head == "database" && self.at_statement_boundary() {
                 self.parse_database_statement();
-            } else if self.at_ident_ci("set_time") && self.at_statement_boundary() {
+            } else if head == "set_time" && self.at_statement_boundary() {
                 self.parse_set_time_statement();
-            } else if self.at_ident_ci("occbin_constraints") {
+            } else if head == "occbin_constraints" {
                 self.parse_occbin_constraints_block();
-            } else if self.at_ident_ci("varobs") {
+            } else if head == "varobs" {
                 self.parse_varobs();
-            } else if self.at_ident_ci("varexobs") {
+            } else if head == "varexobs" {
                 self.parse_varexobs();
-            } else if self.at_ident_ci("estimated_params_init") {
+            } else if head == "estimated_params_init" {
                 self.parse_estimated_params_init_block();
-            } else if self.at_ident_ci("estimated_params_bounds") {
+            } else if head == "estimated_params_bounds" {
                 self.parse_estimated_params_bounds_block();
-            } else if self.at_ident_ci("estimated_params_remove") {
+            } else if head == "estimated_params_remove" {
                 self.parse_estimated_params_remove_block();
-            } else if self.at_ident_ci("estimated_params") || self.at_ident_ci("priors") {
+            } else if head == "estimated_params" || head == "priors" {
                 self.parse_estimated_params_block();
-            } else if self.at_ident_ci("observation_trends") {
+            } else if head == "observation_trends" {
                 self.parse_observation_trends_block();
-            } else if self.at_ident_ci("planner_objective") {
+            } else if head == "planner_objective" {
                 self.parse_planner_objective();
-            } else if self.at_ident_ci("osr_params_bounds") {
+            } else if head == "osr_params_bounds" {
                 self.parse_osr_params_bounds();
-            } else if self.at_ident_ci("osr_params") {
+            } else if head == "osr_params" {
                 self.parse_osr_params();
-            } else if self.at_ident_ci("generate_irfs") {
+            } else if head == "generate_irfs" {
                 self.parse_generate_irfs_block();
-            } else if self.at_ident_ci("log_trend_var") {
+            } else if head == "log_trend_var" {
                 self.parse_trend_declaration(true);
-            } else if self.at_ident_ci("trend_var") {
+            } else if head == "trend_var" {
                 self.parse_trend_declaration(false);
-            } else if self.at_ident_ci("load_params_and_steady_state") {
+            } else if head == "load_params_and_steady_state" {
                 self.parse_load_params();
-            } else if self.at_ident_ci("filter_initial_state") {
+            } else if head == "filter_initial_state" {
                 self.parse_filter_initial_state_block();
-            } else if self.at_ident_ci("external_function") {
+            } else if head == "external_function" {
                 self.parse_external_function();
-            } else if self.at_ident_ci("init2shocks") {
+            } else if head == "init2shocks" {
                 self.parse_init2shocks_block();
-            } else if self.at_ident_ci("homotopy_setup") {
+            } else if head == "homotopy_setup" {
                 self.parse_homotopy_setup_block();
-            } else if self.at_ident_ci("shock_groups") {
+            } else if head == "shock_groups" {
                 self.parse_shock_groups_block();
-            } else if self.at_ident_ci("moment_calibration") && self.at_command_shape(1) {
+            } else if head == "moment_calibration" && self.at_command_shape(1) {
                 self.parse_moment_calibration_block();
-            } else if self.at_ident_ci("irf_calibration") && self.at_command_shape(1) {
+            } else if head == "irf_calibration" && self.at_command_shape(1) {
                 self.parse_irf_calibration_block();
-            } else if self.at_ident_ci("matched_moments") && self.at_command_shape(1) {
+            } else if head == "matched_moments" && self.at_command_shape(1) {
                 self.parse_matched_moments_block();
-            } else if self.at_ident_ci("matched_irfs_weights") && self.at_command_shape(1) {
+            } else if head == "matched_irfs_weights" && self.at_command_shape(1) {
                 self.parse_matched_irfs_weights_block();
-            } else if self.at_ident_ci("matched_irfs") && self.at_command_shape(1) {
+            } else if head == "matched_irfs" && self.at_command_shape(1) {
                 self.parse_matched_irfs_block();
-            } else if self.at_ident_ci("method_of_moments") && self.at_statement_boundary() {
+            } else if head == "method_of_moments" && self.at_statement_boundary() {
                 self.parse_mom_statement();
-            } else if self.at_ident_ci("bvar_density")
-                || self.at_ident_ci("bvar_forecast")
-                || self.at_ident_ci("bvar_irf")
-            {
+            } else if head == "bvar_density" || head == "bvar_forecast" || head == "bvar_irf" {
                 self.parse_bvar_statement();
-            } else if self.at_ident_ci("change_type") {
-                self.parse_change_type();
-            } else if self.at_ident_ci("epilogue") {
+            } else if head == "change_type" {
+                self.parse_change_type(&mut type_changes);
+            } else if head == "epilogue" {
                 self.in_epilogue = true;
                 self.parse_epilogue_block();
                 self.in_epilogue = false;
-            } else if self.at_ident_ci("optim_weights") {
+            } else if head == "optim_weights" {
                 if !self.model.has_optim_weights {
                     self.record_setting_receipt("has_optim_weights", self.i..self.i + 1, None);
                 }
                 self.model.has_optim_weights = true;
                 self.parse_optim_weights_block();
-            } else if self.at_ident_ci("ramsey_constraints") {
+            } else if head == "ramsey_constraints" {
                 self.parse_ramsey_constraints_block();
-            } else if self.at_ident_ci("model_remove") {
+            } else if head == "model_remove" {
                 self.parse_equation_surgery(false);
-            } else if self.at_ident_ci("model_replace") {
+            } else if head == "model_replace" {
                 self.parse_equation_surgery(true);
-            } else if self.at_ident_ci("var_remove") && self.peek_kind(1) == Some(TokenKind::Ident)
-            {
+            } else if head == "var_remove" && self.peek_kind(1) == Some(TokenKind::Ident) {
                 self.parse_var_remove_statement();
-            } else if self.at_ms_family_command().is_some() && self.at_statement_boundary() {
-                self.parse_ms_statement();
-            } else if self.at_ident_ci("svar_identification")
+            } else if let Some(command) = self.ms_family_command(head)
+                && self.at_statement_boundary()
+            {
+                self.parse_ms_statement(command);
+            } else if head == "svar_identification"
                 && self.at_command_shape(1)
                 && self.at_statement_boundary()
             {
                 self.parse_svar_identification_block();
-            } else if self.at_ident_ci("conditional_forecast_paths")
+            } else if head == "conditional_forecast_paths"
                 && self.at_command_shape(1)
                 && self.at_statement_boundary()
             {
                 self.parse_conditional_forecast_paths_block();
-            } else if self.at_ident_ci("data")
-                && self.at_command_shape(1)
-                && self.at_statement_boundary()
-            {
+            } else if head == "data" && self.at_command_shape(1) && self.at_statement_boundary() {
                 self.parse_data_statement();
-            } else if self.at_ident_ci("heterogeneity_dimension") {
+            } else if head == "heterogeneity_dimension" {
                 self.parse_heterogeneity_dimension();
-            } else if self.at_heterogeneity_command() {
+            } else if matches!(
+                head,
+                "heterogeneity_load_steady_state"
+                    | "heterogeneity_compute_steady_state"
+                    | "heterogeneity_solve"
+                    | "heterogeneity_simulate"
+            ) {
                 self.parse_heterogeneity_command();
             } else if self.at_dotted_statement().is_some() && self.at_statement_boundary() {
                 self.parse_dotted_statement();
@@ -1523,7 +1678,11 @@ impl Parser<'_> {
                 recognized = false;
             } else if self.at(TokenKind::Ident) && self.peek_kind(1) == Some(TokenKind::Eq) {
                 let power_refusals_before = self.ungrouped_power_refusals;
-                self.parse_top_assignment();
+                // A declared assignment has already passed the same full row
+                // check here. Limited scans and block readers still need theirs.
+                let checked = declared_assignment
+                    .filter(|_| from == self.i && !self.in_dynare_block && resid_limit.is_none());
+                self.parse_top_assignment(checked);
                 recognized &= self.ungrouped_power_refusals == power_refusals_before;
             } else {
                 recognized = self.at(TokenKind::Ident)
@@ -1642,7 +1801,7 @@ impl Parser<'_> {
                 (from..end).filter(|&index| tokens[index].span.start == refuse.span.start);
             let first = matching.next();
             refuse.parse_order = if matching.next().is_none() {
-                first.map(|index| origins[index].start)
+                first.map(|index| origins.order(index))
             } else {
                 None
             };
@@ -1669,7 +1828,7 @@ impl Parser<'_> {
         assignment: Option<crate::engine::language::model::AssignmentIndex>,
         dotted_index: Option<usize>,
     ) {
-        use crate::engine::language::model::{ExecutionStep, Statement, StatementKind};
+        use crate::engine::language::model::{Statement, StatementKind};
         if from == self.i {
             return;
         }
@@ -1822,7 +1981,7 @@ impl Parser<'_> {
             }
             _ => self.covering_tokens(from..self.i),
         };
-        self.model.statements.push(Statement {
+        self.model.push_statement(Statement {
             id,
             kind,
             name,
@@ -1837,9 +1996,6 @@ impl Parser<'_> {
             assignment,
             native,
         });
-        self.model
-            .execution_steps
-            .push(ExecutionStep::Statement(id));
     }
 
     fn record_decl_roles(&mut self, decls: &[Decl], role: EstimatedNameRole) {
@@ -2157,6 +2313,13 @@ impl Parser<'_> {
             }
         }
         for decl in &decls {
+            if decl.heterogeneity.is_some()
+                && let Some(dimensions) = &mut self.model.history.dimensions
+            {
+                dimensions
+                    .entry(decl.name)
+                    .or_insert(decl.symbol_type_context);
+            }
             self.model.written_declarations.push(
                 crate::engine::language::model::WrittenDeclaration {
                     statement_id: self.model.statements.len(),
@@ -2359,12 +2522,12 @@ impl Parser<'_> {
         let body_i = self.i;
         self.in_equation_body = true;
         while !self.at(TokenKind::Eof) && !self.at_block_stop() {
-            if let Some((eq, range)) = self.parse_equation_statement() {
+            if let Some(eq) = self.parse_equation_statement() {
+                let range = &eq.active_tokens;
                 if self.i > range.end && self.tokens[self.i - 1].kind == TokenKind::Semi {
                     self.model.format_rows.push(range.start..self.i);
                 }
-                self.record_written_equation(&eq, &range, None);
-                self.eq_token_ranges.push(range);
+                self.record_written_equation(&eq, None);
                 self.model.equations.push(eq);
             }
         }
@@ -2459,11 +2622,9 @@ impl Parser<'_> {
         self.constructor_context = DataTreeScope::Heterogeneous(dimension);
         self.in_equation_body = true;
         let mut equations = Vec::new();
-        let mut ranges = Vec::new();
         while !self.at(TokenKind::Eof) && !self.at_block_stop() {
-            if let Some((eq, range)) = self.parse_equation_statement() {
-                self.record_written_equation(&eq, &range, Some(dimension));
-                ranges.push(range);
+            if let Some(eq) = self.parse_equation_statement() {
+                self.record_written_equation(&eq, Some(dimension));
                 equations.push(eq);
             }
         }
@@ -2487,7 +2648,6 @@ impl Parser<'_> {
                 span: Span { start, end },
                 equations,
             });
-        self.hetero_eq_token_ranges.push(ranges);
     }
 
     /// `symbol_list ';'` has one callback after the complete list. Recovery
@@ -2564,13 +2724,6 @@ impl Parser<'_> {
                     span,
                 });
         }
-    }
-
-    fn at_heterogeneity_command(&self) -> bool {
-        self.at_ident_ci("heterogeneity_load_steady_state")
-            || self.at_ident_ci("heterogeneity_compute_steady_state")
-            || self.at_ident_ci("heterogeneity_solve")
-            || self.at_ident_ci("heterogeneity_simulate")
     }
 
     /// One `heterogeneity_*` statement: written options with spans (the twice
@@ -2810,12 +2963,12 @@ impl Parser<'_> {
         let power_refusals_before = self.ungrouped_power_refusals;
         self.in_equation_body = true;
         while !self.at(TokenKind::Eof) && !self.at_block_stop() {
-            if let Some((eq, range)) = self.parse_equation_statement() {
+            if let Some(eq) = self.parse_equation_statement() {
+                let range = &eq.active_tokens;
                 if self.i > range.end && self.tokens[self.i - 1].kind == TokenKind::Semi {
                     self.model.format_rows.push(range.start..self.i);
                 }
-                self.record_written_equation(&eq, &range, None);
-                self.eq_token_ranges.push(range);
+                self.record_written_equation(&eq, None);
                 self.model.equations.push(eq);
                 n_equations += 1;
             }
@@ -2834,12 +2987,8 @@ impl Parser<'_> {
         self.finish_block_named("model_replace", span, body_i);
     }
 
-    fn record_written_equation(
-        &mut self,
-        equation: &Equation,
-        range: &Range<usize>,
-        dimension: Option<Name>,
-    ) {
+    fn record_written_equation(&mut self, equation: &Equation, dimension: Option<Name>) {
+        let range = &equation.active_tokens;
         if equation.is_local {
             if let Some(target) = equation.lhs_expr {
                 self.model
@@ -2854,7 +3003,7 @@ impl Parser<'_> {
                 self.model.unattempted_model_local_targets.insert(target);
             }
             if rhs_completed {
-                self.record_lhs_write(equation, range);
+                self.record_local_write(equation, range);
             }
             if let (Some(lhs), Some(rhs)) = (equation.lhs_expr, equation.rhs_expr)
                 && let ExprKind::Ident { name, .. } = self.model.exprs.get(lhs).kind
@@ -2889,68 +3038,91 @@ impl Parser<'_> {
             });
     }
 
-    fn record_lhs_write(&mut self, equation: &Equation, range: &Range<usize>) {
-        if !equation
-            .rhs_expr
-            .is_some_and(|expr| !matches!(self.model.exprs.get(expr).kind, ExprKind::Error))
-        {
+    fn record_local_write(&mut self, equation: &Equation, range: &Range<usize>) {
+        let (Some(lhs), Some(rhs)) = (equation.lhs_expr, equation.rhs_expr) else {
             return;
-        }
-        if let Some(ExprKind::Ident {
+        };
+        let ExprKind::Ident {
             name,
             timing: 0,
             timing_span: None,
             ident_span,
-            ..
-        }) = equation.lhs_expr.map(|id| &self.model.exprs.get(id).kind)
+        } = self.model.exprs.get(lhs).kind
+        else {
+            return;
+        };
+        let Some(token) = range.clone().find(|&token| {
+            self.tokens[token].kind == TokenKind::Ident
+                && self.tokens[token].span == ident_span
+                && self.tokens[token].text(self.src) == self.intern.get(name)
+        }) else {
+            return;
+        };
+        let implicit = match self.model.final_symbol_kind(name) {
+            Some("model_local_variable") => false,
+            None if !self.local_name_used(name, rhs) => true,
+            _ => return,
+        };
+        if self
+            .constructor_locals
+            .contains_key(&(self.constructor_context, name))
         {
-            let name = *name;
-            if let Some(token) = range.clone().find(|&token| {
-                self.tokens[token].kind == TokenKind::Ident
-                    && self.tokens[token].span == *ident_span
-                    && self.tokens[token].text(self.src) == self.intern.get(name)
-            }) {
-                let earlier_use = self.model.written_equations.iter().any(|row| {
-                    [row.equation.lhs_expr, row.equation.rhs_expr]
-                        .into_iter()
-                        .flatten()
-                        .any(|expr| self.model_expression_mentions(expr, name))
-                }) || equation
-                    .rhs_expr
-                    .is_some_and(|expr| self.model_expression_mentions(expr, name));
-                if equation.is_local {
-                    let accepted_type = match self.model.final_symbol_kind(name) {
-                        Some("model_local_variable") => true,
-                        None => !earlier_use,
-                        _ => false,
-                    };
-                    if !accepted_type
-                        || self
-                            .constructor_locals
-                            .contains_key(&(self.constructor_context, name))
-                    {
-                        return;
-                    }
-                    self.model
-                        .valid_model_local_targets
-                        .insert(equation.lhs_expr.unwrap());
-                }
-                if equation.is_local && self.model.final_symbol_kind(name).is_none() && !earlier_use
-                {
-                    // The pinned pound action declares an unknown name after
-                    // reading its RHS. Later parse-time contexts need its role.
-                    self.record_symbol_declaration(
-                        name,
-                        self.tokens[token].span,
-                        crate::engine::language::model::SymbolKind::ModelLocalVariable,
-                    );
-                    self.retain_last_symbol_occurrence(token);
-                }
-                self.record_write(name, token);
-            }
+            return;
         }
+        self.model.valid_model_local_targets.insert(lhs);
+        if implicit {
+            // The pinned pound action declares an unknown name after
+            // reading its RHS. Later parse-time contexts need its role.
+            self.record_symbol_declaration(
+                name,
+                self.tokens[token].span,
+                crate::engine::language::model::SymbolKind::ModelLocalVariable,
+            );
+            self.retain_last_symbol_occurrence(token);
+        }
+        self.record_write(name, token);
     }
 
+    fn local_name_used(&mut self, name: Name, rhs: ExprId) -> bool {
+        let mentions = &mut self.local_mentions;
+        let rows = &self.model.written_equations;
+        let prior = rows[mentions.through..].iter().flat_map(|row| {
+            [row.equation.lhs_expr, row.equation.rhs_expr]
+                .into_iter()
+                .flatten()
+        });
+        for root in prior.chain([rhs]) {
+            mentions.pending.push(root);
+            while let Some(expr) = mentions.pending.pop() {
+                if crate::engine::control::flag_cancelled(self.cancellation.as_deref()) {
+                    return true;
+                }
+                #[cfg(test)]
+                LOCAL_NAME_VISITS.update(|n| n + 1);
+                match &self.model.exprs.get(expr).kind {
+                    ExprKind::Ident { name, .. } => {
+                        mentions.names.insert(*name);
+                    }
+                    ExprKind::Call { callee, args } => {
+                        mentions.names.insert(*callee);
+                        mentions.pending.extend(args);
+                    }
+                    ExprKind::Unary { arg, .. }
+                    | ExprKind::SteadyState { arg }
+                    | ExprKind::Expectation { arg, .. } => mentions.pending.push(*arg),
+                    ExprKind::Binary { lhs, rhs, .. } => mentions.pending.extend([*lhs, *rhs]),
+                    ExprKind::Number
+                    | ExprKind::String
+                    | ExprKind::Error
+                    | ExprKind::PathNamespace { .. } => {}
+                }
+            }
+        }
+        // record_written_equation appends this row even when the definition
+        // is refused. Include its target only after testing its own RHS.
+        mentions.through = rows.len() + 1;
+        !mentions.names.insert(name)
+    }
     fn parse_var_remove_statement(&mut self) {
         let start = self.bump().span.start;
         let mut names = Vec::new();
@@ -2968,7 +3140,7 @@ impl Parser<'_> {
             let tok = self.bump();
             self.record_shape_refusal(
                 ShapeRefuse::new(tok.span, "var_remove", "a list of symbols")
-                    .with_parse_order(self.token_origins[self.i - 1].start),
+                    .with_parse_order(self.token_origins.order(self.i - 1)),
             );
         }
         let end = if self.at(TokenKind::Semi) {
@@ -2976,7 +3148,7 @@ impl Parser<'_> {
         } else {
             self.current_start()
         };
-        let parse_order = self.token_origins[self.i.saturating_sub(1)].start;
+        let parse_order = self.token_origins.order(self.i.saturating_sub(1));
         let statement = Span { start, end };
         for (name, name_span) in names {
             if self.symbol_roles.contains_key(&name) {
@@ -3100,180 +3272,241 @@ impl Parser<'_> {
         unquote_string(self.lexeme(&tok))
     }
 
-    /// Remove every equation the tag sets match. Returns what went (with the position
-    /// each held before this statement) and the sets that matched nothing.
+    /// Match each selector at most once per candidate equation. Index a
+    /// conjunction by its least shared pair, so a common group tag does
+    /// not hide a selective name later in the bracketed list.
+    fn surgery_matches(&self, sets: &[Vec<(String, String)>]) -> (Vec<bool>, Vec<bool>) {
+        let equations = &self.model.equations;
+        let mut selected = vec![false; equations.len()];
+        let mut matched = vec![false; sets.len()];
+        let mut check = |i: usize, eq: &Equation, j: usize| {
+            #[cfg(test)]
+            TAG_MATCH_ATTEMPTS.with(|c| c.set(c.get() + 1));
+            if sets[j]
+                .iter()
+                .all(|(key, value)| eq.tag_map.get(key) == Some(value))
+            {
+                selected[i] = true;
+                matched[j] = true;
+            }
+        };
+        // A short list is cheaper to test directly and needs no index.
+        if sets.len() <= 3 {
+            for (i, eq) in equations.iter().enumerate() {
+                if self.cancelled() {
+                    break;
+                }
+                for j in 0..sets.len() {
+                    check(i, eq, j);
+                }
+            }
+            return (selected, matched);
+        }
+        #[derive(Default)]
+        struct Bucket {
+            frequency: usize,
+            selectors: Vec<usize>,
+        }
+        let mut index: HashMap<(&String, &String), Bucket> = HashMap::new();
+        for (key, value) in sets.iter().flatten() {
+            index.entry((key, value)).or_default().frequency += 1;
+        }
+        for (j, set) in sets.iter().enumerate() {
+            // Empty selectors have already been refused by the parser.
+            if let Some(pair) = set
+                .iter()
+                .map(|(k, v)| (k, v))
+                .min_by_key(|pair| index[pair].frequency)
+            {
+                index.get_mut(&pair).unwrap().selectors.push(j);
+            }
+        }
+        for (i, eq) in equations.iter().enumerate() {
+            if self.cancelled() {
+                break;
+            }
+            for pair in &eq.tag_map {
+                if let Some(bucket) = index.get(&pair) {
+                    for &j in &bucket.selectors {
+                        check(i, eq, j);
+                    }
+                }
+            }
+        }
+        (selected, matched)
+    }
+
+    /// Keep unmatched selectors in request order and removed rows in their
+    /// original equation order, including overlaps between selectors.
     fn take_surgery_equations(
         &mut self,
         tag_sets: &[Vec<(String, String)>],
     ) -> (Vec<RemovedEquation>, Vec<Vec<(String, String)>>) {
-        let mut drop = vec![false; self.model.equations.len()];
-        let mut unmatched = Vec::new();
-        for set in tag_sets {
-            let mut hit = false;
-            for (i, eq) in self.model.equations.iter().enumerate() {
-                if set
-                    .iter()
-                    .all(|(key, value)| eq.tag_map.get(key).is_some_and(|got| got == value))
-                {
-                    drop[i] = true;
-                    hit = true;
-                }
-            }
-            if !hit {
-                unmatched.push(set.clone());
-            }
+        if tag_sets.is_empty() {
+            return Default::default();
         }
-        let mut removed = Vec::new();
-        for (i, eq) in self.model.equations.iter().enumerate() {
-            if drop[i] {
+        let (selected, matched) = self.surgery_matches(tag_sets);
+        let unmatched = tag_sets
+            .iter()
+            .zip(matched)
+            .filter_map(|(set, hit)| (!hit).then_some(set))
+            .cloned()
+            .collect();
+        let count = selected.iter().filter(|&&yes| yes).count();
+        if count == 0 || self.cancelled() {
+            return (Vec::new(), unmatched);
+        }
+        let mut removed = Vec::with_capacity(count);
+        let mut retained = Vec::with_capacity(selected.len() - count);
+        let endogenous = self.model.endogenous.iter().map(|decl| decl.name).collect();
+        for (i, eq) in std::mem::take(&mut self.model.equations)
+            .into_iter()
+            .enumerate()
+        {
+            if selected[i] {
                 removed.push(RemovedEquation {
                     number: i + 1,
-                    endogenous: self.equation_named_endogenous(eq),
-                    equation: eq.clone(),
+                    endogenous: self.equation_named_endogenous(&eq, &endogenous),
+                    equation: eq,
                 });
+            } else {
+                retained.push(eq);
             }
         }
-        if !removed.is_empty() {
-            let before = self.model.equations.len();
-            let mut i = 0usize;
-            self.model.equations.retain(|_| {
-                let keep = !drop[i];
-                i += 1;
-                keep
-            });
-            if self.eq_token_ranges.len() == before {
-                let mut i = 0usize;
-                self.eq_token_ranges.retain(|_| {
-                    let keep = !drop[i];
-                    i += 1;
-                    keep
-                });
-            }
-        }
+        self.model.equations = retained;
         (removed, unmatched)
     }
 
-    /// The endogenous a removed equation names: its `endogenous` tag value, or the one
-    /// endogenous symbol on its left side. `None` when it names none (7.1 refuses that file).
-    fn equation_named_endogenous(&self, eq: &Equation) -> Option<String> {
-        if let Some(name) = eq.tag_map.get("endogenous")
-            && !name.is_empty()
-        {
+    /// A tag wins over the inferred name. Repeated occurrences of the same
+    /// endogenous on the left still name just one variable.
+    fn equation_named_endogenous(
+        &self,
+        eq: &Equation,
+        endogenous: &HashSet<Name>,
+    ) -> Option<String> {
+        if let Some(name) = eq.tag_map.get("endogenous").filter(|name| !name.is_empty()) {
             return Some(name.clone());
         }
-        let id = eq.lhs_expr?;
-        let mut names: Vec<String> = Vec::new();
-        self.collect_names(id, true, &mut names);
-        if names.len() == 1 { names.pop() } else { None }
+        let mut names = self
+            .model
+            .exprs
+            .walk_idents(eq.lhs_expr?)
+            .map(|ident| ident.name)
+            .filter(|name| endogenous.contains(name));
+        let first = names.next()?;
+        names
+            .all(|name| name == first)
+            .then(|| self.intern.get(first).to_owned())
     }
 
-    /// Distinct names used by an expression tree (`endogenous_only` keeps just declared
-    /// endogenous symbols ? 7.1's left-side variable count).
-    fn collect_names(&self, id: ExprId, endogenous_only: bool, out: &mut Vec<String>) {
-        for ident in self.model.exprs.walk_idents(id) {
-            let keep = !endogenous_only
-                || self
-                    .model
-                    .endogenous
-                    .iter()
-                    .any(|decl| decl.name == ident.name);
-            let text = self.intern.get(ident.name).to_string();
-            if keep && !out.iter().any(|seen| seen == &text) {
-                out.push(text);
+    /// A remaining reference changes a removed endogenous to an exogenous.
+    /// Match declarations in their original order, then apply exits in
+    /// equation order, including repeated names in a refused model.
+    fn apply_excluded_type_change(&mut self, removed: &[RemovedEquation], span: Span) {
+        let mut slots: HashMap<Name, Vec<usize>> = HashMap::new();
+        for (i, row) in removed.iter().enumerate().rev() {
+            if let Some(name) = row
+                .endogenous
+                .as_deref()
+                .and_then(|name| self.intern.lookup(name))
+            {
+                slots.entry(name).or_default().push(i);
             }
         }
-    }
-
-    /// 7.1 changes the type of each removed equation's endogenous: exogenous while it is
-    /// still used somewhere, gone otherwise. Each name leaves a record with the
-    /// statement's span, so a later check can tell whether a statement read it while it
-    /// was still endogenous.
-    fn apply_excluded_type_change(&mut self, removed: &[RemovedEquation], span: Span) {
-        let names: Vec<String> = removed
-            .iter()
-            .filter_map(|row| row.endogenous.clone())
-            .collect();
-        if names.is_empty() {
+        if slots.is_empty() {
             return;
         }
-        let mut used: Vec<String> = Vec::new();
+        let mut used = HashSet::new();
         for eq in &self.model.equations {
+            if self.cancelled() {
+                return;
+            }
             for id in [eq.lhs_expr, eq.rhs_expr].into_iter().flatten() {
-                self.collect_names(id, false, &mut used);
+                for ident in self.model.exprs.walk_idents(id) {
+                    if slots.contains_key(&ident.name) {
+                        used.insert(ident.name);
+                    }
+                }
             }
         }
-        for name in names {
-            let Some(pos) = self
-                .model
-                .endogenous
-                .iter()
-                .position(|decl| self.intern.get(decl.name) == name.as_str())
-            else {
-                continue;
-            };
-            let decl = self.model.endogenous.remove(pos);
-            let name_id = decl.name;
-            let exit = if used.iter().any(|seen| seen == &name) {
+        let mut exits = vec![None; removed.len()];
+        self.model.endogenous = std::mem::take(&mut self.model.endogenous)
+            .into_iter()
+            .filter_map(|decl| {
+                if let Some(i) = slots.get_mut(&decl.name).and_then(Vec::pop) {
+                    exits[i] = Some(decl);
+                    None
+                } else {
+                    Some(decl)
+                }
+            })
+            .collect();
+        let mut dropped = HashMap::new();
+        for decl in exits.into_iter().flatten() {
+            let name = decl.name;
+            let kind = if used.contains(&name) {
                 self.model.exogenous.push(decl);
                 self.record_symbol_change(
-                    name_id,
+                    name,
                     span,
                     crate::engine::language::model::SymbolKind::Varexo,
                 );
                 SurgeryKind::Exogenous
             } else {
-                let removal_event = self.record_symbol_change(
-                    name_id,
+                let event = self.record_symbol_change(
+                    name,
                     span,
                     crate::engine::language::model::SymbolKind::Excluded,
                 );
-                self.record_initializations_before_removal(name_id, "model_remove", removal_event);
-                self.prune_dropped_symbol(&decl);
+                let order = dropped.len();
+                dropped.entry(name).or_insert((order, event.index()));
                 self.model.excluded_endogenous.push(decl);
                 SurgeryKind::Dropped
             };
             self.model.surgery_exits.push(SurgeryExit {
-                name: name_id,
+                name,
                 statement: span,
-                kind: exit,
+                kind,
             });
         }
+        if !dropped.is_empty() {
+            self.prune_dropped_symbols(&dropped);
+        }
     }
 
-    /// 7.1 accepts what a block recorded **before** the removal for a symbol the removal
-    /// then drops, but still refuses `observation_trends` and `filter_initial_state`, so
-    /// only the entries it accepts are dropped here. The declaration moves to
-    /// `Model::excluded_endogenous` (7.1's `excludedVariable`).
-    fn prune_dropped_symbol(&mut self, decl: &Decl) {
-        self.model.initval.retain(|entry| entry.name != decl.name);
-        self.model.endval.retain(|entry| entry.name != decl.name);
-        self.model.histval.retain(|entry| entry.name != decl.name);
+    /// Preserve initialization receipts in removal order, then block and row
+    /// order. Observation trends and filter_initial_state still need checks.
+    fn prune_dropped_symbols(&mut self, dropped: &HashMap<Name, (usize, usize)>) {
+        if !self.model.initval.is_empty() || !self.model.endval.is_empty() {
+            let mut receipts = vec![Vec::new(); dropped.len()];
+            for (block, entries) in [
+                ("initval", &mut self.model.initval),
+                ("endval", &mut self.model.endval),
+            ] {
+                entries.retain(|entry| {
+                    let Some(&(order, removal_event)) = dropped.get(&entry.name) else {
+                        return true;
+                    };
+                    receipts[order].push(PrunedInitialization {
+                        name: entry.name,
+                        span: entry.span,
+                        block,
+                        removal_kind: "model_remove",
+                        removal_event,
+                    });
+                    false
+                });
+            }
+            self.model
+                .pruned_initializations
+                .extend(receipts.into_iter().flatten());
+        }
+        self.model
+            .histval
+            .retain(|entry| !dropped.contains_key(&entry.name));
         self.model
             .varobs
-            .retain(|observed| observed.name != decl.name);
-    }
-
-    fn model_expression_mentions(&self, expr: ExprId, name: Name) -> bool {
-        match &self.model.exprs.get(expr).kind {
-            ExprKind::Ident { name: used, .. } => *used == name,
-            ExprKind::Call { callee, args } => {
-                *callee == name
-                    || args
-                        .iter()
-                        .any(|arg| self.model_expression_mentions(*arg, name))
-            }
-            ExprKind::Unary { arg, .. }
-            | ExprKind::SteadyState { arg }
-            | ExprKind::Expectation { arg, .. } => self.model_expression_mentions(*arg, name),
-            ExprKind::Binary { lhs, rhs, .. } => {
-                self.model_expression_mentions(*lhs, name)
-                    || self.model_expression_mentions(*rhs, name)
-            }
-            ExprKind::Number
-            | ExprKind::String
-            | ExprKind::Error
-            | ExprKind::PathNamespace { .. } => false,
-        }
+            .retain(|observed| !dropped.contains_key(&observed.name));
     }
 
     fn parse_ss_block(&mut self) {
@@ -3284,7 +3517,7 @@ impl Parser<'_> {
         let shapes_before = self.model.shape_refuses.len();
         let folds_before = self.model.const_fold_errors.len();
         let namespaces_before = self.model.namespace_qualified.len();
-        let rhs_uses_before = self.model.steady_state_rhs_uses.len();
+        self.steady_state_read_refused = false;
         let mut completed_assignment = false;
         let mut refused_assignment = false;
         // Same body as `model`: an opener spelling is an identifier here.
@@ -3342,11 +3575,7 @@ impl Parser<'_> {
             || self.model.shape_refuses.len() != shapes_before
             || self.model.const_fold_errors.len() != folds_before
             || self.model.namespace_qualified.len() != namespaces_before
-            || self.model.steady_state_rhs_uses[rhs_uses_before..]
-                .iter()
-                .any(|&(name, _, context)| {
-                    !self.model.outside_expression_symbol_is_valid(name, context)
-                });
+            || self.steady_state_read_refused;
         let empty_refusal = self.at_block_end() && !completed_assignment && !body_refused;
         if empty_refusal {
             self.push_bison(
@@ -3702,7 +3931,7 @@ impl Parser<'_> {
                 continue;
             }
             let before = self.i;
-            if let Some(a) = self.parse_named_assignment() {
+            if let Some(a) = self.parse_named_assignment(None) {
                 if self.i > before
                     && self.tokens[self.i - 1].kind == TokenKind::Semi
                     && a.expr.is_some_and(|expr| {
@@ -4052,7 +4281,7 @@ impl Parser<'_> {
                     .type_event_callback_orders
                     .insert(self.model.symbol_type_events.len() - 1, before + 1);
             }
-            if let Some(assignment) = self.parse_named_assignment() {
+            if let Some(assignment) = self.parse_named_assignment(None) {
                 self.model.epilogue.push(assignment);
             }
             if self.i <= before {
@@ -6030,7 +6259,7 @@ impl Parser<'_> {
     /// The dotted statements are not here: their head is a symbol, not a command.
     /// A name followed by `=`, a bare name, or a name before another word is not a
     /// statement here ? 7.1 refuses those shapes, and they keep their existing paths.
-    fn at_ms_family_command(&self) -> Option<&'static str> {
+    fn ms_family_command(&self, head: &str) -> Option<&'static str> {
         const COMMANDS: &[&str] = &[
             "ms_estimation",
             "ms_simulation",
@@ -6046,7 +6275,7 @@ impl Parser<'_> {
             "conditional_forecast",
             "plot_conditional_forecast",
         ];
-        let command = COMMANDS.iter().copied().find(|cmd| self.at_ident_ci(cmd))?;
+        let command = COMMANDS.iter().copied().find(|cmd| *cmd == head)?;
         match self.peek_kind(1) {
             Some(TokenKind::LParen) | Some(TokenKind::Semi) => Some(command),
             // `ms_irf y, c;` and `plot_conditional_forecast y;` take a symbol list.
@@ -6057,12 +6286,9 @@ impl Parser<'_> {
 
     /// One family `;` statement: its span, its option rows, and ? for `ms_irf` and
     /// `plot_conditional_forecast` ? the trailing symbol list.
-    fn parse_ms_statement(&mut self) {
-        let parse_order = self.token_origins[self.i].start;
-        let command = self
-            .at_ms_family_command()
-            .expect("caller checked the command")
-            .to_string();
+    fn parse_ms_statement(&mut self, command: &str) {
+        let parse_order = self.token_origins.order(self.i);
+        let command = command.to_owned();
         let start = self.current_start();
         self.bump();
         let mut options = Vec::new();
@@ -6086,14 +6312,14 @@ impl Parser<'_> {
             let tok = self.tokens[self.i - 1].span;
             self.record_shape_refusal(
                 ShapeRefuse::new(tok, &command, "no option list")
-                    .with_parse_order(self.token_origins[self.i - 1].start),
+                    .with_parse_order(self.token_origins.order(self.i - 1)),
             );
         }
         if option_span.is_none() && requires_option_list(&command) {
             let tok = self.tokens[self.i].span;
             self.record_shape_refusal(
                 ShapeRefuse::new(tok, &command, "an option list")
-                    .with_parse_order(self.token_origins[self.i].start),
+                    .with_parse_order(self.token_origins.order(self.i)),
             );
         }
         self.model.ms_statements.push(MsStatement {
@@ -6122,7 +6348,7 @@ impl Parser<'_> {
             let tok = self.tokens[self.i].span;
             self.record_shape_refusal(
                 ShapeRefuse::new(tok, &command, "a list of endogenous names")
-                    .with_parse_order(self.token_origins[self.i].start),
+                    .with_parse_order(self.token_origins.order(self.i)),
             );
         }
         while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
@@ -6135,7 +6361,7 @@ impl Parser<'_> {
         };
         if let Some(stmt) = self.model.ms_statements.last_mut() {
             stmt.span.end = end;
-            stmt.parse_order = self.token_origins[self.i.saturating_sub(1)].start;
+            stmt.parse_order = self.token_origins.order(self.i.saturating_sub(1));
         }
     }
 
@@ -6163,7 +6389,7 @@ impl Parser<'_> {
             let tok = self.tokens[self.i].span;
             self.record_shape_refusal(
                 ShapeRefuse::new(tok, "data", "an option list")
-                    .with_parse_order(self.token_origins[self.i].start),
+                    .with_parse_order(self.token_origins.order(self.i)),
             );
         }
         let end = if self.at(TokenKind::Semi) {
@@ -6211,16 +6437,6 @@ impl Parser<'_> {
             self.kind_at(ahead),
             Some(TokenKind::LParen) | Some(TokenKind::Semi)
         )
-    }
-
-    /// `model = 0.2;` / `steady = 0.9;` at statement head. The `<INITIAL>` rule
-    /// returns the keyword, so `=` is a syntax error, not an assignment.
-    fn at_keyword_followed_by_eq(&self) -> bool {
-        if self.peek_kind(1) != Some(TokenKind::Eq) {
-            return false;
-        }
-        BLOCK_OPENERS.iter().any(|kw| self.at_ident_ci(kw))
-            || INITIAL_COMMANDS.iter().any(|kw| self.at_ident_ci(kw))
     }
 
     /// A dotted head at the cursor plus the offset of the identifier after it.
@@ -6643,98 +6859,55 @@ impl Parser<'_> {
         allow_embedded_end: bool,
         scan_limit: Option<usize>,
     ) -> bool {
-        self.coalesce_active_strings();
+        #[cfg(test)]
+        if !block
+            && self.tokens[self.i].kind == TokenKind::Ident
+            && self.peek_kind(1) == Some(TokenKind::Eq)
+        {
+            ASSIGNMENT_ROW_CHECKS.update(|n| n + 1);
+        }
         let from = self.i;
-        let mut end = from;
-        while end < self.tokens.len() {
-            let token = &self.tokens[end];
-            if matches!(token.kind, TokenKind::Semi | TokenKind::Eof)
-                || (block
+        let mut failure = None;
+        let mut end = None;
+        let mut i = from;
+        while i < self.tokens.len() {
+            #[cfg(test)]
+            ACTIVE_TOKEN_VISITS.update(|n| n + 1);
+            if i > from && (i - from).is_multiple_of(256) && self.cancelled() {
+                return false;
+            }
+            // A joined string can swallow a semicolon or split its last
+            // token. Locate the delimiter in the resulting stream.
+            if self.tokens[i].kind == TokenKind::String {
+                self.coalesce_dynare_string(i);
+            }
+            let token = &self.tokens[i];
+            let delimiter = matches!(token.kind, TokenKind::Semi | TokenKind::Eof);
+            // An embedded END can finish the row before the string
+            // lookahead, which still extends to the first semicolon.
+            if end.is_none() {
+                let closes_block = block
                     && !allow_embedded_end
                     && token.kind == TokenKind::Ident
-                    && token.text(self.src).eq_ignore_ascii_case("end"))
-            {
+                    && token.text(self.src).eq_ignore_ascii_case("end");
+                if delimiter || closes_block {
+                    end = Some(i);
+                }
+                if failure.is_none() && scan_limit.is_none_or(|limit| i <= limit) {
+                    failure = self.active_row_issue(
+                        i,
+                        block,
+                        end.is_some() || scan_limit == Some(i),
+                        closes_block && scan_limit.is_none(),
+                    );
+                }
+            }
+            if delimiter {
                 break;
             }
-            end += 1;
+            i += 1;
         }
-        let scan_end = scan_limit.map_or(end, |limit| end.min(limit));
-        let mut failure = None;
-        // Include the delimiter's preceding gap: a final dropped `{` is still
-        // inside this row even when no expression token follows it.
-        for i in from..=scan_end.min(self.tokens.len().saturating_sub(1)) {
-            let token = &self.tokens[i];
-            let emitted = token.emitted.as_ref();
-            let source = emitted.map_or(self.src, |t| t.source.text.as_str());
-            let token_start = emitted.map_or(token.span.start, |t| t.span.start) as usize;
-            let previous_end = i.checked_sub(1).map_or(0, |prev| {
-                self.tokens[prev]
-                    .emitted
-                    .as_ref()
-                    .map_or(self.tokens[prev].span.end, |t| t.span.end) as usize
-            });
-            let mut cursor = previous_end.min(token_start);
-            if i == from && !block {
-                cursor = cursor.max(self.initial_source_cursor.min(token_start));
-            }
-            while cursor < token_start {
-                cursor =
-                    crate::engine::language::native_line::initial_content_start(source, cursor);
-                if cursor >= token_start {
-                    break;
-                }
-                if matches!(source.as_bytes()[cursor], b'{' | b'}') {
-                    let span = emitted.map_or(Span::new(cursor, cursor + 1), |t| Span {
-                        start: t.source.written_start(cursor),
-                        end: t.source.written_end(cursor + 1),
-                    });
-                    failure = Some((span, "character unrecognized by lexer"));
-                    break;
-                }
-                cursor += source[cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-            if failure.is_some() {
-                break;
-            }
-            if i == scan_end {
-                if scan_limit.is_none()
-                    && block
-                    && i > from
-                    && token.kind == TokenKind::Ident
-                    && token.text(self.src).eq_ignore_ascii_case("end")
-                    && !(matches!(
-                        self.tokens[i - 1].kind,
-                        TokenKind::Ident | TokenKind::Number | TokenKind::RParen
-                    ) && source
-                        .get(previous_end..token_start)
-                        .is_some_and(|gap| gap.contains('\n')))
-                {
-                    if self.in_equation_body {
-                        self.deferred_end_refusals.insert(i);
-                        return false;
-                    }
-                    failure = Some((token.span, "syntax error, unexpected END"));
-                }
-                break;
-            }
-            if block && token.kind == TokenKind::String && token.text(self.src) == "'" {
-                failure = Some((token.span, "character unrecognized by lexer"));
-                break;
-            }
-            if token.kind == TokenKind::Dot
-                && self
-                    .tokens
-                    .get(i + 1)
-                    .is_some_and(|next| next.kind == TokenKind::Dot)
-            {
-                failure = Some((token.span, "syntax error, unexpected '.'"));
-                break;
-            }
-        }
+        let end = end.unwrap_or(i);
         let Some((span, message)) = failure else {
             return false;
         };
@@ -6749,24 +6922,87 @@ impl Parser<'_> {
         true
     }
 
-    fn coalesce_active_strings(&mut self) {
-        let mut at = self.i;
-        while at < self.tokens.len()
-            && !matches!(self.tokens[at].kind, TokenKind::Semi | TokenKind::Eof)
-        {
-            self.coalesce_dynare_string(at);
-            at += 1;
+    /// Include the delimiter's preceding gap. A final dropped brace is
+    /// inside the row even when no expression token follows it.
+    fn active_row_issue(
+        &mut self,
+        i: usize,
+        block: bool,
+        terminal: bool,
+        check_end: bool,
+    ) -> Option<(Span, &'static str)> {
+        let token = &self.tokens[i];
+        let emitted = token.emitted.as_ref();
+        let source = emitted.map_or(self.src, |t| t.source.text.as_str());
+        let token_start = emitted.map_or(token.span.start, |t| t.span.start) as usize;
+        let previous_end = i.checked_sub(1).map_or(0, |prev| {
+            self.tokens[prev]
+                .emitted
+                .as_ref()
+                .map_or(self.tokens[prev].span.end, |t| t.span.end) as usize
+        });
+        let mut cursor = previous_end;
+        if i == self.i && !block {
+            cursor = cursor.max(self.initial_source_cursor);
         }
+        while cursor < token_start {
+            cursor = crate::engine::language::native_line::initial_content_start(source, cursor);
+            if cursor >= token_start {
+                break;
+            }
+            if matches!(source.as_bytes()[cursor], b'{' | b'}') {
+                let span = emitted.map_or(Span::new(cursor, cursor + 1), |t| Span {
+                    start: t.source.written_start(cursor),
+                    end: t.source.written_end(cursor + 1),
+                });
+                return Some((span, "character unrecognized by lexer"));
+            }
+            cursor += source[cursor..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+        }
+        if terminal {
+            if check_end
+                && i > self.i
+                && !(matches!(
+                    self.tokens[i - 1].kind,
+                    TokenKind::Ident | TokenKind::Number | TokenKind::RParen
+                ) && source
+                    .get(previous_end..token_start)
+                    .is_some_and(|gap| gap.contains('\n')))
+            {
+                if self.in_equation_body {
+                    self.deferred_end_refusals.insert(i);
+                } else {
+                    return Some((token.span, "syntax error, unexpected END"));
+                }
+            }
+            return None;
+        }
+        if block && token.kind == TokenKind::String && token.text(self.src) == "'" {
+            return Some((token.span, "character unrecognized by lexer"));
+        }
+        if token.kind == TokenKind::Dot
+            && self
+                .tokens
+                .get(i + 1)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+        {
+            return Some((token.span, "syntax error, unexpected '.'"));
+        }
+        None
     }
 
     /// Match the pinned single-quoted source rule in Dynare syntax. Tokens on
     /// a native line remain newline-bounded and never use this operation.
     pub(super) fn coalesce_dynare_string(&mut self, at: usize) {
-        let head = self.tokens[at].clone();
+        let head = &self.tokens[at];
         if head.kind != TokenKind::String || !head.text(self.src).starts_with('\'') {
             return;
         }
-        let emitted = head.emitted.clone();
+        let emitted = &head.emitted;
         let source = emitted
             .as_ref()
             .map_or(self.src, |t| t.source.text.as_str());
@@ -6793,7 +7029,9 @@ impl Parser<'_> {
         }
         let last = &self.tokens[after - 1];
         let replacement_end = last.emitted.as_ref().map_or(last.span.end, |t| t.span.end) as usize;
-        let mut merged = head;
+        #[cfg(test)]
+        STRING_TOKEN_COPIES.update(|n| n + 1);
+        let mut merged = head.clone();
         merged.lexeme = Some(source[start..close_end].to_string());
         if let Some(token) = &mut merged.emitted {
             token.span.end = close_end as u32;
@@ -6810,7 +7048,7 @@ impl Parser<'_> {
                 let start = close_end + token.span.start as usize;
                 let end = close_end + token.span.end as usize;
                 token.lexeme = Some(source[start..end].to_string());
-                if let Some(origin) = &emitted {
+                if let Some(origin) = emitted {
                     token.emitted = Some(crate::engine::language::native_line::EmittedToken {
                         source: origin.source.clone(),
                         span: Span::new(start, end),
@@ -6825,8 +7063,8 @@ impl Parser<'_> {
                 replacement.push(token);
             }
         }
-        let whole_origin = self.token_origins[at].start..self.token_origins[after - 1].end;
-        let suffix_origin = self.token_origins[after - 1].clone();
+        let suffix_origin = self.token_origins.range(after - 1);
+        let whole_origin = self.token_origins.order(at)..suffix_origin.end;
         let mut origins = vec![whole_origin];
         origins.extend((1..replacement.len()).map(|_| suffix_origin.clone()));
         self.tokens.splice(at..after, replacement);
@@ -6884,6 +7122,17 @@ impl Parser<'_> {
     /// Reading a mid-line keyword as a statement is what put an Error on files 7.1
     /// accepts (`w = 1./xx.data(2,3);`, whose `data` fires only in `INITIAL`).
     fn at_statement_boundary(&self) -> bool {
+        // The final line of a multiline Dynare command can begin with a
+        // value or '='. Its accepted terminator still restores INITIAL.
+        // A native line can contain semicolons without ending MATLAB text.
+        if self.model.statements.last().is_some_and(|previous| {
+            previous.token_range.end == self.i
+                && previous.complete
+                && !previous.native
+                && previous.name != "verbatim"
+        }) {
+            return true;
+        }
         let line_start = self.line_first_token(self.i);
         if line_start == self.i {
             return true;
@@ -6992,7 +7241,7 @@ impl Parser<'_> {
             // previous statements precede the refusal even when interpolation
             // gives every token the same written span.
             if refuse.parse_order.is_none() {
-                refuse.parse_order = Some(self.token_origins[self.i].start);
+                refuse.parse_order = Some(self.token_origins.order(self.i));
             }
             refuse
         })
@@ -7114,7 +7363,7 @@ impl Parser<'_> {
                     subject,
                     "at least one option",
                 )
-                .with_parse_order(self.token_origins[self.i + open].start),
+                .with_parse_order(self.token_origins.order(self.i + open)),
             );
         }
         let table = crate::engine::language::shape_gate::command_options(subject)?;
@@ -7156,7 +7405,7 @@ impl Parser<'_> {
             // `alpha;` — the grammar wants `EQUAL` or a `.`-tail.
             Some(TokenKind::Semi) => Some(
                 ShapeRefuse::new(head_span, first, "EQUAL or a dotted tail")
-                    .with_parse_order(self.token_origins[self.i + 1].start),
+                    .with_parse_order(self.token_origins.order(self.i + 1)),
             ),
             // `y(1) = 2;` — the grammar's top-level `symbol` takes no arguments.
             Some(TokenKind::LParen) => {
@@ -7173,7 +7422,7 @@ impl Parser<'_> {
                     } else {
                         ShapeRefuse::new(head_span, first, "EQUAL or '.'")
                     })
-                    .with_parse_order(self.token_origins[self.i + 1].start),
+                    .with_parse_order(self.token_origins.order(self.i + 1)),
                 )
             }
             Some(TokenKind::Dot) => self.dotted_tail_refusal(head_span, first),
@@ -7205,7 +7454,7 @@ impl Parser<'_> {
                 } else {
                     ShapeRefuse::new(self.tokens[self.i + 1].span, first, "'.'")
                 })
-                .with_parse_order(self.token_origins[index].start),
+                .with_parse_order(self.token_origins.order(index)),
             );
         }
         if self.kind_at(3) != Some(TokenKind::Dot) {
@@ -7214,7 +7463,7 @@ impl Parser<'_> {
             // already claimed the legal body forms.
             return Some(
                 ShapeRefuse::new(head_span, first, "EQUAL or '.'")
-                    .with_parse_order(self.token_origins[self.i + 3].start),
+                    .with_parse_order(self.token_origins.order(self.i + 3)),
             );
         }
         if self.kind_at(4) != Some(TokenKind::Ident) {
@@ -7224,7 +7473,7 @@ impl Parser<'_> {
         if !is_dotted_body_word(inner) {
             return Some(
                 ShapeRefuse::new(self.tokens[self.i + 4].span, first, "OPTIONS or PRIOR")
-                    .with_parse_order(self.token_origins[self.i + 4].start),
+                    .with_parse_order(self.token_origins.order(self.i + 4)),
             );
         }
         None
@@ -7272,13 +7521,10 @@ impl Parser<'_> {
     /// `declaration_of` plus the local / external exclusions and the optional
     /// as-of position.
     fn is_statement_head_at(&self, name: Name, before: Option<u32>) -> bool {
-        let kind = self
-            .model
-            .symbol_type_events
-            .iter()
-            .rev()
-            .find(|event| event.name == name && before.is_none_or(|at| event.span.start < at))
-            .map(|event| event.kind.as_str());
+        let kind = match before {
+            Some(at) => self.model.symbol_kind_before(name, at),
+            None => self.model.final_symbol_kind(name),
+        };
         if let Some(kind) = kind {
             return !matches!(kind, "mod_file_local" | "external_function");
         }
@@ -7333,7 +7579,7 @@ impl Parser<'_> {
                             "prior",
                             "syntax error, unexpected ')'",
                         )
-                        .with_parse_order(self.token_origins[close.saturating_sub(1)].start),
+                        .with_parse_order(self.token_origins.order(close.saturating_sub(1))),
                     );
                 }
                 let joint = matches!(head, DottedHead::Vec { .. });
@@ -7354,7 +7600,7 @@ impl Parser<'_> {
                             "options",
                             "syntax error, unexpected ')'",
                         )
-                        .with_parse_order(self.token_origins[close.saturating_sub(1)].start),
+                        .with_parse_order(self.token_origins.order(close.saturating_sub(1))),
                     );
                 }
                 if let Some(refuse) = crate::engine::language::shape_gate::option_refusal(
@@ -7432,7 +7678,7 @@ impl Parser<'_> {
                 self.retain_subsample_use(source, from + open + 1, false);
             }
         }
-        let parse_order = self.token_origins[(self.i + k).saturating_sub(1)].start;
+        let parse_order = self.token_origins.order((self.i + k).saturating_sub(1));
         self.i = (self.i + k).min(self.tokens.len().saturating_sub(1));
         self.model.dotted_statements.push(DottedStatement {
             active_tokens: from..self.i,
@@ -7473,7 +7719,7 @@ impl Parser<'_> {
                     let option_i = i;
                     let name = self.tokens[i].text(self.src).to_string();
                     let span = self.tokens[i].span;
-                    let parse_order = self.token_origins[i].start;
+                    let parse_order = self.token_origins.order(i);
                     i += 1;
                     let mut opt = FamilyOption {
                         active_tokens: option_i..i,
@@ -7491,7 +7737,7 @@ impl Parser<'_> {
                         opt.has_value = true;
                         i += 1;
                         if i < end {
-                            opt.value_parse_order = self.token_origins[i].start;
+                            opt.value_parse_order = self.token_origins.order(i);
                         }
                         let value = self.read_family_value(i, end, span);
                         opt.value_kind = value.kind;
@@ -7702,7 +7948,7 @@ impl Parser<'_> {
             if elements.len() > elements_before {
                 element_parse_orders.push(
                     (self.i > before && self.tokens[self.i - 1].kind == TokenKind::Semi)
-                        .then(|| self.token_origins[self.i - 1].start),
+                        .then(|| self.token_origins.order(self.i - 1)),
                 );
             } else if let Some(SvarIdentificationElement::ExclusionLag { equations, .. }) =
                 elements.last()
@@ -7731,7 +7977,10 @@ impl Parser<'_> {
                     "svar_identification",
                     "an exclusion, cholesky or restriction row",
                 )
-                .with_parse_order(self.token_origins[body_end_i.min(self.tokens.len() - 1)].start),
+                .with_parse_order(
+                    self.token_origins
+                        .order(body_end_i.min(self.tokens.len() - 1)),
+                ),
             );
         }
         for (element_index, element) in elements.iter().enumerate() {
@@ -7743,16 +7992,12 @@ impl Parser<'_> {
                 && equations.is_empty()
             {
                 let after = element_parse_orders[element_index]
-                    .and_then(|order| {
-                        self.token_origins
-                            .iter()
-                            .position(|origin| origin.start <= order && order < origin.end)
-                    })
+                    .and_then(|order| self.token_origins.parser_index(order))
                     .map(|index| (index + 1).min(self.token_origins.len() - 1))
                     .unwrap_or(body_end_i);
                 shape_refuses.push(
                     ShapeRefuse::new(*span, "exclusion lag", "an equation row")
-                        .with_parse_order(self.token_origins[after].start),
+                        .with_parse_order(self.token_origins.order(after)),
                 );
             }
         }
@@ -7782,7 +8027,7 @@ impl Parser<'_> {
                 // grammar needs at least one `equation` row before the element is
                 // combined.
                 let lag_span = self.tokens[self.i].span;
-                let lag_order = self.token_origins[self.i].start;
+                let lag_order = self.token_origins.order(self.i);
                 let lag = self.take_int();
                 if lag.is_none() && !self.at_ident_ci("lag") {
                     refuses.push(
@@ -7815,7 +8060,7 @@ impl Parser<'_> {
             return;
         }
         if self.at_ident_ci("equation") {
-            let row_order = self.token_origins[self.i].start;
+            let row_order = self.token_origins.order(self.i);
             let row = self.read_svar_equation();
             match out.last_mut() {
                 Some(SvarIdentificationElement::ExclusionLag { equations, .. }) => {
@@ -7900,7 +8145,7 @@ impl Parser<'_> {
         let end = self.block_end_after_consume();
         let parse_order = self
             .at(TokenKind::Semi)
-            .then(|| self.token_origins[self.i].start);
+            .then(|| self.token_origins.order(self.i));
         self.eat(TokenKind::Semi);
         SvarEquation {
             parse_order,
@@ -7969,7 +8214,7 @@ impl Parser<'_> {
                 let lex = self.lexeme(&tok).to_string();
                 stray_keywords.push(
                     ShapeRefuse::new(tok.span, "conditional_forecast_paths", "a var row")
-                        .with_parse_order(self.token_origins[self.i].start),
+                        .with_parse_order(self.token_origins.order(self.i)),
                 );
                 let _ = lex;
                 self.bump_until_semi();
@@ -7995,7 +8240,8 @@ impl Parser<'_> {
             shape_refuses.push(
                 ShapeRefuse::new(end_tok, "conditional_forecast_paths", "a var row")
                     .with_parse_order(
-                        self.token_origins[body_end_i.min(self.tokens.len() - 1)].start,
+                        self.token_origins
+                            .order(body_end_i.min(self.tokens.len() - 1)),
                     ),
             );
         }
@@ -8028,7 +8274,7 @@ impl Parser<'_> {
                 parse_order: self
                     .completed_block_separator
                     .filter(|(end, after)| body_i <= *end && *end < *after && *after == saved)
-                    .map(|_| self.token_origins[saved.saturating_sub(1)].start),
+                    .map(|_| self.token_origins.order(saved.saturating_sub(1))),
                 span: Span {
                     start: opener_span.start,
                     end,
@@ -8045,7 +8291,7 @@ impl Parser<'_> {
         }
         let row_start = self.i;
         let start = self.current_start();
-        let shape_parse_order = self.token_origins[self.i].start;
+        let shape_parse_order = self.token_origins.order(self.i);
         let parse_issues_before = self.model.parse_issues.len();
         let path_errors_before = self.model.path_parse_errors.len();
         self.bump();
@@ -8143,7 +8389,7 @@ impl Parser<'_> {
             parse_order = (self.at(TokenKind::Semi)
                 && self.model.parse_issues.len() == parse_issues_before
                 && value_expressions.iter().all(|value| value.completed))
-            .then(|| self.token_origins[self.i].start);
+            .then(|| self.token_origins.order(self.i));
             self.eat(TokenKind::Semi);
         }
         if parse_order.is_some()
@@ -8201,7 +8447,7 @@ impl Parser<'_> {
     }
 
     /// `change_type(type) name_list;`
-    fn parse_change_type(&mut self) {
+    fn parse_change_type(&mut self, inputs: &mut TypeChangeInputs) {
         let parse_order = self.i;
         let start = self.current_start();
         self.bump();
@@ -8241,27 +8487,48 @@ impl Parser<'_> {
                 ChangeTypeKind::VarexoDet => EstimatedNameRole::Other,
             };
             let statement = Span { start, end };
-            // Official `change_type` exits before `changeType` when the name is
-            // unknown or already used in an expression. Only a change that
-            // would stick updates the type history and the declaration lists.
-            let restored: Vec<Name> = names
-                .iter()
-                .filter(|(name, _)| self.change_type_succeeds(*name))
-                .map(|(name, _)| *name)
-                .collect();
-            let kind = change_type_event_kind(new_type);
-            let used_names = names
-                .iter()
-                .filter(|(name, _)| self.symbol_used_in_expression(*name))
-                .map(|(name, _)| *name)
-                .collect();
-            let known_names = names
-                .iter()
-                .filter(|(name, _)| self.symbol_is_declared(*name))
-                .map(|(name, _)| *name)
-                .collect();
-            for name in restored {
-                if !self
+            // Capture every role before applying this list. A repeated name
+            // has the same answer at each of its positions in this command.
+            inputs.used.resize(self.intern.len(), false);
+            inputs.nodes = self
+                .constructors
+                .visit_type_change_reads(inputs.nodes, |name| {
+                    #[cfg(test)]
+                    TYPE_CHANGE_READS.update(|count| count + 1);
+                    inputs.used[name.index()] = true;
+                });
+            for exit in &self.model.surgery_exits[inputs.exits..] {
+                inputs.used[exit.name.index()] = true;
+            }
+            inputs.exits = self.model.surgery_exits.len();
+            let mut restored = Vec::new();
+            let mut used_names = Vec::new();
+            let mut known_names = Vec::new();
+            for &(name, _) in &names {
+                let used = inputs.used[name.index()]
+                    || self
+                        .constructor_locals
+                        .contains_key(&(DataTreeScope::Dynamic, name));
+                if used {
+                    used_names.push(name);
+                }
+                if self.symbol_is_declared(name) {
+                    known_names.push(name);
+                    if !used {
+                        restored.push(name);
+                    }
+                }
+            }
+
+            // Consecutive type flips can move a declaration between lists
+            // without removing its name. Recheck membership after other work.
+            if inputs.end != Some(parse_order) {
+                inputs.listed.clear();
+            }
+            inputs.end = Some(self.i);
+            if !restored.is_empty() && inputs.listed.is_empty() {
+                inputs.listed.resize(self.intern.len(), false);
+                for decl in self
                     .model
                     .endogenous
                     .iter()
@@ -8269,9 +8536,16 @@ impl Parser<'_> {
                     .chain(&self.model.deterministic_exogenous)
                     .chain(&self.model.parameters)
                     .chain(&self.model.retyped_trend_decls)
-                    .any(|decl| decl.name == name)
+                {
+                    inputs.listed[decl.name.index()] = true;
+                }
+            }
+            let kind = change_type_event_kind(new_type);
+            for name in restored {
+                if !inputs.listed[name.index()]
                     && let Some(declaration) = self.model.retyped_declaration(name)
                 {
+                    inputs.listed[name.index()] = true;
                     self.model.retyped_trend_decls.push(declaration);
                 }
                 self.symbol_roles.insert(name, role);
@@ -8296,81 +8570,11 @@ impl Parser<'_> {
         }
     }
 
-    /// `change_type` applies when the name is already declared and no earlier
-    /// expression has used it. An `initval` / `endval` left-hand name is an
-    /// assignment, not that use.
-    fn change_type_succeeds(&self, name: Name) -> bool {
-        self.symbol_is_declared(name) && !self.symbol_used_in_expression(name)
-    }
-
     fn symbol_is_declared(&self, name: Name) -> bool {
         // This table contains only symbols encountered so far in parser
         // execution, including functions and implicit locals. Written offsets
         // cannot establish that order across repeated macro expansions.
         self.generated_policy_discount == Some(name) || self.model.final_symbol_kind(name).is_some()
-    }
-
-    fn symbol_used_in_expression(&self, name: Name) -> bool {
-        if self
-            .model
-            .surgery_exits
-            .iter()
-            .any(|exit| exit.name == name)
-        {
-            return true;
-        }
-        let mut ids: Vec<ExprId> = Vec::new();
-        for eq in &self.model.equations {
-            ids.extend(eq.lhs_expr);
-            ids.extend(eq.rhs_expr);
-        }
-        for removed in self
-            .model
-            .equation_surgery
-            .iter()
-            .flat_map(|statement| &statement.removed)
-        {
-            ids.extend(removed.equation.lhs_expr);
-            ids.extend(removed.equation.rhs_expr);
-        }
-        for var in &self.model.nonstationary_vars {
-            ids.extend(var.deflator);
-        }
-        for row in &self.model.ramsey_constraints {
-            ids.extend(row.expr);
-        }
-        for assignment in self
-            .model
-            .param_assignments
-            .iter()
-            .chain(&self.model.helper_assignments)
-            .chain(&self.model.initval)
-            .chain(&self.model.endval)
-            .filter(|assignment| !assignment.native)
-        {
-            ids.extend(assignment.expr);
-        }
-        ids.extend(self.model.planner_objective_expr);
-        for entry in self
-            .model
-            .histval
-            .iter()
-            .chain(&self.model.filter_initial_state)
-        {
-            ids.extend(entry.expr);
-        }
-        for stmt in &self.model.shock_stmts {
-            ids.extend(stmt.rhs_expr);
-        }
-        for row in &self.model.optim_weights {
-            ids.extend(row.expr);
-        }
-        ids.into_iter().any(|id| {
-            self.model
-                .exprs
-                .walk_idents(id)
-                .any(|ident| ident.name == name)
-        })
     }
 
     /// Move one declaration onto the list its new type belongs to.
@@ -9057,7 +9261,7 @@ impl Parser<'_> {
                     "estimated_params_remove",
                     "at least one removal row",
                 )
-                .with_parse_order(self.token_origins[body_end_i].start),
+                .with_parse_order(self.token_origins.order(body_end_i)),
             );
         }
         self.model.estimated_params_remove_span = Some(Span {
@@ -9261,8 +9465,8 @@ impl Parser<'_> {
                         );
                     }
                     if self.model.planner_discount.is_none() {
-                        let known = self.fold_known_params();
-                        if let Some(v) = self.fold_expr(id, &known).filter(|v| v.is_finite()) {
+                        self.fold_known_params();
+                        if let Some(v) = self.fold_expr(id).filter(|v| v.is_finite()) {
                             self.model.planner_discount = Some(v);
                             self.record_setting_receipt(
                                 "planner_discount_value",
@@ -9474,26 +9678,33 @@ impl Parser<'_> {
         }
     }
 
-    fn fold_known_params(&self) -> HashMap<Name, f64> {
-        let mut known = HashMap::new();
-        for a in &self.model.param_assignments {
+    // Top-level assignments are append-only. An assignment reads exactly
+    // the prefix before it, including a previous value of its own target.
+    fn fold_known_params(&mut self) {
+        self.model.parameter_input_count = self.model.param_assignments.len();
+        for a in &self.model.param_assignments[self.folded_assignments..] {
+            if self.folded_assignments.is_multiple_of(256) && self.cancelled() {
+                return;
+            }
+            #[cfg(test)]
+            PARAMETER_FOLDS.set(PARAMETER_FOLDS.get() + 1);
             let value = a
                 .expr
-                .and_then(|id| self.fold_expr(id, &known))
+                .and_then(|id| self.fold_expr(id))
                 .filter(|v| v.is_finite());
             match value {
                 Some(v) => {
-                    known.insert(a.name, v);
+                    self.known_params.insert(a.name, v);
                 }
                 None => {
-                    known.remove(&a.name);
+                    self.known_params.remove(&a.name);
                 }
             }
+            self.folded_assignments += 1;
         }
-        known
     }
 
-    fn fold_expr(&self, id: ExprId, known: &HashMap<Name, f64>) -> Option<f64> {
+    fn fold_expr(&self, id: ExprId) -> Option<f64> {
         if let Some(v) = self.model.exprs.get(id).interned {
             return Some(v);
         }
@@ -9507,18 +9718,18 @@ impl Parser<'_> {
                 if *timing != 0 {
                     return None;
                 }
-                known.get(name).copied()
+                self.known_params.get(name).copied()
             }
             ExprKind::Unary { op, arg } => {
-                let v = self.fold_expr(*arg, known)?;
+                let v = self.fold_expr(*arg)?;
                 Some(match op {
                     UnOp::Pos => v,
                     UnOp::Neg => -v,
                 })
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l = self.fold_expr(*lhs, known)?;
-                let r = self.fold_expr(*rhs, known)?;
+                let l = self.fold_expr(*lhs)?;
+                let r = self.fold_expr(*rhs)?;
                 match op {
                     BinOp::Add => Some(l + r),
                     BinOp::Sub => Some(l - r),
@@ -9569,7 +9780,6 @@ impl Parser<'_> {
         value_start: usize,
         target: EstimatedParamsTarget,
         parsed: &[(usize, usize, ExprId)],
-        known: &HashMap<Name, f64>,
     ) -> crate::engine::language::model::EstimatedParamRetention {
         use crate::engine::language::model::{EstimatedParamRetention, EstimatedParamSlot};
         let mut ranges = Vec::new();
@@ -9663,7 +9873,7 @@ impl Parser<'_> {
                     token_end,
                     expr,
                     known_value: expr
-                        .and_then(|id| self.fold_expr(id, known))
+                        .and_then(|id| self.fold_expr(id))
                         .filter(|value| value.is_finite()),
                 });
             }
@@ -9697,7 +9907,7 @@ impl Parser<'_> {
                             "estimated_params_remove",
                             "syntax error, unexpected ';'",
                         )
-                        .with_parse_order(self.token_origins[i].start),
+                        .with_parse_order(self.token_origins.order(i)),
                     );
                 }
                 entry_start = self.tokens[i].span.end;
@@ -9717,7 +9927,7 @@ impl Parser<'_> {
                             "estimated_params_remove",
                             "syntax error, unexpected END, expecting ';'",
                         )
-                        .with_parse_order(self.token_origins[end_i].start),
+                        .with_parse_order(self.token_origins.order(end_i)),
                     );
                 }
                 break;
@@ -9732,7 +9942,7 @@ impl Parser<'_> {
                         "estimated_params_remove",
                         "a parameter, stderr, skew, or corr row",
                     )
-                    .with_parse_order(self.token_origins[stmt_start].start),
+                    .with_parse_order(self.token_origins.order(stmt_start)),
                 );
                 entry_start = entry_end;
                 i += 1;
@@ -9868,13 +10078,13 @@ impl Parser<'_> {
         }
         self.i = saved;
 
-        let known = self.fold_known_params();
+        self.fold_known_params();
         let init_expr = value_exprs.first().copied();
         let lower_expr = value_exprs.get(1).copied();
         let upper_expr = value_exprs.get(2).copied();
         let retained =
-            self.retain_estimated_slots(start_i, end_i, value_start, target, &parsed_slots, &known);
-        let fold = |id: Option<ExprId>| id.and_then(|e| self.fold_expr(e, &known));
+            self.retain_estimated_slots(start_i, end_i, value_start, target, &parsed_slots);
+        let fold = |id: Option<ExprId>| id.and_then(|e| self.fold_expr(e));
         Some(EstimatedParam {
             symbol_type_context: self.model.symbol_context(),
             name,
@@ -10128,7 +10338,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_shock_var_stmt(&mut self, end_i: usize) -> Option<ShockStmt> {
         let row_i = self.i;
-        let parse_order = self.token_origins[self.i].start;
+        let parse_order = self.token_origins.order(self.i);
         let start = self.current_start();
         self.bump();
         let mut names = Vec::new();
@@ -10161,9 +10371,9 @@ impl Parser<'_> {
         if rhs_expr.is_none() && names.len() == 1 && self.i < end_i && self.at_ident_ci("stderr") {
             let stderr_i = self.i;
             self.bump();
-            let (expr, _) = self.parse_folded_rhs();
-            rhs_expr = expr;
-            if name_complete && self.at(TokenKind::Semi) && self.i < end_i && expr.is_some() {
+            // Stderr keeps the expression for analysis, never a folded RHS.
+            rhs_expr = self.parse_expr();
+            if name_complete && self.at(TokenKind::Semi) && self.i < end_i && rhs_expr.is_some() {
                 self.model
                     .format_rows
                     .extend([row_i..stderr_i, stderr_i..self.i + 1]);
@@ -10200,7 +10410,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_shock_corr_stmt(&mut self, end_i: usize) -> Option<ShockStmt> {
         let row_i = self.i;
-        let parse_order = self.token_origins[self.i].start;
+        let parse_order = self.token_origins.order(self.i);
         let start = self.current_start();
         self.bump();
         let mut names = Vec::new();
@@ -10250,7 +10460,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_shock_skew_stmt(&mut self, end_i: usize) -> Option<ShockStmt> {
         let row_i = self.i;
-        let parse_order = self.token_origins[self.i].start;
+        let parse_order = self.token_origins.order(self.i);
         let start = self.current_start();
         self.bump();
         let mut names = Vec::new();
@@ -10293,8 +10503,8 @@ impl Parser<'_> {
         let Some(id) = self.parse_expr() else {
             return (None, None);
         };
-        let known = self.fold_known_params();
-        let folded = self.fold_expr(id, &known).filter(|v| v.is_finite());
+        self.fold_known_params();
+        let folded = self.fold_expr(id).filter(|v| v.is_finite());
         (Some(id), folded)
     }
 
@@ -10381,7 +10591,7 @@ impl Parser<'_> {
             let mut replacement = Vec::new();
             let checkpoints = emitted
                 .as_ref()
-                .map(|token| token.source.comment_checkpoints.as_slice())
+                .map(|token| token.source.comment_checkpoints())
                 .or(self.raw_comment_checkpoints.as_deref());
             for mut token in crate::engine::language::lexer::tokenize_from(source, end, checkpoints)
             {
@@ -10417,8 +10627,11 @@ impl Parser<'_> {
                 }
                 replacement.push(token);
             }
-            let origin = self.token_origins[at.saturating_sub(1)].start
-                ..self.token_origins[after.min(self.token_origins.len() - 1)].end;
+            let origin = self.token_origins.order(at.saturating_sub(1))
+                ..self
+                    .token_origins
+                    .range(after.min(self.token_origins.len() - 1))
+                    .end;
             let origins = (0..replacement.len()).map(|_| origin.clone());
             self.tokens.splice(at..after, replacement);
             self.token_origins.splice(at..after, origins);
@@ -10440,15 +10653,15 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_top_assignment(&mut self) {
-        let head = self.tokens[self.i].text(self.src).to_string();
-        let name = self.intern.intern(&head);
+    fn parse_top_assignment(&mut self, checked: Option<Name>) {
+        let name =
+            checked.unwrap_or_else(|| self.intern.intern(self.tokens[self.i].text(self.src)));
         self.in_native_assignment =
             !self.is_statement_head_symbol(name) && self.generated_policy_discount != Some(name);
-        let assignment = if self.assignment_head_is_native(name) {
+        let assignment = if checked.is_none() && self.assignment_head_is_native(name) {
             self.parse_native_line_assignment()
         } else {
-            self.parse_named_assignment()
+            self.parse_named_assignment(checked)
         };
         self.in_native_assignment = false;
         let Some(assignment) = assignment else {
@@ -10526,8 +10739,19 @@ impl Parser<'_> {
         } else {
             start as u32
         };
-        let stmt_end = emitted.as_ref().map_or(region_end as u32, |token| {
-            token.source.written_end(region_end).max(tok.span.end)
+        // The native scanner stops at LF. Neither byte of the final CRLF is
+        // part of the assignment's written range, including copied macro text.
+        let written_end = if native_src
+            .as_bytes()
+            .get(region_end.saturating_sub(1)..=region_end)
+            == Some(b"\r\n")
+        {
+            region_end - 1
+        } else {
+            region_end
+        };
+        let stmt_end = emitted.as_ref().map_or(written_end as u32, |token| {
+            token.source.written_end(written_end).max(tok.span.end)
         });
         let expression = native_src
             .get(eq_end as usize..region_end)
@@ -10550,8 +10774,8 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_named_assignment(&mut self) -> Option<Assignment> {
-        if self.refuse_active_row(self.in_dynare_block) {
+    fn parse_named_assignment(&mut self, checked: Option<Name>) -> Option<Assignment> {
+        if checked.is_none() && self.refuse_active_row(self.in_dynare_block) {
             return None;
         }
         if !self.looks_like_assignment_start() {
@@ -10560,8 +10784,7 @@ impl Parser<'_> {
             return None;
         }
         let target_token = self.i;
-        let tok = self.bump();
-        let name = self.lexeme(&tok).to_string();
+        let target_span = self.bump_span();
         let rhs_start = self.tokens[self.i].span.end;
         self.eat(TokenKind::Eq);
         let expr_i = self.i;
@@ -10597,12 +10820,6 @@ impl Parser<'_> {
                 .src
                 .get(rhs_start as usize..rhs_end as usize)
                 .unwrap_or("");
-            let plain = tokenize(written);
-            let plain: Vec<_> = plain
-                .iter()
-                .filter(|token| token.kind != TokenKind::Eof)
-                .map(|token| token.kind)
-                .collect();
             let mut depth = 0i32;
             let balanced = self.tokens[expr_i..expr_end_i].iter().all(|token| {
                 match token.kind {
@@ -10643,10 +10860,10 @@ impl Parser<'_> {
                 expr,
                 crate::engine::language::model::AssignmentSyntax {
                     full_rhs: parsed_end_i == expr_end_i && balanced && last_ok && gaps_ok,
-                    written_plain_number: matches!(
-                        plain.as_slice(),
-                        [TokenKind::Number]
-                            | [TokenKind::Plus | TokenKind::Minus, TokenKind::Number]
+                    written_plain_number: written_plain_number(
+                        written,
+                        &self.tokens[expr_i..expr_end_i],
+                        self.src,
                     ),
                 },
             );
@@ -10667,27 +10884,30 @@ impl Parser<'_> {
             let issue_end = self
                 .tokens
                 .get(self.i.saturating_sub(1))
-                .filter(|token| token.kind != TokenKind::Eof && token.span.end >= tok.span.start)
+                .filter(|token| token.kind != TokenKind::Eof && token.span.end >= target_span.start)
                 .map(|token| token.span.end)
                 .unwrap_or(stmt_end);
             self.record_issue(ParseIssue {
-                kind: ParseIssueKind::MissingAssignSemi { name: name.clone() },
+                kind: ParseIssueKind::MissingAssignSemi {
+                    name: self.tokens[target_token].text(self.src).to_owned(),
+                },
                 span: Span {
-                    start: tok.span.start,
+                    start: target_span.start,
                     end: issue_end,
                 },
             });
         }
         self.eat(TokenKind::Semi);
         let expression = join_lexemes(self.src, &self.tokens[expr_i..expr_end_i]);
-        let id = self.intern.intern(&name);
+        let id =
+            checked.unwrap_or_else(|| self.intern.intern(self.tokens[target_token].text(self.src)));
         self.record_write(id, target_token);
         Some(Assignment {
             symbol_type_context: self.model.symbol_context(),
             name: id,
             expression,
             span: Span {
-                start: tok.span.start,
+                start: target_span.start,
                 end: stmt_end,
             },
             expr,
@@ -10733,9 +10953,9 @@ impl Parser<'_> {
             after -= 1;
         }
         self.refused_row_ends
-            .insert(self.token_origins[after].start);
+            .insert(self.token_origins.order(after));
         self.tokens.drain(from..after);
-        self.token_origins.drain(from..after);
+        self.token_origins.splice(from..after, []);
         self.i = from;
         true
     }
@@ -10743,7 +10963,7 @@ impl Parser<'_> {
     fn eat_refused_collected_row_end(&mut self) -> bool {
         if self
             .refused_row_ends
-            .contains(&self.token_origins[self.i].start)
+            .contains(&self.token_origins.order(self.i))
         {
             self.eat(TokenKind::Semi);
             true
@@ -10815,7 +11035,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_equation_statement(&mut self) -> Option<(Equation, Range<usize>)> {
+    fn parse_equation_statement(&mut self) -> Option<Equation> {
         if self.at(TokenKind::Semi) {
             self.bump();
             return None;
@@ -10924,7 +11144,7 @@ impl Parser<'_> {
 
         let raw = join_lexemes(self.src, &self.tokens[stmt_i..eq_end_i]);
         let mut eq = equation_from_statement(
-            &raw,
+            raw,
             Span {
                 start: stmt_start,
                 end: stmt_end,
@@ -10970,7 +11190,7 @@ impl Parser<'_> {
             }
             self.apply_occbin_parameters(&eq);
         }
-        Some((eq, stmt_i..stmt_end_i))
+        Some(eq)
     }
 
     fn apply_endogenous_tag(&mut self, name: Name, span: Span, token: usize, equation: usize) {
@@ -11070,7 +11290,7 @@ impl Parser<'_> {
 
     /// Exact `# symbol = model_expression ;` production. A refused row creates
     /// no equation, local definition, or target write. Recovery stops at `end`.
-    fn parse_model_local_definition(&mut self) -> Option<(Equation, Range<usize>)> {
+    fn parse_model_local_definition(&mut self) -> Option<Equation> {
         let from = self.i;
         let start = self.bump().span.start;
         if !self.at_local_symbol(true) {
@@ -11125,13 +11345,13 @@ impl Parser<'_> {
         let end = self.current_start();
         self.bump();
         let raw = join_lexemes(self.src, &self.tokens[from..to]);
-        let mut equation = equation_from_statement(&raw, Span { start, end }, from)?;
+        let mut equation = equation_from_statement(raw, Span { start, end }, from)?;
         equation.is_local = true;
         equation.model_local = true;
         equation.active_tokens = from..to;
         equation.lhs_expr = Some(lhs);
         equation.rhs_expr = rhs;
-        Some((equation, from..to))
+        Some(equation)
     }
 
     fn parse_expr_side(&mut self, stop: ExprStop) -> (Option<ExprId>, bool, bool) {
@@ -11309,13 +11529,35 @@ impl Parser<'_> {
     /// opener rules outrank the symbol table, which is why 7.1 refuses `end` (no `;`)
     /// followed by `shocks;` with `unexpected SHOCKS, expecting ';'`.
     fn at_block_opener(&self) -> bool {
-        let Some(keyword) = BLOCK_OPENERS.iter().find(|kw| self.at_ident_ci(kw)) else {
-            return false;
-        };
-        let after_bare_end = self.previous_ident_is("end");
-        if !after_bare_end && !self.starts_statement() {
+        if !self.at(TokenKind::Ident) {
             return false;
         }
+        // Only a statement head or the word after a bare end can start
+        // a new block. Macro directives leave that lexer state unchanged.
+        let previous = self.tokens[..self.i]
+            .iter()
+            .rev()
+            .find(|token| token.kind != TokenKind::MacroDir);
+        let after_bare_end = match previous {
+            None => false,
+            Some(token) if token.kind == TokenKind::Semi => false,
+            Some(token)
+                if token.kind == TokenKind::Ident
+                    && token.text(self.src).eq_ignore_ascii_case("end") =>
+            {
+                true
+            }
+            _ => return false,
+        };
+        #[cfg(test)]
+        OPENER_QUERIES.update(|n| n + 1);
+        let word = self.tokens[self.i].text(self.src);
+        let Some(keyword) = BLOCK_OPENERS
+            .iter()
+            .find(|kw| word.eq_ignore_ascii_case(kw))
+        else {
+            return false;
+        };
         if !after_bare_end
             && self.in_equation_body
             && self
@@ -11349,33 +11591,6 @@ impl Parser<'_> {
             return false;
         }
         after_bare_end || !(self.in_equation_body && self.peek_ident_is(k + 1, "end"))
-    }
-
-    /// The cursor sits at the head of a statement, where the pin's lexer is in
-    /// `INITIAL` after a `;`: the file's first token, or the token after that `;`.
-    /// Macro directives carry no token of their own once the file is expanded, so
-    /// they are stepped over. The other way into `INITIAL` is the word `end`, which
-    /// `previous_ident_is` reads.
-    fn starts_statement(&self) -> bool {
-        let mut k = self.i;
-        while k > 0 && self.tokens[k - 1].kind == TokenKind::MacroDir {
-            k -= 1;
-        }
-        k == 0 || self.tokens[k - 1].kind == TokenKind::Semi
-    }
-
-    /// The word just before the cursor is the spelling given, case-insensitively,
-    /// with macro directives stepped over.
-    fn previous_ident_is(&self, spelling: &str) -> bool {
-        let mut k = self.i;
-        while k > 0 && self.tokens[k - 1].kind == TokenKind::MacroDir {
-            k -= 1;
-        }
-        k > 0
-            && self.tokens[k - 1].kind == TokenKind::Ident
-            && self.tokens[k - 1]
-                .text(self.src)
-                .eq_ignore_ascii_case(spelling)
     }
 
     /// The word `ahead` tokens on is the spelling given, case-insensitively.
@@ -11656,7 +11871,13 @@ impl Parser<'_> {
             .map(|i| self.tokens[i].span.start)
     }
 
-    fn record_keyword_typos(&mut self) {
+    fn in_complete_block(&self, blocks: &std::cell::OnceCell<SpanCoverage>, byte: u32) -> bool {
+        blocks
+            .get_or_init(|| SpanCoverage::new(complete_block_ranges(&self.tokens, self.src)))
+            .contains(byte)
+    }
+
+    fn record_keyword_typos(&mut self, blocks: &std::cell::OnceCell<SpanCoverage>) {
         let mut check = Vec::new();
         if self.model.equations.is_empty() {
             check.push("model");
@@ -11676,18 +11897,11 @@ impl Parser<'_> {
         if check.is_empty() {
             return;
         }
-        let blocks = complete_block_ranges(&self.tokens, self.src);
         for (i, tok) in self.tokens.iter().enumerate() {
             if self.cancelled() {
                 return;
             }
-            if self.in_native_line_assignment(i) || self.in_verbatim_range(i) {
-                continue;
-            }
             if tok.kind != TokenKind::Ident {
-                continue;
-            }
-            if inside_span(tok.span.start, &blocks) {
                 continue;
             }
             let word = tok.text(self.src);
@@ -11697,11 +11911,17 @@ impl Parser<'_> {
             if !at_line_start_ident(self.src, tok.span) {
                 continue;
             }
-            let lower = word.to_ascii_lowercase();
-            let Some((_, correct)) = KEYWORD_TYPO_MAP.iter().find(|(t, _)| *t == lower) else {
+            let Some((_, correct)) = KEYWORD_TYPO_MAP
+                .iter()
+                .find(|(t, _)| word.eq_ignore_ascii_case(t))
+            else {
                 continue;
             };
-            if !check.iter().any(|c| c == correct) {
+            if !check.contains(correct)
+                || self.in_native_line_assignment(i)
+                || self.in_verbatim_range(i)
+                || self.in_complete_block(blocks, tok.span.start)
+            {
                 continue;
             }
             self.model.parse_issues.push(ParseIssue {
@@ -11714,63 +11934,30 @@ impl Parser<'_> {
         }
     }
 
-    fn record_missing_assign_semis(&mut self) {
+    fn record_missing_assign_semis(&mut self, blocks: &std::cell::OnceCell<SpanCoverage>) {
         let src = self.src;
-        let blocks = complete_block_ranges(&self.tokens, src);
-        let cmd_spans =
-            crate::engine::language::command_skip::command_stmt_spans(&self.tokens, src);
-        // Parsed family statements claim their own lines: a multi-line `sbvar` or
-        // `.prior(?)` option list is not a run of parameter assignments.
-        let mut family_spans: Vec<Span> = self.model.statement_spans();
-        family_spans.extend(cmd_spans);
-        family_spans.sort_by_key(|span| (span.start, span.end));
-        let trailing = trailing_code_line(&self.tokens, src);
-        let inactive = self.model.macro_discarded.clone();
-        let lines: Vec<&str> = src.split('\n').collect();
-        for (i, line) in lines.iter().enumerate() {
+        use crate::engine::language::command_skip::AssignmentContext;
+        let context = std::cell::OnceCell::new();
+        let family_spans = std::cell::OnceCell::new();
+        let reported = std::cell::OnceCell::new();
+        let mut lines = src.split('\n');
+        let mut next_start = 0usize;
+        while let Some(line) = lines.next() {
             if self.cancelled() {
                 return;
             }
-            let i = i as u32;
-            if trailing.is_some_and(|t| i > t) {
-                break;
-            }
-            let line_start = if i == 0 {
-                0
-            } else {
-                lines[..i as usize]
-                    .iter()
-                    .map(|l| l.len() + 1)
-                    .sum::<usize>() as u32
-            };
-            if inside_span(line_start, &blocks)
-                || inside_span(line_start, &family_spans)
-                || inside_span(line_start, inactive.as_deref().unwrap_or(&[]))
-            {
-                continue;
-            }
-            let trimmed_start = line.len() - line.trim_start().len();
-            let rest = &line[trimmed_start..];
+            // Count both CRLF bytes exactly once for the next line, but
+            // keep the separator out of this assignment's diagnostic.
+            let line_start = next_start as u32;
+            next_start += line.len() + 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let rest = line.trim_start();
             let Some(name) = leading_ident(rest) else {
                 continue;
             };
-            // The pin's lexer decides, as it reads, whether this line enters a
-            // Dynare statement: only a head declared **before** the line — and
-            // neither a mod-file local nor an external-function name — reaches the
-            // grammar's `symbol EQUAL expression`. Everything else is native MATLAB
-            // text, which 7.1 accepts however it reads, so the pass must not claim it.
-            if !self.declared_before(line_start, name) {
-                continue;
-            }
             let after_name = &rest[name.len()..];
             let after_ws = after_name.trim_start();
             if !after_ws.starts_with('=') || after_ws.starts_with("==") {
-                continue;
-            }
-            if ASSIGN_BLOCK_LIKE
-                .iter()
-                .any(|k| name.eq_ignore_ascii_case(k))
-            {
                 continue;
             }
             let rhs_raw = after_ws[1..].trim_start();
@@ -11778,46 +11965,85 @@ impl Parser<'_> {
             if rhs_code.ends_with(';') {
                 continue;
             }
-            if looks_like_matlab(rhs_raw) {
+            // Only a head declared before the line enters Dynare's
+            // assignment grammar. MATLAB, mod-file locals and external
+            // function names do not. A multi-line command or family
+            // statement also owns the option lines inside it.
+            if !self.declared_before(line_start, name)
+                || ASSIGN_BLOCK_LIKE
+                    .iter()
+                    .any(|k| name.eq_ignore_ascii_case(k))
+                || looks_like_matlab(rhs_raw)
+                || inside_span(
+                    line_start,
+                    self.model.macro_discarded.as_deref().unwrap_or(&[]),
+                )
+                || family_spans
+                    .get_or_init(|| SpanCoverage::new(self.model.statement_spans()))
+                    .contains(line_start)
+            {
                 continue;
             }
-            let mut j = i + 1;
-            while (j as usize) < lines.len() {
-                let next = lines[j as usize].trim();
-                if next.is_empty() {
-                    j += 1;
-                    continue;
-                }
-                let next_code = strip_line_comment(next).trim();
-                let follower = leading_ident(next_code).is_some_and(|id| {
-                    let after = next_code[id.len()..].trim_start();
-                    (after.starts_with('=') && !after.starts_with("=="))
-                        || ASSIGN_FOLLOWERS.iter().any(|f| id.eq_ignore_ascii_case(f))
-                        || (crate::engine::language::command_skip::is_parse_skip_command(id)
-                            && (after.starts_with('(') || after.starts_with(';')))
-                });
-                if follower {
-                    let end = line_start + line.len() as u32;
-                    let already = self.model.parse_issues.iter().any(|issue| {
-                        matches!(issue.kind, ParseIssueKind::MissingAssignSemi { .. })
-                            && issue.span.start <= end
-                            && line_start <= issue.span.end
-                    });
-                    if !already {
-                        self.model.parse_issues.push(ParseIssue {
-                            kind: ParseIssueKind::MissingAssignSemi {
-                                name: name.to_string(),
-                            },
-                            span: Span {
-                                start: line_start,
-                                end,
-                            },
-                        });
-                    }
-                }
+            let next = lines
+                .clone()
+                .take_while(|_| !self.cancelled())
+                .map(str::trim)
+                .find(|line| !line.is_empty());
+            let Some(next) = next else {
+                break;
+            };
+            let next_code = strip_line_comment(next).trim();
+            let follower = leading_ident(next_code).is_some_and(|id| {
+                let after = next_code[id.len()..].trim_start();
+                (after.starts_with('=') && !after.starts_with("=="))
+                    || ASSIGN_FOLLOWERS.iter().any(|f| id.eq_ignore_ascii_case(f))
+                    || ((after.starts_with('(') || after.starts_with(';'))
+                        && crate::engine::language::command_skip::is_parse_skip_command(id))
+            });
+            if !follower || self.in_complete_block(blocks, line_start) {
+                continue;
+            }
+            let boundaries = context.get_or_init(|| AssignmentContext::new(&self.tokens, src));
+            if boundaries
+                .terminal
+                .is_some_and(|offset| line_start > offset)
+            {
                 break;
             }
+            if boundaries.commands.contains(line_start) {
+                continue;
+            }
+            let span = Span {
+                start: line_start,
+                end: line_start + line.len() as u32,
+            };
+            // Only earlier parser issues can overlap. Each issue added
+            // here ends before the following line starts.
+            let earlier = reported.get_or_init(|| {
+                SpanCoverage::new(
+                    self.model
+                        .parse_issues
+                        .iter()
+                        .take_while(|_| !self.cancelled())
+                        .filter_map(|issue| {
+                            #[cfg(test)]
+                            CHECKED_SEPARATORS.update(|n| n + 1);
+                            matches!(issue.kind, ParseIssueKind::MissingAssignSemi { .. })
+                                .then_some(issue.span)
+                        })
+                        .collect(),
+                )
+            });
+            if !earlier.touches(span) {
+                self.model.parse_issues.push(ParseIssue {
+                    kind: ParseIssueKind::MissingAssignSemi {
+                        name: name.to_string(),
+                    },
+                    span,
+                });
+            }
         }
+        self.model.history.assignment_context = context.into_inner();
     }
 
     fn record_missing_shocks_semis(&mut self, from: usize, to: usize) {
@@ -11974,7 +12200,7 @@ impl Parser<'_> {
             if l_bp < min_bp {
                 break;
             }
-            self.bump();
+            self.advance();
             let rhs = match self.parse_bp(r_bp) {
                 Some(id) => id,
                 None => {
@@ -11992,7 +12218,7 @@ impl Parser<'_> {
                 // the following row or the block closer.
                 while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) && !self.at_block_stop()
                 {
-                    self.bump();
+                    self.advance();
                 }
                 return Some(self.alloc_error(span));
             }
@@ -12015,22 +12241,22 @@ impl Parser<'_> {
             } else {
                 UnOp::Neg
             };
-            let tok = self.bump();
+            let span = self.bump_span();
             let arg = match self.parse_bp(UNARY_BP) {
                 Some(id) => id,
                 None => {
                     self.refuse_model_argument_syntax();
-                    self.alloc_error(tok.span)
+                    self.alloc_error(span)
                 }
             };
             let span = Span {
-                start: tok.span.start,
+                start: span.start,
                 end: self.expr_span(arg).end,
             };
             return Some(self.alloc(ExprKind::Unary { op, arg }, span));
         }
         if self.at(TokenKind::LParen) {
-            let open = self.bump();
+            let open = self.bump_span();
             let parse_issues_before = self.model.parse_issues.len();
             let inner = self.parse_bp(0);
             if (inner.is_none() || !self.at(TokenKind::RParen))
@@ -12039,17 +12265,17 @@ impl Parser<'_> {
                 self.refuse_model_argument_syntax();
             }
             let end = if self.at(TokenKind::RParen) {
-                self.bump().span.end
+                self.bump_span().end
             } else {
                 inner
                     .map(|id| self.constructor_span(id).end)
-                    .unwrap_or(open.span.end)
+                    .unwrap_or(open.end)
             };
             if let Some(id) = inner {
                 self.constructor_spans.insert(
                     id,
                     Span {
-                        start: open.span.start,
+                        start: open.start,
                         end,
                     },
                 );
@@ -12057,21 +12283,13 @@ impl Parser<'_> {
             return inner;
         }
         if self.at(TokenKind::Number) {
-            let tok = self.bump();
-            let value = crate::engine::language::lexer::parse_numeric_literal(self.lexeme(&tok));
-            let id = self.alloc(ExprKind::Number, tok.span);
-            if let Some(value) = value {
-                self.model.numeric_literals.insert(id, value);
-            }
-            self.model
-                .numeric_literal_texts
-                .insert(id, self.lexeme(&tok).to_string());
-            return Some(id);
+            let index = self.advance();
+            return Some(self.alloc_number(index));
         }
         if self.at(TokenKind::String) {
             self.refuse_model_argument_syntax();
-            let tok = self.bump();
-            return Some(self.alloc(ExprKind::String, tok.span));
+            let span = self.bump_span();
+            return Some(self.alloc(ExprKind::String, span));
         }
         if self.at(TokenKind::Ident) {
             return Some(self.parse_ident_expr());
@@ -12098,63 +12316,60 @@ impl Parser<'_> {
     }
 
     fn is_expression_builtin(&self, name: &str) -> bool {
-        if self.in_steady_state_rhs {
-            is_dynare_expression_builtin(name)
-        } else {
-            is_builtin_function(name)
-        }
+        FunctionWord::classify(name).builtin(self.in_steady_state_rhs)
     }
 
     fn parse_ident_expr(&mut self) -> ExprId {
         if self.path_context.is_some() {
             return self.parse_path_ident_expr();
         }
-        let ident_order = self.i;
-        let tok = self.bump();
-        let lexeme = self.lexeme(&tok).to_string();
+        let ident_order = self.advance();
+        let ident_span = self.tokens[ident_order].span;
         // Inside a block the word `end` is the closer, never a name. `+ end + 0`
         // and `end = 0.1*y` are `syntax error, unexpected END`. `end;` is the
         // closer and never reaches here.
         // A bare `end` with no `;` is the closer that returns the lexer to
         // `INITIAL`. That shape keeps the missing-`end` diagnostic. `end` after
         // an operator, or `end = …`, is the END token inside the equation.
-        if self.in_equation_body && lexeme.eq_ignore_ascii_case("end") && !self.end_is_bare_closer()
+        if self.in_equation_body
+            && self.tokens[ident_order]
+                .text(self.src)
+                .eq_ignore_ascii_case("end")
+            && !self.end_is_bare_closer()
         {
             self.record_issue(ParseIssue {
                 kind: ParseIssueKind::UnexpectedEnd,
-                span: tok.span,
+                span: ident_span,
             });
         }
-        let name = self.intern.intern(&lexeme);
+        let lexeme = self.tokens[ident_order].text(self.src);
+        let name = self.intern.intern(lexeme);
         if lexeme.eq_ignore_ascii_case("nan") || lexeme.eq_ignore_ascii_case("inf") {
             if self.in_steady_state_rhs || !self.model_function_context {
-                return self.alloc(ExprKind::Number, tok.span);
+                return self.alloc_number(ident_order);
             }
             let token = if lexeme.eq_ignore_ascii_case("nan") {
                 "NAN_CONSTANT"
             } else {
                 "INF_CONSTANT"
             };
-            self.push_bison(tok.span, format!("syntax error, unexpected {token}"));
-            return self.alloc(ExprKind::Error, tok.span);
+            self.push_bison(ident_span, format!("syntax error, unexpected {token}"));
+            return self.alloc(ExprKind::Error, ident_span);
         }
         if self.in_dynare_block && lexeme == "dsge_prior_weight" {
-            self.model.reserved_block_symbol_uses.push(tok.span);
+            self.model.reserved_block_symbol_uses.push(ident_span);
         }
-        if self.in_steady_state_rhs {
-            if lexeme.eq_ignore_ascii_case("nan") || lexeme.eq_ignore_ascii_case("inf") {
-                return self.alloc(ExprKind::Number, tok.span);
-            }
-            if let Some(token) = self.ss_block_word_token(self.i - 1)
-                && !Self::ss_symbol_token(token)
-                && !is_dynare_expression_builtin(&lexeme)
-            {
-                self.push_bison(tok.span, format!("syntax error, unexpected {token}"));
-                return self.alloc(ExprKind::Error, tok.span);
-            }
+        let word = FunctionWord::classify(lexeme);
+        if self.in_steady_state_rhs
+            && let Some(token) = self.ss_block_word_token(ident_order)
+            && !Self::ss_symbol_token(token)
+            && word != FunctionWord::Ordinary
+        {
+            self.push_bison(ident_span, format!("syntax error, unexpected {token}"));
+            return self.alloc(ExprKind::Error, ident_span);
         }
         if (self.in_steady_state_rhs || self.model_function_context)
-            && is_dynare_expression_builtin(&lexeme)
+            && word == FunctionWord::Ordinary
             && !self.at(TokenKind::LParen)
         {
             let (span, unexpected) = self.ss_unexpected_token(self.i);
@@ -12162,7 +12377,7 @@ impl Parser<'_> {
                 span,
                 format!("syntax error, unexpected {unexpected}, expecting '('"),
             );
-            return self.alloc(ExprKind::Error, tok.span);
+            return self.alloc(ExprKind::Error, ident_span);
         }
         if self.at(TokenKind::Dot)
             && (self.in_steady_state_rhs
@@ -12170,10 +12385,10 @@ impl Parser<'_> {
                 || self.peek_kind(1) == Some(TokenKind::Ident))
         {
             if self.in_steady_state_rhs || self.model_function_context {
-                let mut qualified = lexeme;
-                let mut span = tok.span;
+                let mut qualified = lexeme.to_owned();
+                let mut span = ident_span;
                 while self.at(TokenKind::Dot) {
-                    self.bump();
+                    self.advance();
                     if !self.at(TokenKind::Ident)
                         || self
                             .ss_block_word_token(self.i)
@@ -12183,18 +12398,14 @@ impl Parser<'_> {
                         self.push_bison(bad_span, format!("syntax error, unexpected {unexpected}"));
                         return self.alloc(ExprKind::Error, span);
                     }
-                    let next = self.bump();
+                    let next = self.advance();
                     qualified.push('.');
-                    qualified.push_str(self.lexeme(&next));
-                    span.end = next.span.end;
+                    qualified.push_str(self.tokens[next].text(self.src));
+                    span.end = self.tokens[next].span.end;
                 }
                 if self.at(TokenKind::LParen) {
                     let callee = self.intern.intern(&qualified);
-                    return self.parse_call(
-                        callee,
-                        Token::with_lexeme(TokenKind::Ident, span, qualified),
-                        ident_order,
-                    );
+                    return self.parse_call(callee, span, ident_order);
                 }
                 if self.model_function_context {
                     let (bad_span, unexpected) = self.ss_unexpected_token(self.i);
@@ -12210,86 +12421,95 @@ impl Parser<'_> {
                 self.model.namespace_qualified_exprs.insert(expr);
                 return expr;
             }
-            self.bump();
-            let rhs = self.bump();
-            let rhs_lex = self.lexeme(&rhs).to_string();
+            self.advance();
+            let rhs = self.advance();
             let span = Span {
-                start: tok.span.start,
-                end: rhs.span.end,
+                start: ident_span.start,
+                end: self.tokens[rhs].span.end,
             };
             self.retain_fact_receipt("namespace_callback", self.i, Vec::new());
-            self.model
-                .namespace_qualified
-                .push((format!("{lexeme}.{rhs_lex}"), span));
+            self.model.namespace_qualified.push((
+                format!(
+                    "{}.{}",
+                    self.intern.get(name),
+                    self.tokens[rhs].text(self.src)
+                ),
+                span,
+            ));
             let expr = self.alloc(ExprKind::Error, span);
             self.model.namespace_qualified_exprs.insert(expr);
             return expr;
         }
-        let becoming_call = self.at(TokenKind::LParen)
-            && (!self.looks_like_timing()
-                || self.model.final_symbol_kind(name) == Some("external_function")
+        let parens = self.at(TokenKind::LParen);
+        let timing = parens && self.looks_like_timing();
+        let mut kind = if parens && !timing {
+            None
+        } else {
+            self.model.final_symbol_kind(name)
+        };
+        let becoming_call = parens
+            && (!timing
+                || kind == Some("external_function")
                 || (!self.model_function_context
                     && !self.in_native_assignment
-                    && !self.is_known_symbol(name)));
+                    && !self.known_with_kind(name, kind)));
         if !self.model_function_context
             && !self.in_native_assignment
             && !becoming_call
             && !self.in_epilogue
-            && !self.is_expression_builtin(&lexeme)
-            && !self.is_known_symbol(name)
-            && !self.model.mod_file_locals.contains(&name)
+            && !word.builtin(self.in_steady_state_rhs)
+            && !self.known_with_kind(name, kind)
         {
+            let local = crate::engine::language::model::SymbolKind::ModFileLocal;
             self.model.mod_file_locals.push(name);
-            self.record_symbol_declaration(
-                name,
-                tok.span,
-                crate::engine::language::model::SymbolKind::ModFileLocal,
-            );
+            self.record_symbol_declaration(name, ident_span, local);
+            kind = Some(local.as_str());
         }
-        if !self.at(TokenKind::LParen) {
-            return self.alloc(
-                ExprKind::Ident {
-                    name,
-                    timing: 0,
-                    ident_span: tok.span,
-                    timing_span: None,
-                },
-                tok.span,
-            );
+        if !parens {
+            return self.alloc_read(name, ident_order, None, kind);
         }
+        let lexeme = self.intern.get(name);
         if lexeme.eq_ignore_ascii_case("expectation") && self.looks_like_expectation() {
-            return self.parse_expectation(tok, ident_order);
+            return self.parse_expectation(ident_span, ident_order);
         }
         if lexeme.eq_ignore_ascii_case("steady_state") {
-            return self.parse_steady_state(tok, ident_order);
+            return self.parse_steady_state(ident_span, ident_order);
         }
-        if let Some(kind) = pac_parser::named_operator_kind(&lexeme) {
-            return self.parse_named_model_operator(tok, name, kind);
+        if let Some(kind) = pac_parser::named_operator_kind(lexeme) {
+            return self.parse_named_model_operator(ident_span, name, kind);
         }
-        if !becoming_call && self.looks_like_timing() && !self.is_expression_builtin(&lexeme) {
-            return self.parse_timing(name, tok);
+        if !becoming_call && !word.builtin(self.in_steady_state_rhs) {
+            let suffix = self.parse_signed_int_in_parens();
+            self.refuse_ss_variable_call(
+                name,
+                Span {
+                    start: ident_span.start,
+                    end: suffix.1.end,
+                },
+            );
+            return self.alloc_read(name, ident_order, Some(suffix), kind);
         }
-        self.parse_call(name, tok, ident_order)
+        self.parse_call(name, ident_span, ident_order)
     }
 
-    fn parse_expectation(&mut self, kw: Token, order: usize) -> ExprId {
+    fn parse_expectation(&mut self, kw: Span, order: usize) -> ExprId {
         let issues = self.model.parse_issues.len();
         let (shift, _) = self.parse_signed_int_in_parens();
         self.eat(TokenKind::LParen);
         let arg = match self.parse_expr() {
             Some(id) => id,
-            None => self.alloc_error(kw.span),
+            None => self.alloc_error(kw),
         };
         let completed = self.at(TokenKind::RParen) && !self.pac_expr_has_error(arg);
         let end = if self.at(TokenKind::RParen) {
-            self.bump().span.end
+            self.bump_span().end
         } else {
             self.expr_span(arg).end
         };
         let id = self.alloc(
             ExprKind::Expectation { shift, arg },
             Span {
-                start: kw.span.start,
+                start: kw.start,
                 end,
             },
         );
@@ -12301,30 +12521,30 @@ impl Parser<'_> {
             self.model.function_calls.push(FunctionCall {
                 expr: id,
                 callback_order: self.i,
-                span: kw.span,
+                span: kw,
                 order,
             });
         }
         id
     }
 
-    fn parse_steady_state(&mut self, kw: Token, order: usize) -> ExprId {
+    fn parse_steady_state(&mut self, kw: Span, order: usize) -> ExprId {
         let issues = self.model.parse_issues.len();
         self.eat(TokenKind::LParen);
         let arg = match self.parse_expr() {
             Some(id) => id,
-            None => self.alloc_error(kw.span),
+            None => self.alloc_error(kw),
         };
         let completed = self.at(TokenKind::RParen) && !self.pac_expr_has_error(arg);
         let end = if self.at(TokenKind::RParen) {
-            self.bump().span.end
+            self.bump_span().end
         } else {
             self.expr_span(arg).end
         };
         let id = self.alloc(
             ExprKind::SteadyState { arg },
             Span {
-                start: kw.span.start,
+                start: kw.start,
                 end,
             },
         );
@@ -12356,7 +12576,7 @@ impl Parser<'_> {
                 crate::engine::language::model::SteadyStateAction {
                     order: self.i,
                     span: Span {
-                        start: kw.span.start,
+                        start: kw.start,
                         end,
                     },
                     exogenous,
@@ -12371,37 +12591,14 @@ impl Parser<'_> {
             self.model.function_calls.push(FunctionCall {
                 expr: id,
                 callback_order: self.i,
-                span: kw.span,
+                span: kw,
                 order,
             });
         }
         id
     }
 
-    fn parse_timing(&mut self, name: Name, ident: Token) -> ExprId {
-        let (timing, timing_span) = self.parse_signed_int_in_parens();
-        self.refuse_ss_variable_call(
-            name,
-            Span {
-                start: ident.span.start,
-                end: timing_span.end,
-            },
-        );
-        self.alloc(
-            ExprKind::Ident {
-                name,
-                timing,
-                ident_span: ident.span,
-                timing_span: Some(timing_span),
-            },
-            Span {
-                start: ident.span.start,
-                end: timing_span.end,
-            },
-        )
-    }
-
-    fn parse_call(&mut self, callee: Name, kw: Token, callee_order: usize) -> ExprId {
+    fn parse_call(&mut self, callee: Name, kw: Span, callee_order: usize) -> ExprId {
         let callee_token = self.i - 1;
         let parse_issues_before = self.model.parse_issues.len();
         let power_refusals_before = self.ungrouped_power_refusals;
@@ -12454,7 +12651,7 @@ impl Parser<'_> {
                         if self.at(TokenKind::LParen) {
                             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                         } else {
-                            self.bump();
+                            self.advance();
                         }
                     }
                     break;
@@ -12473,7 +12670,7 @@ impl Parser<'_> {
                         }
                         // The grammar refuses this separator before reading
                         // another argument. Recover without constructing it.
-                        self.bump();
+                        self.advance();
                         while !self.at(TokenKind::Eof)
                             && !self.at(TokenKind::Semi)
                             && !self.at_block_stop()
@@ -12482,12 +12679,12 @@ impl Parser<'_> {
                             if self.at(TokenKind::LParen) {
                                 self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                             } else {
-                                self.bump();
+                                self.advance();
                             }
                         }
                         break;
                     }
-                    self.bump();
+                    self.advance();
                     continue;
                 }
                 break;
@@ -12523,15 +12720,15 @@ impl Parser<'_> {
         }
         self.in_model_call_args = previous_argument_scope;
         if self.ungrouped_power_refusals != power_refusals_before {
-            return self.alloc_error(kw.span);
+            return self.alloc_error(kw);
         }
         let closed = self.at(TokenKind::RParen);
         let end = if closed {
-            self.bump().span.end
+            self.bump_span().end
         } else {
             args.last()
                 .map(|id| self.expr_span(*id).end)
-                .unwrap_or(kw.span.end)
+                .unwrap_or(kw.end)
         };
         if self.path_context.is_none()
             || args
@@ -12541,7 +12738,7 @@ impl Parser<'_> {
             self.refuse_ss_variable_call(
                 callee,
                 Span {
-                    start: kw.span.start,
+                    start: kw.start,
                     end,
                 },
             );
@@ -12549,9 +12746,9 @@ impl Parser<'_> {
         if self.model.parse_issues.len() == parse_issues_before {
             self.refuse_model_call(
                 callee,
-                kw.span,
+                kw,
                 Span {
-                    start: kw.span.start,
+                    start: kw.start,
                     end,
                 },
                 args.len(),
@@ -12562,7 +12759,7 @@ impl Parser<'_> {
             && !self.is_known_symbol(callee)
         {
             self.retain_fact_receipt("epilogue_unknown_call", self.i, Vec::new());
-            self.model.epilogue_undeclared_calls.push((callee, kw.span));
+            self.model.epilogue_undeclared_calls.push((callee, kw));
         }
         if self.model_function_context
             && self.implicit_function_names.contains(&callee)
@@ -12572,7 +12769,7 @@ impl Parser<'_> {
                 .iter()
                 .any(|stmt| stmt.name.is_some_and(|(name, _)| name == callee))
         {
-            self.record_shape_refusal(ShapeRefuse::official(kw.span, "external_function", format!("Before using {}() in the model block, you must first declare it via the external_function() statement", self.intern.get(callee))));
+            self.record_shape_refusal(ShapeRefuse::official(kw, "external_function", format!("Before using {}() in the model block, you must first declare it via the external_function() statement", self.intern.get(callee))));
         }
         if !self.model_function_context
             && !self.in_native_assignment
@@ -12588,7 +12785,7 @@ impl Parser<'_> {
             self.implicit_function_names.push(callee);
             self.record_symbol_declaration(
                 callee,
-                kw.span,
+                kw,
                 crate::engine::language::model::SymbolKind::ExternalFunction,
             );
             self.retain_last_symbol_occurrence(callee_token);
@@ -12617,7 +12814,7 @@ impl Parser<'_> {
         let id = self.alloc(
             ExprKind::Call { callee, args },
             Span {
-                start: kw.span.start,
+                start: kw.start,
                 end,
             },
         );
@@ -12629,7 +12826,7 @@ impl Parser<'_> {
             self.model.function_calls.push(FunctionCall {
                 expr: id,
                 callback_order: self.i,
-                span: kw.span,
+                span: kw,
                 order: callee_order,
             });
         }
@@ -12640,8 +12837,8 @@ impl Parser<'_> {
                     symbol_type_context: self.model.symbol_context(),
                     namespace: None,
                     name: callee,
-                    span: kw.span,
-                    ident_span: kw.span,
+                    span: kw,
+                    ident_span: kw,
                     lag_span: None,
                     constructed_lag: None,
                     lag: None,
@@ -12743,18 +12940,19 @@ impl Parser<'_> {
     }
 
     fn parse_signed_int_in_parens(&mut self) -> (i32, Span) {
-        let start = self.bump().span.start;
+        let start = self.bump_span().start;
         let mut sign = 1i32;
         if self.at(TokenKind::Plus) {
-            self.bump();
+            self.advance();
         } else if self.at(TokenKind::Minus) {
-            self.bump();
+            self.advance();
             sign = -1;
         }
-        let num = self.bump();
-        let mag: i32 = self.lexeme(&num).parse().unwrap_or(0);
+        let index = self.advance();
+        let num = &self.tokens[index];
+        let mag: i32 = self.lexeme(num).parse().unwrap_or(0);
         let end = if self.at(TokenKind::RParen) {
-            self.bump().span.end
+            self.bump_span().end
         } else {
             num.span.end
         };
@@ -12762,8 +12960,12 @@ impl Parser<'_> {
     }
 
     fn is_known_symbol(&self, name: Name) -> bool {
+        self.known_with_kind(name, self.model.final_symbol_kind(name))
+    }
+
+    fn known_with_kind(&self, name: Name, kind: Option<&str>) -> bool {
         self.generated_policy_discount == Some(name)
-            || self.model.final_symbol_kind(name).is_some()
+            || kind.is_some()
             || self
                 .model
                 .endogenous
@@ -12859,87 +13061,177 @@ impl Parser<'_> {
         ) || self.at_block_stop()
     }
 
-    fn alloc(&mut self, kind: ExprKind, span: Span) -> ExprId {
-        if self.in_steady_state_rhs
-            && !self.in_constructor_target
-            && let ExprKind::Ident {
-                name, ident_span, ..
-            } = &kind
-        {
-            self.model.steady_state_rhs_uses.push((
-                *name,
-                *ident_span,
-                self.model.symbol_context(),
-            ));
-        }
-        if !self.model_function_context
-            && !self.in_native_assignment
-            && !self.in_constructor_target
-            && self.path_context.is_none()
-            && let ExprKind::Ident {
-                name, ident_span, ..
-            } = &kind
-        {
-            self.model.outside_expression_callbacks.push(
-                crate::engine::language::model::OutsideExpressionCallback {
-                    name: *name,
-                    span: *ident_span,
-                    context: self.model.symbol_context(),
-                    order: self.i,
-                },
-            );
-            self.model.outside_expression_uses.push((
-                *name,
-                *ident_span,
-                self.model.symbol_context(),
-            ));
-            if matches!(
-                self.model.final_symbol_kind(*name),
-                Some("trend_var" | "log_trend_var")
-            ) {
-                self.retain_fact_receipt("trend_outside_callback", self.i, Vec::new());
-                self.model.trend_outside_uses.push((*name, *ident_span));
+    fn alloc_number(&mut self, index: usize) -> ExprId {
+        use crate::engine::language::lexer::parse_numeric_literal;
+        let token = &self.tokens[index];
+        let numeric = token.kind == TokenKind::Number;
+        let span = token.span;
+        let text: Arc<str> = token.text(self.src).into();
+        let value = parse_numeric_literal(&text);
+        // The constructor consumes the emitted spelling. Written folding
+        // may see a macro site at the same offsets, even for one number.
+        let written = self.src.get(span.start as usize..span.end as usize);
+        let interned = if written == Some(text.as_ref()) {
+            value
+        } else {
+            written.and_then(parse_numeric_literal)
+        };
+        let id = self.finish_alloc(
+            ExprKind::Number,
+            span,
+            interned,
+            Some(Leaf::Number(text.clone(), value)),
+        );
+        // NaN and Inf are parsed as constant expressions, not numeric tokens.
+        if numeric {
+            if let Some(value) = value {
+                self.model.numeric_literals.insert(id, value);
             }
+            // The constructor already owns this spelling in its data tree.
+            // Binding targets have no constructor and keep their own token.
+            let spelling = match self
+                .constructed
+                .get(&id)
+                .map(|&n| self.constructors.node(n))
+            {
+                Some(crate::engine::language::constructor::Node::Number(spelling)) => {
+                    spelling.clone()
+                }
+                _ => text,
+            };
+            self.model.numeric_literal_texts.insert(id, spelling);
         }
-        if self.model_function_context
-            && !self.in_constructor_target
-            && let ExprKind::Ident {
+        id
+    }
+
+    /// A timed identifier and a bare one both retain the exact token order
+    /// and symbol kind used to choose between a variable and a call.
+    fn alloc_read(
+        &mut self,
+        name: Name,
+        order: usize,
+        suffix: Option<(i32, Span)>,
+        kind: Option<&'static str>,
+    ) -> ExprId {
+        let ident_span = self.tokens[order].span;
+        let (timing, timing_span) = suffix.map_or((0, None), |(value, span)| (value, Some(span)));
+        let span = Span {
+            start: ident_span.start,
+            end: timing_span.map_or(ident_span.end, |s| s.end),
+        };
+        self.finish_alloc(
+            ExprKind::Ident {
                 name,
-                ident_span,
                 timing,
-                ..
-            } = &kind
-        {
+                ident_span,
+                timing_span,
+            },
+            span,
+            None,
+            Some(Leaf::Read { order, kind }),
+        )
+    }
+
+    /// Record the callback and decide whether construction is allowed at
+    /// that same event. Binding targets do not reach this point.
+    fn refuse_read(
+        &mut self,
+        id: ExprId,
+        order: usize,
+        kind: Option<&'static str>,
+        scope: DataTreeScope,
+    ) -> bool {
+        let expr = self.model.exprs.get(id);
+        let ExprKind::Ident {
+            name,
+            ident_span,
+            timing,
+            ..
+        } = expr.kind
+        else {
+            unreachable!("identifier read without an identifier")
+        };
+        let context = self.model.symbol_context();
+        if self.in_steady_state_rhs {
+            self.model
+                .steady_state_rhs_uses
+                .push((name, ident_span, context));
+        }
+        if self.model_function_context {
             self.model.model_expression_uses.push(
                 crate::engine::language::model::ModelExpressionUse {
-                    parse_order: self.tokens[..self.i]
-                        .iter()
-                        .rposition(|token| {
-                            token.kind == TokenKind::Ident && token.span == *ident_span
-                        })
-                        .unwrap_or(self.i),
+                    parse_order: order,
                     statement_id: self.model.statements.len(),
-                    name: *name,
-                    span: *ident_span,
-                    full_span: span,
-                    timing: *timing,
-                    context: self.model.symbol_context(),
+                    name,
+                    span: ident_span,
+                    full_span: expr.span,
+                    timing,
+                    context,
                     command: self.model_expression_command,
-                    scope: self.constructor_scope(),
+                    scope,
                 },
             );
-            if self.model.final_symbol_kind(*name) == Some("excluded") {
-                self.model
+            match kind {
+                Some("excluded") => self
+                    .model
                     .var_removed_model_uses
-                    .push((*name, *ident_span, self.i));
+                    .push((name, ident_span, self.i)),
+                Some("model_local_variable") => {
+                    if let Some(reads) = &mut self.model.history.local_reads {
+                        reads.push(self.model.model_expression_uses.len() - 1);
+                    }
+                }
+                _ => {}
             }
         }
+        if self.path_context.is_some() {
+            return kind != Some("parameters");
+        }
+        if self.model_function_context {
+            return matches!(
+                kind,
+                Some("external_function" | "mod_file_local" | "excluded")
+            ) || kind == Some("epilogue") && !self.in_epilogue
+                || self.in_epilogue
+                    && (kind.is_none()
+                        || matches!(kind, Some("varexo" | "varexo_det"))
+                        || self.model.heterogeneous_in_context(name, context))
+                || kind == Some("varexo_det") && timing != 0
+                || self.model_expression_command == "planner_objective"
+                    && (timing != 0
+                        || kind == Some("model_local_variable")
+                        || self.model.heterogeneous_in_context(name, context));
+        }
+        if self.in_native_assignment {
+            return false;
+        }
+        self.model.outside_expression_callbacks.push(
+            crate::engine::language::model::OutsideExpressionCallback {
+                name,
+                span: ident_span,
+                context,
+                order: self.i,
+            },
+        );
+        self.model
+            .outside_expression_uses
+            .push((name, ident_span, context));
+        if matches!(kind, Some("trend_var" | "log_trend_var")) {
+            self.retain_fact_receipt("trend_outside_callback", self.i, Vec::new());
+            self.model.trend_outside_uses.push((name, ident_span));
+        }
+        let refused = !self
+            .model
+            .outside_expression_kind_is_valid(name, context, kind);
+        if self.in_steady_state_rhs {
+            self.steady_state_read_refused |= refused;
+        }
+        refused
+    }
+
+    fn alloc(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        debug_assert!(self.in_constructor_target || !matches!(kind, ExprKind::Ident { .. }));
         let interned = match &kind {
-            ExprKind::Number => self
-                .src
-                .get(span.start as usize..span.end as usize)
-                .and_then(crate::engine::language::lexer::parse_numeric_literal)
-                .filter(|v| v.is_finite()),
             ExprKind::Unary { op, arg } => self.interned_value(*arg).map(|v| match op {
                 UnOp::Pos => v,
                 UnOp::Neg => -v,
@@ -12958,12 +13250,26 @@ impl Parser<'_> {
             }
             _ => None,
         };
+        self.finish_alloc(kind, span, interned, None)
+    }
+
+    fn finish_alloc(
+        &mut self,
+        kind: ExprKind,
+        span: Span,
+        interned: Option<f64>,
+        leaf: Option<Leaf>,
+    ) -> ExprId {
         let interned = interned.filter(|v| v.is_finite());
+        let used = self.model.exprs.len();
+        if matches!(used, 128 | 2048) {
+            self.reserve_expressions(used);
+        }
         let id = self.model.exprs.alloc_interned(kind, span, interned);
         if self.in_constructor_target {
             return id;
         }
-        self.construct_expr(id);
+        self.construct_expr(id, leaf);
         self.note_const_fold_errors(id);
         if self.refused_constructors.contains(&id)
             && let Some(context) = &mut self.path_context
@@ -12973,49 +13279,54 @@ impl Parser<'_> {
         id
     }
 
+    fn reserve_expressions(&mut self, used: usize) {
+        // The example corpus has roughly one expression per two tokens.
+        // Allow for denser model bodies, but never grow more than eightfold
+        // on a guess. A long native suffix may add no expressions at all.
+        let remaining = self.tokens.len().saturating_sub(self.i);
+        let additional = (remaining.saturating_mul(3) / 5).min(7 * used);
+        self.model.exprs.reserve(additional);
+        self.model
+            .constructor_receipts
+            .reserve_slots(used + additional);
+        self.constructed.reserve_slots(used + additional);
+        self.constructor_spans.reserve_slots(used + additional);
+        self.constructors.reserve(2 * additional / 3);
+        self.model
+            .model_expression_uses
+            .reserve_exact(additional / 2);
+    }
+
     fn interned_value(&self, id: ExprId) -> Option<f64> {
         self.model.exprs.get(id).interned
     }
 
-    fn construct_expr(&mut self, id: ExprId) {
+    fn construct_expr(&mut self, id: ExprId, leaf: Option<Leaf>) {
         let scope = self.constructor_scope();
-        self.model.constructor_scopes.insert(id, scope);
-        self.model.constructor_orders.insert(id, self.i);
-        self.model
-            .constructor_contexts
-            .insert(id, self.model.symbol_context());
-        let expr = self.model.exprs.get(id);
-        let name_refused = if let ExprKind::Ident { name, timing, .. } = expr.kind {
-            let kind = self.model.final_symbol_kind(name);
-            if self.path_context.is_some() {
-                kind != Some("parameters")
-            } else if self.model_function_context {
-                matches!(
-                    kind,
-                    Some("external_function" | "mod_file_local" | "excluded")
-                ) || kind == Some("epilogue") && !self.in_epilogue
-                    || self.in_epilogue
-                        && (kind.is_none()
-                            || matches!(kind, Some("varexo" | "varexo_det"))
-                            || self
-                                .model
-                                .heterogeneous_in_context(name, self.model.symbol_context()))
-                    || kind == Some("varexo_det") && timing != 0
-                    || self.model_expression_command == "planner_objective"
-                        && (timing != 0
-                            || kind == Some("model_local_variable")
-                            || self
-                                .model
-                                .heterogeneous_in_context(name, self.model.symbol_context()))
-            } else {
-                !self.in_native_assignment
-                    && !self
-                        .model
-                        .outside_expression_symbol_is_valid(name, self.model.symbol_context())
-            }
-        } else {
-            false
+        self.model.constructor_receipts.insert(
+            id,
+            ConstructorReceipt {
+                scope,
+                order: self.i,
+                symbols: self.model.symbol_context(),
+            },
+        );
+        let (literal, name_refused) = match leaf {
+            Some(Leaf::Number(text, value)) => (Some((text, value)), false),
+            Some(Leaf::Read { order, kind }) => (None, self.refuse_read(id, order, kind, scope)),
+            None => (None, false),
         };
+        let expr = self.model.exprs.get(id);
+        // A new literal can change the ordering of interned operands in
+        // a later constructor. Other scopes have independent identities.
+        if scope == DataTreeScope::General
+            && !matches!(
+                expr.kind,
+                ExprKind::Ident { .. } | ExprKind::Number | ExprKind::Unary { .. }
+            )
+        {
+            self.model.parameter_input_count = self.model.param_assignments.len();
+        }
         let written_span = match &expr.kind {
             ExprKind::Binary { lhs, rhs, .. } => Span {
                 start: self.constructor_span(*lhs).start,
@@ -13068,14 +13379,6 @@ impl Parser<'_> {
             self.refused_constructors.insert(id);
             self.constructors.opaque(id)
         } else {
-            // Tokens retain emitted literal spelling, including interpolation.
-            let literal = matches!(expr.kind, ExprKind::Number).then(|| {
-                let text = self.tokens[self.i.saturating_sub(1)].text(self.src);
-                (
-                    text,
-                    crate::engine::language::lexer::parse_numeric_literal(text),
-                )
-            });
             let ident_value = if let ExprKind::Ident { name, .. } = expr.kind {
                 self.model_function_context
                     .then(|| {
@@ -13093,7 +13396,7 @@ impl Parser<'_> {
                 &self.constructed,
                 literal,
                 ConstructorContext { scope, ident_value },
-                |name| self.intern.get(name).to_string(),
+                |name| self.intern.get(name),
             )
         };
         self.constructed.insert(id, node);
@@ -13214,7 +13517,7 @@ impl Parser<'_> {
                             opener.as_deref().unwrap_or("symbol list"),
                             "syntax error, unexpected '('",
                         )
-                        .with_parse_order(self.token_origins[from].start),
+                        .with_parse_order(self.token_origins.order(from)),
                     );
                     continue;
                 }
@@ -13230,7 +13533,7 @@ impl Parser<'_> {
                                     "syntax error, unexpected ')'",
                                 )
                                 .with_parse_order(
-                                    self.token_origins[self.i.saturating_sub(1)].start,
+                                    self.token_origins.order(self.i.saturating_sub(1)),
                                 ),
                             );
                         }
@@ -13301,7 +13604,7 @@ impl Parser<'_> {
                     let span = self.tokens[self.i].span;
                     self.record_shape_refusal(
                         ShapeRefuse::official(span, &cmd, message)
-                            .with_parse_order(self.token_origins[self.i].start),
+                            .with_parse_order(self.token_origins.order(self.i)),
                     );
                     self.bump();
                     continue;
@@ -13317,7 +13620,7 @@ impl Parser<'_> {
                         opener.as_deref().unwrap_or("symbol list"),
                         "syntax error, unexpected EQUAL",
                     )
-                    .with_parse_order(self.token_origins[self.i].start),
+                    .with_parse_order(self.token_origins.order(self.i)),
                 );
             }
             self.bump();
@@ -13419,7 +13722,7 @@ impl Parser<'_> {
                             opener,
                             "syntax error, unexpected INT_NUMBER, expecting DATE",
                         )
-                        .with_parse_order(self.token_origins[opt.token_index + 2].start),
+                        .with_parse_order(self.token_origins.order(opt.token_index + 2)),
                     );
                 }
             }
@@ -13436,7 +13739,7 @@ impl Parser<'_> {
                 if let Some(message) = message {
                     self.record_shape_refusal(
                         ShapeRefuse::official(opt.span, opener, message)
-                            .with_parse_order(self.token_origins[opt.token_index].start),
+                            .with_parse_order(self.token_origins.order(opt.token_index)),
                     );
                 }
             }
@@ -13859,7 +14162,7 @@ impl Parser<'_> {
                         opt.ident
                     ),
                 )
-                .with_parse_order(self.token_origins[opt.token_index].start),
+                .with_parse_order(self.token_origins.order(opt.token_index)),
             );
         }
     }
@@ -13890,7 +14193,7 @@ impl Parser<'_> {
                             command,
                             "syntax error, empty option in 'external_function'",
                         )
-                        .with_parse_order(self.token_origins[refused_at].start),
+                        .with_parse_order(self.token_origins.order(refused_at)),
                     );
                 }
             }
@@ -13927,7 +14230,7 @@ impl Parser<'_> {
                         pair[1].ident
                     ),
                 )
-                .with_parse_order(self.token_origins[pair[1].token_index].start),
+                .with_parse_order(self.token_origins.order(pair[1].token_index)),
             );
         }
     }
@@ -14056,7 +14359,7 @@ impl Parser<'_> {
                             command,
                             "syntax error, unexpected MINUS, expecting INT_NUMBER",
                         )
-                        .with_parse_order(self.token_origins[opt.token_index + 2].start),
+                        .with_parse_order(self.token_origins.order(opt.token_index + 2)),
                     );
                     continue;
                 }
@@ -14069,7 +14372,7 @@ impl Parser<'_> {
                             opt.ident
                         ),
                     )
-                    .with_parse_order(self.token_origins[opt.token_index].start),
+                    .with_parse_order(self.token_origins.order(opt.token_index)),
                 );
             }
         }
@@ -14198,7 +14501,7 @@ impl Parser<'_> {
             let at = self.tokens[open_i].span;
             self.record_shape_refusal(
                 ShapeRefuse::new(at, command, "at least one option")
-                    .with_parse_order(self.token_origins[open_i].start),
+                    .with_parse_order(self.token_origins.order(open_i)),
             );
             return;
         }
@@ -14384,21 +14687,35 @@ impl Parser<'_> {
             .unwrap_or(self.src.len() as u32)
     }
 
-    fn bump(&mut self) -> Token {
+    /// Return the consumed index. Expression readers borrow spellings and
+    /// copy spans without cloning an emitted string or its source handle.
+    fn advance(&mut self) -> usize {
         if self.cancelled() {
             self.i = self.tokens.len().saturating_sub(1);
-            return self.tokens[self.i].clone();
+            return self.i;
         }
-        let tok = self.tokens[self.i].clone();
-        if tok.kind != TokenKind::Eof {
+        let index = self.i;
+        if self.tokens[index].kind != TokenKind::Eof {
             self.i += 1;
         }
-        tok
+        index
+    }
+
+    fn bump_span(&mut self) -> Span {
+        let index = self.advance();
+        self.tokens[index].span
+    }
+
+    fn bump(&mut self) -> Token {
+        #[cfg(test)]
+        COPIED_TOKENS.update(|n| n + 1);
+        let index = self.advance();
+        self.tokens[index].clone()
     }
 
     fn eat(&mut self, kind: TokenKind) {
         if self.at(kind) {
-            self.bump();
+            self.advance();
         }
     }
 
@@ -14561,7 +14878,7 @@ impl Parser<'_> {
         if start >= end || start > self.src.len() {
             return String::new();
         }
-        collapse_ws(&self.src[start..end])
+        collapse_ws(&self.src[start..end]).into_owned()
     }
 
     fn endo_name(&self, id: ExprId) -> String {
@@ -14584,7 +14901,7 @@ mod ordinary_request_cancellation_tests {
         let text = format!("var y;model;\n{}end;", "y=1;\n".repeat(2000));
         let flag = Arc::new(AtomicBool::new(false));
         crate::engine::control::cancel_after(&flag, 1000);
-        let (stopped, _) = parse_expanded_controlled(
+        let stopped = parse_expanded_controlled(
             &text,
             tokenize(&text),
             Some(flag.clone()),
@@ -14607,7 +14924,7 @@ mod ordinary_request_cancellation_tests {
         let flag = Arc::new(AtomicBool::new(false));
         crate::engine::control::cancel_after(&flag, 1000);
         let result = crate::engine::control::run(Some(flag.clone()), || {
-            let (stopped, _) = parse_expanded(&text, tokenize(&text));
+            let stopped = parse_expanded(&text, tokenize(&text));
             assert!(!stopped.equations.is_empty());
             assert!(stopped.equations.len() < 2000);
         });
@@ -14639,10 +14956,6 @@ fn skip_balanced_tokens(
     i
 }
 
-fn ident_in(tok: &Token, src: &str, names: &[&str]) -> bool {
-    tok.kind == TokenKind::Ident && names.iter().any(|n| tok.text(src).eq_ignore_ascii_case(n))
-}
-
 fn next_ident(tokens: &[Token], src: &str, mut i: usize, end_i: usize) -> Option<(String, usize)> {
     while i < end_i && tokens[i].kind == TokenKind::Comma {
         i += 1;
@@ -14653,65 +14966,19 @@ fn next_ident(tokens: &[Token], src: &str, mut i: usize, end_i: usize) -> Option
     Some((tokens[i].text(src).to_string(), i + 1))
 }
 
-fn opener_at(tokens: &[Token], src: &str, i: usize) -> Option<(String, Span, usize)> {
-    let tok = tokens.get(i)?;
-    if tok.kind != TokenKind::Ident {
-        return None;
-    }
-    let name = tok.text(src);
-    let key = BLOCK_OPENERS
-        .iter()
-        .find(|k| name.eq_ignore_ascii_case(k))?
-        .to_string();
-    let mut j = i + 1;
-    if tokens.get(j).is_some_and(|t| t.kind == TokenKind::LParen) {
-        j = skip_balanced_tokens(tokens, j, TokenKind::LParen, TokenKind::RParen);
-    }
-    let semi = tokens.get(j)?;
-    if semi.kind != TokenKind::Semi {
-        return None;
-    }
-    Some((
-        key,
-        Span {
-            start: tok.span.start,
-            end: semi.span.end,
-        },
-        j,
-    ))
-}
-
-fn is_end_semi(tokens: &[Token], src: &str, i: usize) -> bool {
-    tokens[i].kind == TokenKind::Ident
-        && tokens[i].text(src).eq_ignore_ascii_case("end")
-        && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Semi)
-}
+#[cfg(test)]
+thread_local! {
+pub(crate) static CHECKED_SEPARATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+pub(crate) static BLOCK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 fn complete_block_ranges(tokens: &[Token], src: &str) -> Vec<Span> {
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if let Some((_, span, semi_i)) = opener_at(tokens, src, i) {
-            let mut j = semi_i + 1;
-            while j < tokens.len() {
-                if is_end_semi(tokens, src, j) {
-                    ranges.push(Span {
-                        start: span.start,
-                        end: tokens[j + 1].span.end,
-                    });
-                    break;
-                }
-                if opener_at(tokens, src, j).is_some() {
-                    break;
-                }
-                j += 1;
-            }
-            i = semi_i + 1;
-            continue;
-        }
-        i += 1;
-    }
-    ranges
+    #[cfg(test)]
+    BLOCK_SCANS.update(|n| n + 1);
+    crate::engine::language::command_skip::block_ranges(tokens, src, |_, name, _| {
+        BLOCK_OPENERS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+    })
 }
 
 fn inside_span(offset: u32, ranges: &[Span]) -> bool {
@@ -14719,24 +14986,8 @@ fn inside_span(offset: u32, ranges: &[Span]) -> bool {
 }
 
 fn at_line_start_ident(src: &str, span: Span) -> bool {
-    let start = span.start as usize;
-    let line_start = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    src[line_start..start]
-        .chars()
-        .all(|c| c == ' ' || c == '\t')
-}
-
-fn trailing_code_line(tokens: &[Token], src: &str) -> Option<u32> {
-    for tok in tokens {
-        if ident_in(tok, src, TERMINAL_COMMANDS) {
-            let line_start = src[..tok.span.start as usize]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count() as u32;
-            return Some(line_start);
-        }
-    }
-    None
+    let prefix = src[..span.start as usize].trim_end_matches([' ', '\t']);
+    prefix.is_empty() || prefix.ends_with('\n')
 }
 
 fn leading_ident(s: &str) -> Option<&str> {
@@ -14894,9 +15145,52 @@ fn needs_space(prev: TokenKind, next: TokenKind) -> bool {
     !tight_right(prev) && !tight_left(next)
 }
 
-fn equation_from_statement(raw: &str, span: Span, parse_order: usize) -> Option<Equation> {
-    let (name, rest) = strip_leading_tags(raw);
-    let text = collapse_ws(&rest);
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn equation_display_reuses_joined_text_and_preserves_each_word() {
+    // Building the display used to allocate a second body and an array
+    // of every word, even for an already normalized expression.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [1, 17, 257] {
+        for (prefix, name) in [
+            ("", ""),
+            (" [static] [name='a ] b'] ", "a ] b"),
+            ("[name = \"λ row\"]\n", "λ row"),
+        ] {
+            for sep in [" ", "  ", "\t", "\n ", "\r\n", "\u{2003}"] {
+                let rhs = vec!["p*y(-1)"; n].join(&format!("{sep}+{sep}"));
+                let raw = format!("{prefix}y{sep}={sep}{rhs}");
+                let expected = rhs.split_whitespace().collect::<Vec<_>>().join(" ");
+                let span = Span::new(0, raw.len());
+                let length = raw.len();
+                let owner = Owner::new();
+                let eq = {
+                    let _scope = Scope::enter(owner.clone());
+                    equation_from_statement(raw, span, n).unwrap()
+                };
+                assert_eq!(eq.text, format!("y = {expected}"));
+                assert_eq!(eq.name, name);
+                assert_eq!(eq.lhs, "y");
+                assert_eq!(eq.rhs, expected);
+                assert_eq!(eq.span, span);
+                if prefix.is_empty() && sep == " " {
+                    assert!(
+                        owner.peak_bytes() <= length + 512,
+                        "{} bytes for a joined {length}-byte equation",
+                        owner.peak_bytes()
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn equation_from_statement(raw: String, span: Span, parse_order: usize) -> Option<Equation> {
+    let (name, rest) = strip_leading_tags(&raw);
+    let text = match collapse_ws(rest) {
+        std::borrow::Cow::Borrowed(body) if body.len() == raw.len() => raw,
+        body => body.into_owned(),
+    };
     if text.is_empty() {
         return None;
     }
@@ -14958,7 +15252,7 @@ fn same_cmp_dir(a: BinOp, b: BinOp) -> bool {
     (is_less(a) && is_less(b)) || (is_greater(a) && is_greater(b))
 }
 
-fn strip_leading_tags(raw: &str) -> (String, String) {
+fn strip_leading_tags(raw: &str) -> (String, &str) {
     let mut s = raw.trim_start();
     let mut name = String::new();
     while s.starts_with('[') {
@@ -14973,7 +15267,7 @@ fn strip_leading_tags(raw: &str) -> (String, String) {
         }
         s = s[end..].trim_start();
     }
-    (name, s.to_string())
+    (name, s)
 }
 
 fn tag_end(s: &str) -> Option<usize> {
@@ -15016,8 +15310,23 @@ fn split_eq(text: &str) -> Option<(&str, &str)> {
     Some((text[..idx].trim(), text[idx + 1..].trim()))
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Token joining normally leaves only single ASCII spaces. Keep that
+/// spelling, including non-ASCII words, until the first separator to fix.
+fn collapse_ws(s: &str) -> std::borrow::Cow<'_, str> {
+    let text = s.trim();
+    let mut space = false;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() && (space || ch != ' ') {
+            let mut out = text[..i].trim_end().to_owned();
+            for word in text[i..].split_whitespace() {
+                out.push(' ');
+                out.push_str(word);
+            }
+            return std::borrow::Cow::Owned(out);
+        }
+        space = ch == ' ';
+    }
+    std::borrow::Cow::Borrowed(text)
 }
 
 fn is_ident(s: &str) -> bool {
@@ -15245,60 +15554,73 @@ fn block_keyword_token(lex: &str) -> Option<&'static str> {
         .map(|(_, token)| *token)
 }
 
-/// Reserved functions in the pinned Bison ordinary `expression` production.
-/// MATLAB/Octave functions such as `floor` are ordinary symbol calls there.
-pub(crate) fn is_dynare_expression_builtin(name: &str) -> bool {
-    const BUILTINS: &[&str] = &[
-        "exp", "log", "ln", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh",
-        "tanh", "asinh", "acosh", "atanh", "sqrt", "cbrt", "abs", "sign", "max", "min", "normcdf",
-        "normpdf", "erf", "erfc",
-    ];
-    BUILTINS
-        .iter()
-        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+/// Facts already known when parsing one expression leaf.
+enum Leaf {
+    Number(Arc<str>, Option<f64>),
+    Read {
+        order: usize,
+        kind: Option<&'static str>,
+    },
 }
 
-fn is_builtin_function(name: &str) -> bool {
-    const BUILTINS: &[&str] = &[
-        "exp",
-        "log",
-        "ln",
-        "log10",
-        "sqrt",
-        "cbrt",
-        "sign",
-        "abs",
-        "sin",
-        "cos",
-        "tan",
-        "asin",
-        "acos",
-        "atan",
-        "sinh",
-        "cosh",
-        "tanh",
-        "asinh",
-        "acosh",
-        "atanh",
-        "max",
-        "min",
-        "normcdf",
-        "normpdf",
-        "erf",
-        "erfc",
-        "log2",
-        "floor",
-        "ceil",
-        "round",
-        "norminv",
-        "logncdf",
-        "pac_expectation",
-        "var_expectation",
-        "pac_target_nonstationary",
-        "diff",
-        "adl",
-    ];
-    BUILTINS.iter().any(|b| name.eq_ignore_ascii_case(b))
+/// Context changes which function spellings take precedence over a timed
+/// variable. In particular, `floor` is an ordinary name on a steady-state RHS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionWord {
+    Ordinary,
+    Extended,
+    Other,
+}
+
+impl FunctionWord {
+    fn classify(name: &str) -> Self {
+        #[cfg(test)]
+        EXPRESSION_LOOKUPS.update(|n| n + 1);
+        // Only the comparison is case-insensitive. Never replace the symbol
+        // spelling, even when the same token also denotes a function.
+        let mut buffer = [0u8; b"pac_target_nonstationary".len()];
+        let mut word = name.as_bytes();
+        if word.len() > buffer.len() {
+            return Self::Other;
+        }
+        if word.iter().any(u8::is_ascii_uppercase) {
+            let folded = &mut buffer[..word.len()];
+            folded.copy_from_slice(word);
+            folded.make_ascii_lowercase();
+            word = folded;
+        }
+        match word {
+            b"exp" | b"log" | b"ln" | b"log10" | b"sin" | b"cos" | b"tan" | b"asin" | b"acos"
+            | b"atan" | b"sinh" | b"cosh" | b"tanh" | b"asinh" | b"acosh" | b"atanh" | b"sqrt"
+            | b"cbrt" | b"abs" | b"sign" | b"max" | b"min" | b"normcdf" | b"normpdf" | b"erf"
+            | b"erfc" => Self::Ordinary,
+            b"log2"
+            | b"floor"
+            | b"ceil"
+            | b"round"
+            | b"norminv"
+            | b"logncdf"
+            | b"pac_expectation"
+            | b"var_expectation"
+            | b"pac_target_nonstationary"
+            | b"diff"
+            | b"adl" => Self::Extended,
+            _ => Self::Other,
+        }
+    }
+
+    fn builtin(self, steady_state_rhs: bool) -> bool {
+        self == Self::Ordinary || (!steady_state_rhs && self == Self::Extended)
+    }
+}
+
+/// Reserved functions in the pinned Bison ordinary `expression` production.
+pub(crate) fn is_dynare_expression_builtin(name: &str) -> bool {
+    FunctionWord::classify(name) == FunctionWord::Ordinary
+}
+
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    FunctionWord::classify(name).builtin(false)
 }
 
 /// An assignment-block row whose first word is `end` (`end = 0;`). `endogenous`
@@ -15319,6 +15641,119 @@ fn statement_is_end_word(raw: &str) -> bool {
 mod tests {
     use super::*;
     use crate::parse;
+
+    #[test]
+    fn nested_block_headers_only_hide_inner_matches_once_they_close() {
+        // A parser recovery scan of every suffix costs quadratic time
+        // while options are incomplete. Only terminated headers own
+        // nested matches, including an inner end followed by a semicolon.
+        use crate::engine::control;
+        for depth in [1, 7, 127] {
+            let opener = "model(;";
+            let inner = "initval; a=2; end;";
+            for closed in [0, depth / 2, depth] {
+                let source = format!(
+                    "{}{inner}{};y=1;end;",
+                    opener.repeat(depth),
+                    ")".repeat(closed)
+                );
+                let tokens = tokenize(&source);
+                let scan = || complete_block_ranges(&tokens, &source);
+                let spans = control::within_checks(4 * tokens.len() + 2, scan)
+                    .expect("rescanned an unfinished header");
+                let start = (depth - closed) * opener.len();
+                let end = if closed == 0 {
+                    start + inner.len()
+                } else {
+                    source.len()
+                };
+                assert_eq!(spans, [Span::new(start, end)], "{source}");
+                assert!(
+                    control::within_checks(3, scan).is_err(),
+                    "ignores cancellation"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removal_matches_tag_lists_without_repeating_the_equation_scan() {
+        // A common grouping tag before a selective one must not turn each
+        // conjunctive selector into another scan of the entire model.
+        for count in [2, 17, 128] {
+            let names = (0..count).map(|i| format!("x{i} ")).collect::<String>();
+            let body = (0..count)
+                .map(|i| format!("[name='n{i}',grp='g'] x{i}=0;\n"))
+                .collect::<String>();
+            for conjunction in [false, true] {
+                let tags = (0..count)
+                    .step_by(2)
+                    .rev()
+                    .map(|i| {
+                        if conjunction {
+                            format!("[grp='g', name='n{i}']")
+                        } else {
+                            format!("'n{i}'")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let source = format!("var {names}; model;\n{body}end;\nmodel_remove({tags});\n");
+                TAG_MATCH_ATTEMPTS.set(0);
+                let model = parse(&source);
+                let attempts = TAG_MATCH_ATTEMPTS.get();
+                let gone: Vec<_> = model.equation_surgery[0]
+                    .removed
+                    .iter()
+                    .map(|row| row.number)
+                    .collect();
+                assert_eq!(gone, (1..=count).step_by(2).collect::<Vec<_>>());
+                assert!(
+                    attempts <= count * 3,
+                    "{count} rows, {attempts} checks, conjunction={conjunction}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_raw_recovery_needs_the_shared_comment_index() {
+        // Ordinary parses should not rescan for raw boundaries. Multiple
+        // hidden terminators must still recover the model with one index.
+        use crate::engine::language::lexer::COMMENT_INDEX_BUILDS;
+        for count in [0, 1, 8, 64] {
+            let mut source = String::from("/* ordinary */ var y;\n");
+            source.push_str(&"verbatim;\n/*\nend;\n".repeat(count));
+            source.push_str("model; y=1; end;\n");
+            COMMENT_INDEX_BUILDS.set(0);
+            let model = parse(&source);
+            assert_eq!(model.equations.len(), 1, "{source}");
+            assert_eq!(COMMENT_INDEX_BUILDS.get(), usize::from(count != 0));
+        }
+    }
+
+    #[test]
+    fn implicit_locals_do_not_recheck_every_earlier_expression() {
+        for count in [1, 16, 127] {
+            let mut source = String::from("var y; model; ");
+            for i in 0..count {
+                source.push_str(&format!("y=y(-1)+{i}; "));
+            }
+            LOCAL_NAME_VISITS.set(0);
+            let ordinary = parse(&format!("{source}end;"));
+            assert_eq!(ordinary.equations.len(), count);
+            assert_eq!(LOCAL_NAME_VISITS.get(), 0);
+            for i in 0..count {
+                source.push_str(&format!("#local{i}=y+{i}; "));
+            }
+            LOCAL_NAME_VISITS.set(0);
+            let model = parse(&format!("{source}end;"));
+            assert_eq!(model.valid_model_local_targets.len(), count);
+            let visits = LOCAL_NAME_VISITS.get();
+            let nodes = model.exprs.iter().count();
+            assert!(visits <= nodes, "{visits} lookups for {nodes} nodes");
+        }
+    }
 
     #[test]
     fn source_guard_withholds_before_copying_or_scanning() {
@@ -15681,13 +16116,57 @@ mod tests {
     }
 
     #[test]
+    fn shock_and_estimation_rows_fold_each_prior_parameter_at_most_once() {
+        // Rows read the values at their own position. Reassigning a dependency
+        // cannot change an earlier result or leave a stale known value.
+        for count in [1, 9, 127] {
+            let shocks: String = (0..count).map(|i| format!("e{i} ")).collect();
+            let rows: String = (0..count).map(|i| format!("var e{i}=q+p;\n")).collect();
+            let text = format!(
+                "varexo {shocks}; parameters p q u; p=2; q=p+1;
+                shocks; {rows} end;
+                p=p+2; estimated_params; u,p,q,p*2; end;
+                shocks; {rows} end;
+                p=u; shocks; {rows} end;
+                p=q; ramsey_model(planner_discount=p/4);"
+            );
+            PARAMETER_FOLDS.set(0);
+            let model = parse(&text);
+            let expected = [Some(5.), Some(7.), None]
+                .into_iter()
+                .flat_map(|value| std::iter::repeat_n(value, count))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                model.shock_stmts.iter().map(|s| s.rhs).collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+            let init = &model.estimated_params[0];
+            assert_eq!(
+                (init.init, init.lower, init.upper),
+                (Some(4.), Some(3.), Some(8.)),
+                "{text}"
+            );
+            assert_eq!(model.planner_discount, Some(0.75), "{text}");
+            assert!(
+                PARAMETER_FOLDS.get() <= model.param_assignments.len(),
+                "{} folds for {count} rows",
+                PARAMETER_FOLDS.get()
+            );
+        }
+    }
+
+    #[test]
     fn shock_stderr_keeps_expr() {
+        // An unused standard-error fold used to walk every assignment again.
+        PARAMETER_FOLDS.set(0);
         let model = parse(
             "var y; varexo e; parameters rho; rho = 0.5; model; y = e; end; shocks; var e; stderr rho; end;",
         );
         assert_eq!(model.shock_stmts.len(), 1);
         assert!(model.shock_stmts[0].rhs_expr.is_some());
         assert!(model.shock_stmts[0].rhs.is_none());
+        assert_eq!(PARAMETER_FOLDS.get(), 0);
         match &model.shock_stmts[0].kind {
             ShockKind::Stderr(n) => assert_eq!(model.name(*n), "e"),
             other => panic!("expected Stderr, got {other:?}"),
@@ -15708,8 +16187,463 @@ mod tests {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TYPE_CHANGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXPRESSION_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ASSIGNMENT_ROW_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RELEXED_ASSIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STRING_TOKEN_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_TOKEN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STATEMENT_BLOCK_TESTS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static OPENER_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPIED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod pinned_literal_tests {
     use super::*;
+
+    #[test]
+    fn consecutive_type_changes_share_only_the_earlier_expression_reads() {
+        // A target is not a read. Rechecking all earlier expressions per
+        // target used to get quadratic, but a new RHS must still block a flip.
+        for n in [2, 19, 83] {
+            let names: Vec<_> = (0..n).map(|i| format!("p{i}")).collect();
+            let list = names.join(" ");
+            let mut input = format!("parameters r {list}; r=0.8;\n");
+            for name in &names {
+                input.push_str(&format!("{name}=r;\n"));
+            }
+            for split in [false, true] {
+                let mut text = input.clone();
+                if split {
+                    for name in &names {
+                        text.push_str(&format!("change_type(varexo) {name};\n"));
+                    }
+                } else {
+                    text.push_str(&format!("change_type(varexo) {list};\n"));
+                }
+                text.push_str("change_type(var) r missing r; r=p0; change_type(parameters) p0;");
+                TYPE_CHANGE_READS.set(0);
+                let model = parse(&text);
+                let r = model.intern.lookup("r").unwrap();
+                let p = model.intern.lookup("p0").unwrap();
+                let rows = &model.change_type_statements;
+                assert_eq!(rows.len(), if split { n + 2 } else { 3 });
+                assert_eq!(rows[rows.len() - 2].known_names, [r, r]);
+                assert_eq!(rows[rows.len() - 2].used_names, [r, r]);
+                assert_eq!(rows.last().unwrap().used_names, [p]);
+                for name in &names {
+                    assert_eq!(
+                        model.final_symbol_kind(model.intern.lookup(name).unwrap()),
+                        Some("varexo")
+                    );
+                }
+                let work = TYPE_CHANGE_READS.get();
+                assert!(
+                    work <= 2 * n + 1,
+                    "{work} reads for {n} assignments, split={split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removing_initializations_preserves_the_reads_that_were_constructed() {
+        // Removal prunes assignment rows. Dynare 7.2 still has their variable
+        // nodes when it decides whether the parameter may change type.
+        for block in ["initval", "endval"] {
+            for value in ["1", "p", "0*p", "p+q", "max(p,q)"] {
+                for surgery in ["", "model_remove('drop');"] {
+                    let text = format!(
+                        "var x y; parameters p q; model; y=q; [name='drop'] x=1; end;
+                        {block}; x={value}; end; {surgery} change_type(varexo) p q;"
+                    );
+                    let model = parse(&text);
+                    let p = model.intern.lookup("p").unwrap();
+                    let q = model.intern.lookup("q").unwrap();
+                    let used = &model.change_type_statements[0].used_names;
+                    if value == "1" {
+                        assert_eq!(used, &[q], "{text}");
+                        assert_eq!(model.final_symbol_kind(p), Some("varexo"));
+                    } else {
+                        assert_eq!(used, &[p, q], "{text}");
+                        assert_eq!(model.final_symbol_kind(p), Some("parameters"));
+                    }
+                    assert_eq!(model.final_symbol_kind(q), Some("parameters"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_equations_limit_arena_growth_even_with_a_sparse_tail() {
+        // Repeated doubling can relocate the whole expression tree more
+        // than once. A large non-expression suffix must not size the tree.
+        use crate::engine::language::expr::GROWING_PREFIXES;
+        for rows in [1, 80, 300, 760, 1490] {
+            let text = format!(
+                "var y; varexo e; parameters p; p=0.5; model; {} end;",
+                "y=p*y(-1)+e;\n".repeat(rows)
+            );
+            GROWING_PREFIXES.set(0);
+            let model = parse(&text);
+            let relocated = GROWING_PREFIXES.get();
+            let used = model.exprs.len();
+            assert_eq!(model.equations.len(), rows);
+            assert_eq!(model.model_expression_uses.len(), 4 * rows);
+            assert!(
+                relocated <= used,
+                "{rows} rows, {relocated} moved for {used}"
+            );
+            let sparse = parse(&format!("{text}var {};", "z ".repeat(4000)));
+            assert_eq!(sparse.exprs.len(), used);
+            assert!(sparse.exprs.capacity() <= 8 * used);
+        }
+    }
+
+    #[test]
+    fn a_row_checks_the_gap_before_its_delimiter_in_the_string_walk() {
+        // A brace in a label or comment is inert. One after a valid RHS
+        // refuses that row only, even when the following row is valid.
+        for n in [1, 12, 90] {
+            for bad in ["", "{", "}"] {
+                let text = format!(
+                    "var y; model;\n[name='row;{{tag}}'] y={}1 /* }} */ {bad};\ny=2;\nend;",
+                    "y(-1)+".repeat(n),
+                );
+                ACTIVE_TOKEN_VISITS.set(0);
+                let model = parse(&text);
+                let count = ACTIVE_TOKEN_VISITS.get();
+                assert_eq!(model.equations.len(), if bad.is_empty() { 2 } else { 1 });
+                assert_eq!(model.equations.last().unwrap().rhs.trim(), "2");
+                let hit = model.parse_issues.iter().find(|issue| {
+                    matches!(&issue.kind, ParseIssueKind::BisonSyntax(msg) if msg == "character unrecognized by lexer")
+                });
+                assert_eq!(
+                    hit.map(|issue| &text[issue.span.start as usize..issue.span.end as usize]),
+                    (!bad.is_empty()).then_some(bad),
+                );
+                assert!(
+                    count <= model.expanded_tokens.len(),
+                    "{count} for {} tokens",
+                    model.expanded_tokens.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timed_variables_reuse_the_call_classification_without_changing_their_spelling() {
+        // A timing parenthesis must not force another builtin search or
+        // turn a name with a function prefix into a function call.
+        for name in [
+            "y",
+            "LoG1",
+            "pi_long",
+            "Rate",
+            "normcdf_x",
+            "pac_target_nonstationary_x",
+        ] {
+            for shift in [-3, -1, 1, 4] {
+                let text = format!("var {name}; model; {name} = {name}({shift}); end;");
+                EXPRESSION_LOOKUPS.set(0);
+                let model = parse(&text);
+                let id = model.equations[0].rhs_expr.unwrap();
+                let ExprKind::Ident {
+                    name: key, timing, ..
+                } = model.exprs.get(id).kind
+                else {
+                    panic!("lost the timing on {text}");
+                };
+                assert_eq!(model.name(key), name);
+                assert_eq!(timing, shift);
+                assert!(
+                    EXPRESSION_LOOKUPS.get() <= 2,
+                    "{} lookups for two uses in {text}",
+                    EXPRESSION_LOOKUPS.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_level_parameters_validate_once_before_recording_their_values() {
+        // The second assignment reader must not rescan an accepted row or
+        // allow a dropped character to create an accepted value.
+        for count in [1, 7, 47] {
+            for (raw, invalid) in [("0.5", false), ("0.5{", true), ("/* { */ 0.5", false)] {
+                let text = format!(
+                    "parameters gain;\n{}gain={raw};\ngain=3;",
+                    "gain=1;\n".repeat(count)
+                );
+                ASSIGNMENT_ROW_CHECKS.set(0);
+                let model = parse(&text);
+                assert_eq!(
+                    model.param_assignments.len(),
+                    count + 2 - usize::from(invalid),
+                    "{text}"
+                );
+                assert_eq!(model.param_assignments.last().unwrap().expression, "3");
+                assert_eq!(model.parse_issues.iter().any(|issue| matches!(&issue.kind, ParseIssueKind::BisonSyntax(msg) if msg.contains("character unrecognized"))), invalid, "{text}");
+                assert_eq!(ASSIGNMENT_ROW_CHECKS.get(), count + 2, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_calibrations_reuse_numeric_tokens_but_expansions_keep_hints() {
+        // Only a directly written number can hide a value hint. A generated
+        // number, or a parenthesized expression, is not that proof.
+        for value in ["1", ".33", "3.", "4d-2", "2E+3"] {
+            for sign in ["", "+", "-"] {
+                for gap in ["", " \t", "\r\n  "] {
+                    let raw = format!("{gap}{sign}{gap}{value}{gap}");
+                    let source = format!("parameters p; p={raw};");
+                    RELEXED_ASSIGNMENTS.set(0);
+                    let model = parse(&source);
+                    let id = model.param_assignments[0].expr.unwrap();
+                    let syntax = &model.assignment_syntax[&id];
+                    assert!(syntax.written_plain_number && syntax.full_rhs, "{source:?}");
+                    assert_eq!(RELEXED_ASSIGNMENTS.get(), 0, "{source:?}");
+                }
+            }
+        }
+        for (rhs, plain) in [
+            ("@{n}", false),
+            ("(-3)", false),
+            ("- /* explanation */ 3", true),
+            ("+3+0", false),
+        ] {
+            let model = parse(&format!("@#define n=3\nparameters p; p={rhs};"));
+            let id = model.param_assignments[0].expr.unwrap();
+            assert_eq!(
+                model.assignment_syntax[&id].written_plain_number, plain,
+                "{rhs}"
+            );
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn parser_positions_follow_rewrites_without_copying_plain_identity_tables() {
+        // Forking a large model used to duplicate two indices per token.
+        // A joined label must still locate both its original tokens and the
+        // token immediately after it, even after several earlier rewrites.
+        use crate::retained_memory::{Owner, Scope};
+        for count in [1, 7, 113] {
+            for nl in [" ", "\n", "\r\n"] {
+                let text: String = (0..count)
+                    .map(|i| format!("var y{i}(long_name='a{nl}b');\n"))
+                    .collect();
+                let model = parse(&text);
+                let owner = Owner::new();
+                let empty = owner.bytes();
+                let origins = {
+                    let _scope = Scope::enter(owner.clone());
+                    model.expanded_token_origins.clone()
+                };
+                let raw = tokenize(&text);
+                let mut first = vec![None; raw.len()];
+                assert_eq!(model.endogenous.len(), count);
+                assert_eq!(origins.len(), model.expanded_tokens.len());
+                for (i, token) in model.expanded_tokens.iter().enumerate() {
+                    // A closing quote and following punctuation can come
+                    // from the same original, line-bounded string token.
+                    let covered = if token.kind == TokenKind::Eof {
+                        raw.len() - 1..raw.len()
+                    } else {
+                        raw.partition_point(|t| t.span.end <= token.span.start)
+                            ..raw.partition_point(|t| t.span.start < token.span.end)
+                    };
+                    assert_eq!(origins.range(i), covered);
+                    for j in covered {
+                        first[j].get_or_insert(i);
+                    }
+                }
+                for (order, expected) in first.into_iter().enumerate() {
+                    assert!(expected.is_some());
+                    assert_eq!(origins.parser_index(order), expected);
+                }
+                assert_eq!(origins.parser_index(raw.len()), None);
+                if nl == " " {
+                    assert_eq!(owner.bytes(), empty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_declaration_labels_copy_only_the_joined_tokens() {
+        // Copying every token here also duplicated generated spellings and
+        // origin owners even when no string crossed a line.
+        for count in [1, 7, 45] {
+            for (label, joins) in [("one;label", 0), ("one\n{two;three}", count)] {
+                let text = (0..count)
+                    .map(|i| format!("var y{i}(long_name='{label}');\n"))
+                    .collect::<String>();
+                STRING_TOKEN_COPIES.set(0);
+                let model = parse(&text);
+                assert_eq!(model.endogenous.len(), count);
+                for (i, decl) in model.endogenous.iter().enumerate() {
+                    assert_eq!(decl.long_name.as_deref(), Some(label));
+                    assert_eq!(
+                        &text[decl.span.start as usize..decl.span.end as usize],
+                        format!("y{i}")
+                    );
+                }
+                assert!(
+                    STRING_TOKEN_COPIES.get() <= joins,
+                    "{} copies for {joins} multiline strings",
+                    STRING_TOKEN_COPIES.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn statement_heads_share_block_classification_with_assignment_refusals() {
+        // A command followed by '=' is still a command, even when adjacent
+        // assignments use a case-sensitive name with the same prefix.
+        for head in [
+            "model",
+            "MoDeL",
+            "steady",
+            "STEADY",
+            "initval",
+            "sToCh_SiMuL",
+        ] {
+            for count in [1, 7, 71] {
+                let name = format!("{head}_gain");
+                let text = format!(
+                    "PaRaMeTeRs {name};\n{}{head} = 0.2;\n",
+                    format!("{name}=1;\n").repeat(count)
+                );
+                STATEMENT_BLOCK_TESTS.set(0);
+                let model = parse(&text);
+                assert_eq!(model.param_assignments.len(), count, "{head}");
+                assert!(
+                    model
+                        .param_assignments
+                        .iter()
+                        .all(|a| model.name(a.name) == name)
+                );
+                let issue = model
+                    .parse_issues
+                    .iter()
+                    .find(|issue| matches!(issue.kind, ParseIssueKind::UnexpectedEqual))
+                    .unwrap_or_else(|| panic!("{head}: {:?}", model.parse_issues));
+                assert_eq!(issue.span.start as usize, text.rfind('=').unwrap());
+                assert_eq!(
+                    STATEMENT_BLOCK_TESTS.get(),
+                    model.statements.len(),
+                    "{head}: {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_expression_reads_each_spelling_without_copying_the_token_stream() {
+        // Repeated expression terms need source spans and interned names.
+        // Cloning tokens here would also duplicate synthesized macro text.
+        for term in ["y(-1)*(-0.25)", "exp(log(y))", "@{piece}"] {
+            let mut copies = None;
+            for count in [1, 13, 57] {
+                let rhs = std::iter::repeat_n(term, count)
+                    .collect::<Vec<_>>()
+                    .join("+");
+                let text = format!("@#define piece = \"y(+1)*0.7\"\nvar y; model; y={rhs}; end;");
+                OPENER_QUERIES.set(0);
+                COPIED_TOKENS.set(0);
+                let model = parse(&text);
+                assert!(
+                    model.parse_issues.is_empty(),
+                    "{term}: {:?}",
+                    model.parse_issues
+                );
+                assert_eq!(model.model_expression_uses.len(), count + 1);
+                for usage in &model.model_expression_uses[1..] {
+                    let span = usage.span;
+                    let written = &text[span.start as usize..span.end as usize];
+                    assert_eq!(written, if term == "@{piece}" { term } else { "y" });
+                    assert_eq!(model.name(usage.name), "y");
+                    assert_eq!(
+                        usage.timing,
+                        match term {
+                            "@{piece}" => 1,
+                            "exp(log(y))" => 0,
+                            _ => -1,
+                        }
+                    );
+                }
+                let work = (COPIED_TOKENS.get(), OPENER_QUERIES.get());
+                assert_eq!(*copies.get_or_insert(work), work, "{term} x {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_numbers_retain_one_spelling_per_constructor_identity() {
+        // A model with long, repeated coefficients used to copy each spelling
+        // twice. Equal f64 values with different source text must stay distinct.
+        for raw in ["0", ".50", "1D-3", &format!("0.{}1", "0".repeat(512))] {
+            let source = format!("var y; model; y={raw}+{raw}+0.5; end;");
+            let model = parse(&source);
+            let mut repeated = model
+                .numeric_literal_texts
+                .values()
+                .map(AsRef::as_ref)
+                .filter(|&text| text == raw);
+            let first = repeated.next().unwrap();
+            let second = repeated.next().unwrap();
+            assert_eq!(first.as_ptr(), second.as_ptr(), "{source}");
+            assert!(
+                model
+                    .numeric_literal_texts
+                    .values()
+                    .any(|text| text.as_ref() == "0.5")
+            );
+        }
+    }
+
+    #[test]
+    fn a_numeric_token_supplies_its_constructor_and_written_value_once() {
+        use crate::engine::language::lexer::NUMERIC_CONVERSIONS;
+        // Re-reading the same spelling for folding, the constructor and
+        // the numeric index multiplies work on every calibrated parameter.
+        for (raw, value) in [
+            ("12", 12.0),
+            ("2.5000", 2.5),
+            (".75E+1", 7.5),
+            ("1D-3", 1.0),
+        ] {
+            for source in [
+                format!("parameters p; p={raw};"),
+                format!("var y; model; y={raw}; end;"),
+                format!("varexo e; shocks; var e; stderr {raw}; end;"),
+            ] {
+                NUMERIC_CONVERSIONS.set(0);
+                let model = parse(&source);
+                assert!(model.parse_issues.is_empty(), "{source}");
+                assert_eq!(model.numeric_literal_texts.len(), 1, "{source}");
+                let (&id, spelling) = model.numeric_literal_texts.iter().next().unwrap();
+                assert_eq!(spelling.as_ref(), raw);
+                assert_eq!(model.numeric_literals[&id], value);
+                assert_eq!(model.exprs.get(id).interned, Some(value));
+                assert_eq!(NUMERIC_CONVERSIONS.get(), 1, "{source}");
+            }
+            // Interpolation has distinct written and emitted bytes. Only
+            // the emitted literal can supply the numeric index.
+            let model = parse(&format!(
+                "@#define v = \"{raw}\"\nvar y; model; y=@{{v}}; end;"
+            ));
+            let id = model.equations[0].rhs_expr.unwrap();
+            assert_eq!(model.numeric_literal_texts[&id].as_ref(), raw);
+            assert_eq!(model.numeric_literals[&id], value);
+            assert_eq!(model.exprs.get(id).interned, None);
+        }
+    }
 
     #[test]
     fn d_exponents_and_ordinary_constants_keep_their_pinned_expression_roles() {

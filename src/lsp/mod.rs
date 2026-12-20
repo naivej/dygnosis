@@ -52,7 +52,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, ClientSocket, LanguageServer, LspService, Server};
 
 use crate::engine::analysis::model_info::{
-    TimingClass, classify_variable_timing, format_timing_line, hover_assigned_number_values,
+    TimingClass, format_timing_line, hover_assigned_number_values,
 };
 use crate::engine::catalog::{HET_SHOCKS_OVERWRITE, HETEROGENEITY_OPTION, option_doc};
 use crate::engine::diagnostics::explain;
@@ -61,13 +61,13 @@ use crate::engine::editing::equation_names::{
     equation_name_plan, long_name_plan, metadata_completion,
 };
 use crate::engine::editing::format::{FormatOwner, FormatStyle, format_source};
-use crate::engine::editing::refs::{
-    enclosing_paren_has_ident, ident_at, is_legal_ident, option_command_at, option_owner_at,
-};
+use crate::engine::editing::refs::{SourceCursor, enclosing_paren_has_ident, is_legal_ident};
 use crate::engine::language::lexer::{TokenKind, tokenize};
 use crate::engine::language::model::{Decl, Equation, Model};
 use crate::engine::language::span::{LineIndex, Span};
-use crate::engine::workspace::include_resolver::normalize_uri;
+use crate::engine::workspace::include_resolver::{
+    normalize_uri, observe_editor_uris, with_verified_keys,
+};
 use crate::engine::workspace::{SourceDocument, Workspace};
 use crate::lsp::model_map::{WrittenView, common_leaves};
 use crate::lsp::names::{NameRole, NameSites, SemanticMapping};
@@ -82,15 +82,50 @@ const OUT_CODES: &[&str] = &[
 ];
 
 struct OpenDoc {
+    /// The workspace entry written by the last open/change, for cleanup
+    /// only. This is not proof that the path still resolves there.
+    overlay_key: String,
     text: String,
     version: i32,
-    diagnostics: Vec<Diagnostic>,
-    library: Vec<crate::Diagnostic>,
+}
+
+/// Look up open versions for one publication or pull. Check exact URLs first
+/// and resolve native aliases only when an unopened URL needs a version.
+struct DocumentVersions<'a> {
+    docs: &'a HashMap<Url, OpenDoc>,
+    aliases: Option<HashMap<String, i32>>,
+}
+
+impl<'a> DocumentVersions<'a> {
+    fn new(docs: &'a HashMap<Url, OpenDoc>) -> Self {
+        Self {
+            docs,
+            aliases: None,
+        }
+    }
+
+    fn get(&mut self, uri: &Url, mut identity: impl FnMut(&Url) -> String) -> Option<i32> {
+        if let Some(doc) = self.docs.get(uri) {
+            return Some(doc.version);
+        }
+        if self.docs.is_empty() {
+            return None;
+        }
+        let versions = self.aliases.get_or_insert_with(|| {
+            let mut versions = HashMap::new();
+            for (candidate, doc) in self.docs {
+                // Match document()'s first native identity match.
+                versions.entry(identity(candidate)).or_insert(doc.version);
+            }
+            versions
+        });
+        versions.get(&identity(uri)).copied()
+    }
 }
 
 struct RootReport {
     root: Url,
-    routes: HashMap<Url, Vec<RoutedDiagnostic>>,
+    routes: HashMap<Url, Arc<[RoutedDiagnostic]>>,
     revision: String,
     errors: usize,
     warnings: usize,
@@ -123,13 +158,85 @@ struct OutlineFilter {
     activity: OutlineActivity,
 }
 
-#[derive(Clone)]
 struct RoutedDiagnostic {
     diagnostic: crate::Diagnostic,
     lsp_diagnostic: Diagnostic,
+    index: Arc<LineIndex>,
     text: std::sync::Arc<str>,
     root: Url,
     revision: String,
+}
+
+/// Keep the exact ordered contributions beside their presentation. The
+/// immutable slices also retain every owner's fixes, including duplicates
+/// suppressed in a shared file's visible diagnostics.
+#[derive(Clone, Default)]
+struct DiagnosticRoutes(Vec<(Url, Arc<[RoutedDiagnostic]>)>);
+
+impl DiagnosticRoutes {
+    fn iter(&self) -> impl Iterator<Item = &RoutedDiagnostic> {
+        self.0.iter().flat_map(|(_, rows)| rows.iter())
+    }
+
+    fn same_inputs(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|((a, left), (b, right))| a == b && Arc::ptr_eq(left, right))
+    }
+
+    fn shared_rows(&self) -> Vec<(usize, usize)> {
+        // Every occurrence from a sole contributor survives, including
+        // repeated expansions of the same include.
+        if self.0.len() <= 1 {
+            return Vec::new();
+        }
+        let mut visible = Vec::new();
+        let mut per_root = HashMap::new();
+        let mut retained = HashSet::new();
+        for (owner, (root, rows)) in self.0.iter().enumerate() {
+            for (index, row) in rows.iter().enumerate() {
+                let key = diagnostic_presentation_key(&row.lsp_diagnostic);
+                let occurrence = per_root.entry((root, key.clone())).or_insert(0usize);
+                if retained.insert((key, *occurrence)) {
+                    visible.push((owner, index));
+                }
+                *occurrence += 1;
+            }
+        }
+        visible
+    }
+}
+
+struct Publication {
+    version: Option<i32>,
+    routes: DiagnosticRoutes,
+    // A sole contributor is already in display order. For multiple
+    // owners index the surviving rows in those same immutable slices.
+    shared_rows: Vec<(usize, usize)>,
+}
+
+impl Publication {
+    fn visible(&self) -> impl Iterator<Item = &Diagnostic> {
+        let single = match &self.routes.0[..] {
+            [(_, rows)] => rows.as_ref(),
+            _ => &[],
+        };
+        single
+            .iter()
+            .chain(
+                self.shared_rows
+                    .iter()
+                    .map(|&(owner, row)| &self.routes.0[owner].1[row]),
+            )
+            .map(|row| &row.lsp_diagnostic)
+    }
+
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.visible().cloned().collect()
+    }
 }
 
 struct ValueHintSite {
@@ -176,7 +283,14 @@ struct DiagnosticPresentationKey {
     related: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PRESENTATION_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn diagnostic_presentation_key(item: &Diagnostic) -> DiagnosticPresentationKey {
+    #[cfg(test)]
+    PRESENTATION_KEYS.with(|count| count.set(count.get() + 1));
     DiagnosticPresentationKey {
         start_line: item.range.start.line,
         start_character: item.range.start.character,
@@ -204,11 +318,12 @@ fn diagnostic_presentation_key(item: &Diagnostic) -> DiagnosticPresentationKey {
 
 struct Inner {
     docs: HashMap<Url, OpenDoc>,
-    published: HashMap<Url, Vec<Diagnostic>>,
-    routed_library: HashMap<Url, Vec<RoutedDiagnostic>>,
+    published: HashMap<Url, Publication>,
     workspace: Workspace,
     semantic_views: HashMap<Url, Arc<crate::engine::analysis::symbols::SemanticModel>>,
     preview_hovers: preview_hover::Snapshots,
+    model_info_proofs: model_map::ModelInfoProofs,
+    option_scan: signature_help::OptionScan,
     parameter_hints: HashMap<Url, Arc<parameter_hints::Entry>>,
     source_inspection_notices: HashMap<Url, String>,
     settings: SettingsStore,
@@ -223,7 +338,6 @@ struct Inner {
     semantic_mapping: SemanticMapping,
     completion_label_details: bool,
     completion_snippets: bool,
-    publication_versions: HashMap<Url, Option<i32>>,
     reports: HashMap<Url, Arc<RootReport>>,
     workspace_checks: workspace_checks::WorkspaceCheckState,
     document_analysis: document_analysis::DocumentAnalysis,
@@ -234,10 +348,11 @@ impl Default for Inner {
         Self {
             docs: HashMap::new(),
             published: HashMap::new(),
-            routed_library: HashMap::new(),
             workspace: Workspace::new(),
             semantic_views: HashMap::new(),
             preview_hovers: preview_hover::Snapshots::default(),
+            model_info_proofs: model_map::ModelInfoProofs::default(),
+            option_scan: signature_help::OptionScan::default(),
             parameter_hints: HashMap::new(),
             source_inspection_notices: HashMap::new(),
             settings: SettingsStore::default(),
@@ -252,7 +367,6 @@ impl Default for Inner {
             semantic_mapping: SemanticMapping::default(),
             completion_label_details: false,
             completion_snippets: false,
-            publication_versions: HashMap::new(),
             reports: HashMap::new(),
             workspace_checks: workspace_checks::WorkspaceCheckState::default(),
             document_analysis: document_analysis::DocumentAnalysis::default(),
@@ -283,10 +397,64 @@ impl Inner {
         ))
     }
 
+    fn written_index(&self, uri: &Url, text: &str) -> Arc<LineIndex> {
+        let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
+        self.workspace.written_index(&file, text)
+    }
+
+    fn retire_overlays(
+        &mut self,
+        uri: &Url,
+        key: &str,
+        sources: &mut HashMap<Url, SourceDocument>,
+        closing: bool,
+    ) {
+        // If a junction was moved since the last edit, closing that tab must
+        // not close another tab that happens to own the new target.
+        let moved = closing && self.docs.get(uri).is_some_and(|doc| doc.overlay_key != key);
+        let matches = |candidate: &Url| {
+            candidate == uri || (!moved && normalize_uri(candidate.as_str()) == key)
+        };
+        self.parameter_hints
+            .retain(|candidate, _| !matches(candidate));
+        if closing {
+            self.source_inspection_notices
+                .retain(|candidate, _| !matches(candidate));
+        }
+        let mut displaced = Vec::new();
+        self.docs.retain(|candidate, doc| {
+            if (!closing && candidate == uri && doc.overlay_key == key) || !matches(candidate) {
+                return true;
+            }
+            sources.remove(candidate);
+            if doc.overlay_key != key {
+                displaced.push(doc.overlay_key.clone());
+            }
+            false
+        });
+        for previous in displaced {
+            if self.docs.values().any(|doc| doc.overlay_key == previous) {
+                continue;
+            }
+            self.workspace.remove_document_at(&previous);
+            self.document_contexts.remove(&previous);
+            if !closing {
+                self.queue_document_analysis_at(&previous);
+            }
+            if let Ok(old) = Url::from_file_path(&previous) {
+                self.workspace_changed_at(&old, false, Some(previous));
+            }
+        }
+        if closing && !moved {
+            self.document_contexts.remove(key);
+            self.workspace.remove_document_at(key);
+        }
+    }
+
     fn source_document(&self, uri: &Url) -> Option<SourceDocument> {
         self.document(uri)?;
         let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
-        self.workspace.source_document(uri.as_str(), &file)
+        self.workspace.source_document_at(&file, &file)
     }
 
     fn document(&self, uri: &Url) -> Option<&OpenDoc> {
@@ -301,37 +469,60 @@ impl Inner {
                 .map(|(_, doc)| doc)
         })
     }
+    fn name_models(&mut self, uri: &Url) -> Option<Vec<Arc<Model>>> {
+        self.collect_name_views(uri, |_, _, model| Some(model))
+    }
+
     fn name_views(&mut self, uri: &Url) -> Option<Vec<NameView>> {
+        self.collect_name_views(uri, |workspace, root, model| {
+            let map = match root {
+                Some(root) => workspace.expand_report_snapshot(root.as_str())?,
+                None => Arc::new(crate::engine::language::expand::expand_report(
+                    workspace.get_source(uri.as_str())?,
+                )),
+            };
+            Some((model, map))
+        })
+    }
+
+    // Completion and hover need the same models as highlights and colors,
+    // but only the latter need a written map for each owner.
+    fn collect_name_views<T>(
+        &mut self,
+        uri: &Url,
+        mut project: impl FnMut(&mut Workspace, Option<&Url>, Arc<Model>) -> Option<T>,
+    ) -> Option<Vec<T>> {
         let roots = self.context_roots(uri);
         if self.context_ambiguous(uri) {
             return None;
         }
         if roots.is_empty() {
             let model = self.workspace.model_snapshot(uri.as_str())?;
-            let text = self.workspace.get_source(uri.as_str())?;
-            return Some(vec![(
-                model,
-                Arc::new(crate::engine::language::expand::expand_report(text)),
-            )]);
+            return Some(vec![project(&mut self.workspace, None, model)?]);
         }
         let mut views = Vec::new();
         for root in roots {
             self.prepare_root(&root);
             let model = self.workspace.effective_model_snapshot(root.as_str())?;
-            let map = self.workspace.expand_report_snapshot(root.as_str())?;
-            views.push((model, map));
+            views.push(project(&mut self.workspace, Some(&root), model)?);
         }
         Some(views)
     }
     fn prepare_root(&mut self, uri: &Url) -> ResourceSettings {
+        self.prepare_root_at(uri, &normalize_uri(uri.as_str()))
+    }
+
+    fn prepare_root_at(&mut self, uri: &Url, key: &str) -> ResourceSettings {
         let mut settings = self.settings.resolve(uri);
-        if let Some(paths) = self.analysis_configuration.paths_for(uri) {
+        if let Some(paths) = self.analysis_configuration.paths_for_key(key) {
             settings.search_paths = paths.to_vec();
         }
-        self.workspace
-            .set_root_search_paths(uri.as_str(), settings.search_paths.clone());
-        self.workspace
-            .set_root_macro_work_limit(uri.as_str(), settings.macro_work_limit);
+        self.workspace.configure_editor_root(
+            uri.as_str(),
+            key,
+            &settings.search_paths,
+            settings.macro_work_limit,
+        );
         settings
     }
 
@@ -436,11 +627,6 @@ impl Inner {
     ) -> Option<syntax_intel::Context> {
         #[cfg(test)]
         SYNTAX_CONTEXT_READS.with(|reads| reads.set(reads.get() + 1));
-        let read = if signature {
-            syntax_intel::signature_context
-        } else {
-            syntax_intel::context
-        };
         let local = syntax_intel::source_context(inventory, text, byte, signature);
         // Macro and literal/comment checks concern the displayed source. Native
         // fragments can acquire a Dynare context only from a proven include.
@@ -469,7 +655,11 @@ impl Inner {
                 .effective_positions(root.as_str(), &file, byte);
             let model = self.workspace.get_effective_model(root.as_str())?;
             for position in positions {
-                let context = read(model, &model.source, position)?;
+                let same = inventory
+                    .original_tokens()
+                    .filter(|_| model.source == text)
+                    .map(|tokens| tokens.as_slice());
+                let context = syntax_intel::context(model, position, signature, same)?;
                 // Spliced source positions also cover discarded text. A root
                 // with no accepted statement here cannot replace a proven
                 // written block context with its generic top-level fallback.
@@ -496,15 +686,20 @@ impl Inner {
     }
 
     fn known_owner_roots(&self, uri: &Url) -> Vec<Url> {
-        let owners = self.workspace.owner_roots(uri.as_str());
-        let mut roots: Vec<_> = self
-            .tracked_roots
-            .keys()
-            .filter(|root| owners.contains(&self.workspace_checks.observed_identity(root)))
-            .cloned()
-            .collect();
-        roots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        roots.extend(self.workspace_checks.owners(uri));
+        self.known_owners_for_key(&normalize_uri(uri.as_str()))
+    }
+
+    fn known_owners_for_key(&self, key: &str) -> Vec<Url> {
+        let owners = self.workspace.owner_roots_at(key);
+        let mut roots = self.workspace_checks.owners_for_key(key);
+        if !owners.is_empty() {
+            roots.extend(
+                self.tracked_roots
+                    .keys()
+                    .filter(|root| owners.contains(&self.workspace_checks.observed_identity(root)))
+                    .cloned(),
+            );
+        }
         roots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let mut seen = HashSet::new();
         roots.retain(|root| seen.insert(self.workspace_checks.observed_identity(root)));
@@ -535,14 +730,13 @@ impl Inner {
         let mut changes = Vec::new();
         for root in roots {
             let previous = self.tracked_roots.get(&root).cloned();
-            let revision = self.root_revision(&root);
+            let (revision, input_revision) = self.root_revision_with_inputs(&root).unzip();
             if previous.as_ref() != revision.as_ref() {
                 if let Some(revision) = &revision {
                     self.tracked_roots.insert(root.clone(), revision.clone());
                 } else {
                     self.tracked_roots.remove(&root);
                 }
-                let input_revision = self.workspace.input_revision(root.as_str());
                 changes.push(json!({"schema_version": MODEL_INFO_SCHEMA_VERSION, "root_uri": root, "revision": revision, "input_revision": input_revision}));
             }
         }
@@ -613,12 +807,13 @@ impl Inner {
                 .or_else(|| self.workspace.get_source(uri.as_str()).map(Arc::from))
                 .unwrap_or_default();
             let choices = self.workspace.root_analysis_configuration(uri.as_str());
-            let mut report = prepare_root_report(uri, check, text, revision, &choices);
+            let mut report =
+                prepare_root_report(&self.workspace, uri, check, text, revision, &choices);
             report.reusable = self.workspace.includes_complete(uri.as_str())
                 && self
                     .workspace
-                    .expand_report(uri.as_str())
-                    .is_some_and(|report| report.complete);
+                    .expansion_complete(uri.as_str(), false)
+                    .unwrap_or(false);
             report.stamps = self.workspace.input_stamps(uri.as_str());
             report.owner_files = self.workspace.known_include_files(uri.as_str());
             self.reports.insert(uri.clone(), Arc::new(report));
@@ -633,22 +828,16 @@ impl Inner {
         &mut self,
         first: Option<&Url>,
     ) -> Vec<(Url, Option<i32>, Vec<Diagnostic>)> {
-        let mut checks: Vec<_> = self
-            .reports
-            .iter()
-            .map(|(root, report)| (root.clone(), Arc::clone(report)))
-            .collect();
-        checks.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-        let mut routed: HashMap<Url, Vec<Diagnostic>> = self
+        self.workspace_checks.pending_publication = None;
+        let mut checks: Vec<_> = self.reports.iter().collect();
+        checks.sort_by_key(|(root, _)| root.as_str());
+        let mut routed: HashMap<Url, DiagnosticRoutes> = self
             .docs
             .keys()
             .chain(self.reports.keys())
             .cloned()
-            .map(|uri| (uri, Vec::new()))
+            .map(|uri| (uri, DiagnosticRoutes::default()))
             .collect();
-        let mut routed_from: HashMap<Url, Vec<Url>> = HashMap::new();
-        let mut library_routed: HashMap<Url, Vec<crate::Diagnostic>> = HashMap::new();
-        let mut routed_library: HashMap<Url, Vec<RoutedDiagnostic>> = HashMap::new();
         // Resolve each URI once for this merge. The next merge observes the
         // filesystem again, including aliases whose target has changed.
         let mut identities = HashMap::new();
@@ -670,16 +859,16 @@ impl Inner {
             .docs
             .keys()
             .map(|document| {
-                (
-                    identity(document),
-                    self.context_roots(document)
-                        .iter()
-                        .map(&mut identity)
-                        .collect::<HashSet<_>>(),
-                )
+                let key = identity(document);
+                let owners = self
+                    .context_roots_at(document, &key)
+                    .iter()
+                    .map(&mut identity)
+                    .collect::<HashSet<_>>();
+                (key, owners)
             })
             .collect();
-        for (root, report) in &checks {
+        for (root, report) in checks {
             for (source, rows) in &report.routes {
                 let key = identity(source);
                 let uri = source_identities
@@ -696,89 +885,11 @@ impl Inner {
                         continue;
                     }
                 }
-                for row in rows {
-                    routed_library
-                        .entry(uri.clone())
-                        .or_default()
-                        .push(row.clone());
-                    routed
-                        .entry(uri.clone())
-                        .or_default()
-                        .push(row.lsp_diagnostic.clone());
-                    routed_from
-                        .entry(uri.clone())
-                        .or_default()
-                        .push(root.clone());
-                    if self.docs.contains_key(&uri) {
-                        library_routed
-                            .entry(uri.clone())
-                            .or_default()
-                            .push(row.diagnostic.clone());
-                    }
-                }
-            }
-        }
-        for (uri, items) in &mut routed {
-            let mut unique = Vec::new();
-            let mut per_root: HashMap<(Url, DiagnosticPresentationKey), usize> = HashMap::new();
-            let mut retained: HashSet<(DiagnosticPresentationKey, usize)> = HashSet::new();
-            let contexts = routed_from.remove(uri).unwrap_or_default();
-            for (source_root, item) in contexts.into_iter().zip(std::mem::take(items)) {
-                let key = diagnostic_presentation_key(&item);
-                let occurrence = per_root.entry((source_root, key.clone())).or_default();
-                let ordinal = *occurrence;
-                *occurrence += 1;
-                if retained.insert((key, ordinal)) {
-                    unique.push(item);
-                }
-            }
-            *items = unique;
-        }
-        // Another root can finish while this document's checked report is
-        // absent. Keep its last publication until its current owners finish;
-        // an empty route here is not a completed check of the edited version.
-        let pending: HashSet<_> = self
-            .published
-            .keys()
-            .chain(routed.keys())
-            .filter(|uri| self.document_analysis_pending(uri))
-            .cloned()
-            .collect();
-        for uri in &pending {
-            if let Some(previous) = self.published.get(uri) {
-                routed.insert(uri.clone(), previous.clone());
-            } else {
-                routed.remove(uri);
-            }
-            if let Some(previous) = self.routed_library.get(uri) {
-                routed_library.insert(uri.clone(), previous.clone());
-            } else {
-                routed_library.remove(uri);
-            }
-        }
-        self.routed_library = routed_library;
-        for (uri, doc) in &mut self.docs {
-            if pending.contains(uri) {
-                continue;
-            }
-            let mut unique: Vec<crate::Diagnostic> = Vec::new();
-            for diag in library_routed.remove(uri).unwrap_or_default() {
-                if !unique.iter().any(|prior| {
-                    prior.span == diag.span
-                        && prior.code == diag.code
-                        && prior.severity == diag.severity
-                        && prior.message == diag.message
-                        && prior.fix == diag.fix
-                        && prior.related == diag.related
-                }) {
-                    unique.push(diag);
-                }
-            }
-            doc.library = unique;
-        }
-        for (uri, doc) in &mut self.docs {
-            if !pending.contains(uri) {
-                doc.diagnostics = routed.get(uri).cloned().unwrap_or_default();
+                routed
+                    .entry(uri)
+                    .or_default()
+                    .0
+                    .push((root.clone(), Arc::clone(rows)));
             }
         }
         let mut publish: Vec<Url> = self
@@ -806,48 +917,41 @@ impl Inner {
             aliases.append(&mut publish);
             publish = aliases;
         }
-        let mut open_versions = HashMap::new();
-        for (uri, doc) in &self.docs {
-            // Match document(): an exact URI wins, otherwise the first native
-            // identity match in the open-document iteration supplies its version.
-            open_versions.entry(identity(uri)).or_insert(doc.version);
+        let mut versions = DocumentVersions::new(&self.docs);
+        let mut output = Vec::new();
+        for uri in publish {
+            // An unrelated completion must keep the last diagnostics and
+            // their original version until this document's owners finish.
+            if self.document_analysis_pending_with(&uri, &mut identity) {
+                continue;
+            }
+            let Some(routes) = routed.remove(&uri) else {
+                self.published.remove(&uri);
+                output.push((uri, None, Vec::new()));
+                continue;
+            };
+            let version = versions.get(&uri, &mut identity);
+            if let Some(last) = self.published.get_mut(&uri)
+                && last.routes.same_inputs(&routes)
+            {
+                if last.version != version {
+                    last.version = version;
+                    output.push((uri, version, last.diagnostics()));
+                }
+                continue;
+            }
+            let publication = Publication {
+                version,
+                shared_rows: routes.shared_rows(),
+                routes,
+            };
+            if self.published.get(&uri).is_none_or(|last| {
+                last.version != version || !last.visible().eq(publication.visible())
+            }) {
+                output.push((uri.clone(), version, publication.diagnostics()));
+            }
+            self.published.insert(uri, publication);
         }
-        let current_versions: HashMap<_, _> = publish
-            .iter()
-            .map(|uri| {
-                let version = if pending.contains(uri) {
-                    self.publication_versions.get(uri).copied().flatten()
-                } else {
-                    self.docs
-                        .get(uri)
-                        .map(|doc| doc.version)
-                        .or_else(|| open_versions.get(&identity(uri)).copied())
-                };
-                (uri.clone(), version)
-            })
-            .collect();
-        let output = publish
-            .into_iter()
-            .filter(|uri| {
-                !pending.contains(uri)
-                    && (self.published.get(uri) != routed.get(uri)
-                        || self.publication_versions.get(uri).copied()
-                            != Some(current_versions[uri]))
-            })
-            .map(|uri| {
-                let version = routed
-                    .contains_key(&uri)
-                    .then(|| current_versions[&uri])
-                    .flatten();
-                let diagnostics = routed.get(&uri).cloned().unwrap_or_default();
-                (uri, version, diagnostics)
-            })
-            .collect();
-        self.publication_versions = routed
-            .keys()
-            .map(|uri| (uri.clone(), current_versions[uri]))
-            .collect();
-        self.published = routed;
         output
     }
 }
@@ -862,6 +966,7 @@ pub struct Backend {
     document_analysis_done: Arc<tokio::sync::Notify>,
     output_gate: Arc<tokio::sync::Mutex<()>>,
     presentation_refresh: Arc<presentation_refresh::PresentationRefresh>,
+    pending_trees: Arc<comparison_inputs::PendingTrees>,
 }
 
 impl std::fmt::Debug for Backend {
@@ -880,6 +985,7 @@ impl Backend {
             document_analysis_done: Arc::new(tokio::sync::Notify::new()),
             output_gate: Arc::new(tokio::sync::Mutex::new(())),
             presentation_refresh: Arc::new(presentation_refresh::PresentationRefresh::default()),
+            pending_trees: Default::default(),
         }
     }
 
@@ -941,42 +1047,41 @@ impl Backend {
         self.lock_inner().refresh_diagnostics(Some(&uri))
     }
 
+    #[cfg(test)]
     fn store_document(&self, uri: Url, text: String, version: i32) {
+        self.store_overlay(&mut self.lock_inner(), uri, text, version);
+    }
+
+    fn store_and_queue(&self, uri: Url, text: String, version: i32) {
         let mut inner = self.lock_inner();
-        inner.document_analysis.retire_aliases(&uri);
-        let key = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
+        let _keys = observe_editor_uris();
+        self.store_overlay(&mut inner, uri.clone(), text, version);
+        inner.queue_document_analysis(&uri);
+    }
+
+    fn store_overlay(&self, inner: &mut Inner, uri: Url, text: String, version: i32) {
+        let key = normalize_uri(uri.as_str());
+        inner.document_analysis.retire_aliases(&uri, &key);
         let mut sources = self.written_sources.lock().unwrap();
-        inner.docs.retain(|candidate, _| {
-            let keep = candidate == &uri
-                || crate::engine::workspace::include_resolver::normalize_uri(candidate.as_str())
-                    != key;
-            if !keep {
-                sources.remove(candidate);
-            }
-            keep
-        });
-        inner.parameter_hints.retain(|candidate, _| {
-            candidate != &uri
-                && crate::engine::workspace::include_resolver::normalize_uri(candidate.as_str())
-                    != key
-        });
-        inner.align_workspace_root(&uri);
+        inner.retire_overlays(&uri, &key, &mut sources, false);
+        inner.align_workspace_root(&uri, &key);
         inner.workspace_changed(&uri, false);
         if is_model_root(&uri) {
             inner.workspace_checks.active = Some(uri.clone());
         }
-        inner.prepare_root(&uri);
-        inner.workspace.update_document(uri.as_str(), &text);
-        if let Some(source) = inner.workspace.source_document(uri.as_str(), &key) {
+        inner.prepare_root_at(&uri, &key);
+        inner
+            .workspace
+            .update_document_at(key.clone(), text.clone(), true);
+        if let Some(source) = inner.workspace.source_document_at(&key, &key) {
             sources.insert(uri.clone(), source);
         }
         inner.docs.insert(
-            uri.clone(),
+            uri,
             OpenDoc {
+                overlay_key: key,
                 text,
                 version,
-                diagnostics: Vec::new(),
-                library: Vec::new(),
             },
         );
     }
@@ -998,7 +1103,7 @@ impl Backend {
                     })
                     .map(|(_, items)| items)
             })
-            .cloned()
+            .map(Publication::diagnostics)
             .unwrap_or_default()
     }
 
@@ -1040,94 +1145,93 @@ impl Backend {
         else {
             return true;
         };
-        let index = LineIndex::new(&crate::engine::language::parser::normalize_newlines(
-            &document.text,
-        ));
+        let index = inner.written_index(&pos.text_document.uri, &document.text);
         let byte = index.offset_utf16(&document.text, span_pos(pos.position));
         syntax_intel::hover_may_need_model(&inventory, &document.text, byte)
     }
 
     fn model_hover_at(&self, pos: &TextDocumentPositionParams) -> Option<Hover> {
-        let mut inner = self.lock_inner();
-        // Every provider reads one validated input snapshot. Retry once if a
-        // disk write or lazy acquisition changes it during projection.
-        for _ in 0..2 {
-            let read = inner.workspace.begin_input_read();
-            let hover = Self::model_hover_from_inputs(&mut inner, pos);
-            if read.is_current(&inner.workspace) {
-                return hover;
+        self.read_current_inputs(|inner| Self::model_hover_from_inputs(inner, pos))
+    }
+
+    fn read_current_inputs<T>(&self, query: impl Fn(&mut Inner) -> Option<T>) -> Option<T> {
+        with_verified_keys(|| {
+            let mut inner = self.lock_inner();
+            // Every provider reads one validated input snapshot. Retry once if a
+            // disk write or lazy acquisition changes it during projection.
+            for _ in 0..2 {
+                let read = inner.workspace.begin_input_read();
+                let result = query(&mut inner);
+                if read.is_current(&inner.workspace) {
+                    return result;
+                }
             }
-        }
-        None
+            None
+        })
     }
 
     fn model_hover_from_inputs(
         inner: &mut Inner,
         pos: &TextDocumentPositionParams,
     ) -> Option<Hover> {
-        if let Some(document) = inner.document(&pos.text_document.uri) {
-            let index = inner
-                .workspace
-                .source_document(
-                    pos.text_document.uri.as_str(),
-                    &crate::engine::workspace::include_resolver::normalize_uri(
-                        pos.text_document.uri.as_str(),
-                    ),
-                )
-                .map(|source| source.source_index())
-                .unwrap_or_else(|| {
-                    Arc::new(LineIndex::new(
-                        &crate::engine::language::parser::normalize_newlines(&document.text),
-                    ))
-                });
-            let byte = index.offset_utf16(&document.text, span_pos(pos.position));
-            if let Some(hover) = source_intelligence::hover(inner, &pos.text_document.uri, byte) {
-                return Some(hover);
-            }
+        let uri = &pos.text_document.uri;
+        let source = inner.source_document(uri)?;
+        let text = source.source();
+        let index = source.source_index();
+        let byte = index.offset_utf16(text, span_pos(pos.position));
+        if let Some(hover) = source_intelligence::hover(inner, uri, byte) {
+            return Some(hover);
         }
-        if let Some(hover) = locals::hover(inner, pos) {
+        let tokens = source.written_tokens();
+        let cursor = SourceCursor {
+            text,
+            byte,
+            tokens: &tokens,
+        };
+        if let Some(hover) = locals::hover(inner, uri, cursor, &index) {
             return hover.map(|mut hover| {
-                source_intelligence::label(inner, &pos.text_document.uri, &mut hover);
+                source_intelligence::label(inner, uri, &mut hover);
                 hover
             });
         }
         if is_model_root(&pos.text_document.uri) {
             inner.workspace_checks.active = Some(pos.text_document.uri.clone());
         }
-        let text = inner.document(&pos.text_document.uri)?.text.clone();
-        let normalized = crate::engine::language::parser::normalize_newlines(&text);
-        let index = LineIndex::new(&normalized);
-        let byte = index.offset_utf16(&text, span_pos(pos.position));
-        if let Some(hover) = typed_names::hover(inner, pos) {
+        if let Some(hover) = typed_names::hover(inner, uri, cursor, &index) {
             return hover.map(|mut hover| {
-                source_intelligence::label(inner, &pos.text_document.uri, &mut hover);
+                source_intelligence::label(inner, uri, &mut hover);
                 hover
             });
         }
-        let (word, span) = syntax_intel::word_at(&text, byte)?;
-        let range = Some(span_range(&index, &text, span));
-        if macro_directive_name_at(&normalized, byte).is_some() {
-            let result = crate::engine::catalog::syntax::query(
-                &crate::engine::catalog::syntax::SyntaxQuery {
-                    name: Some(word.clone()),
-                    kind: Some("macro_directive".into()),
-                    ..Default::default()
-                },
-            );
-            if let Some(record) = result.records.first() {
-                return Some(markdown_hover(
-                    syntax_intel::documentation(record, Some(&word)),
-                    range,
-                ));
-            }
+        let (directive, word) = with_written_macros(&source, |normalized, macros| {
+            (
+                macro_directive_name_with_tokens(normalized, byte, macros),
+                syntax_intel::word_at_cursor(
+                    SourceCursor {
+                        text: normalized,
+                        ..cursor
+                    },
+                    macros,
+                ),
+            )
+        });
+        let (word, span) = word?;
+        let range = Some(span_range(&index, text, span));
+        if directive.is_some()
+            && let Some(record) =
+                crate::engine::catalog::syntax::editor_reference().directive(&word)
+        {
+            return Some(markdown_hover(
+                syntax_intel::documentation(record, Some(&word)),
+                range,
+            ));
         }
-        if let Some(cmd) = option_command_at(&text, byte)
+        if let Some(cmd) = cursor.option_command()
             && let Some(option) =
                 syntax_intel::options(&cmd).find(|option| option.name.eq_ignore_ascii_case(&word))
         {
             let mut md = format!("**`{cmd}` option**");
-            let description =
-                shocks_overwrite_doc(&text, byte, &cmd, &option.name, &option.summary);
+            let description = shocks_overwrite_doc(text, byte, &cmd, option.name, option.summary);
             if !description.is_empty() {
                 md.push_str("\n\n");
                 md.push_str(description);
@@ -1135,12 +1239,14 @@ impl Backend {
             return Some(markdown_hover(md, range));
         }
         if word.eq_ignore_ascii_case("heterogeneity")
-            && let Some(head) = heterogeneity_declaration_head(&text, byte)
+            && let Some(head) = heterogeneity_declaration_head(cursor)
         {
             let md = format!("**`{head}` option**\n\n{HETEROGENEITY_OPTION}");
             return Some(markdown_hover(md, range));
         }
-        if let Some(context) = inner.syntax_context(&pos.text_document.uri, &text, byte, false) {
+        if crate::engine::catalog::syntax::editor_reference().known(&word)
+            && let Some(context) = inner.syntax_context(uri, text, byte, false)
+        {
             let matches: Vec<_> = syntax_intel::records(&context)
                 .into_iter()
                 .filter(|record| {
@@ -1176,10 +1282,10 @@ impl Backend {
             }
             first
         } else {
-            let views = inner.name_views(&pos.text_document.uri)?;
+            let views = inner.name_models(&pos.text_document.uri)?;
             let mut descriptions = views
                 .iter()
-                .map(|(model, _)| decl_hover_markdown(model, &word, &preferences));
+                .map(|model| decl_hover_markdown(model, &word, &preferences));
             let first = descriptions.next()??;
             if !descriptions.all(|description| description.as_ref() == Some(&first)) {
                 return None;
@@ -1187,16 +1293,23 @@ impl Backend {
             first
         };
         let mut hover = markdown_hover(md, range);
-        source_intelligence::label(inner, &pos.text_document.uri, &mut hover);
+        source_intelligence::label(inner, uri, &mut hover);
         Some(hover)
     }
-
     fn doc_symbols(&self, uri: &Url, use_outline_filter: bool) -> Option<Vec<DocumentSymbol>> {
+        self.read_current_inputs(|inner| Self::symbols_from_inputs(inner, uri, use_outline_filter))
+    }
+
+    fn symbols_from_inputs(
+        inner: &mut Inner,
+        uri: &Url,
+        use_outline_filter: bool,
+    ) -> Option<Vec<DocumentSymbol>> {
         use crate::engine::analysis::source_inventory::SourceItemKind;
 
-        let mut inner = self.lock_inner();
         let source = inner.source_document(uri)?;
         let text = source.source();
+        let index = source.source_index();
         let mut preferences = inner.presentation_for(uri);
         let inventory = inner.workspace.source_inventory(uri.as_str())?;
         let roots = inner.context_roots(uri);
@@ -1207,18 +1320,24 @@ impl Backend {
         {
             preferences.outline.activity = *activity;
         }
-        let projected = source_intelligence::file(&mut inner, uri);
+        let projected = source_intelligence::file(inner, uri);
         let availability: HashMap<_, _> = projected
             .as_ref()
             .into_iter()
-            .flat_map(|file| file.availability.iter())
-            .map(|item| (item.source_id.as_str(), item))
+            // Projection emits one availability row per item in this same inventory.
+            .flat_map(|file| file.inventory.items.iter().zip(file.availability.iter()))
+            .map(|(item, state)| (item.source_id, state))
             .collect();
         if inner.context_ambiguous(uri) {
             let mut rows = Vec::new();
-            model_map::add_source_symbols(&mut rows, &inventory, text, &preferences, |_| {
-                crate::engine::analysis_configuration::SourceAvailability::Unknown
-            });
+            model_map::add_source_symbols(
+                &mut rows,
+                &inventory,
+                text,
+                &index,
+                &preferences,
+                |_| crate::engine::analysis_configuration::SourceAvailability::Unknown,
+            );
             return Some(rows);
         }
         let mut views = Vec::new();
@@ -1243,10 +1362,17 @@ impl Backend {
                 authoritative,
                 roots.len() == 1,
             )
-            .with_known_uris(inner.docs.keys().chain(std::iter::once(root)));
+            .with_known_uris(root, inner.docs.keys());
             let mut rows = view.symbols(&preferences);
-            if let Some(semantic) = typed_names::root_view(&mut inner, root) {
-                model_map::add_binding_symbols(&mut rows, &semantic, uri, text, &preferences);
+            if let Some(semantic) = typed_names::root_view(inner, root) {
+                model_map::add_binding_symbols(
+                    &mut rows,
+                    &semantic,
+                    uri,
+                    text,
+                    &index,
+                    &preferences,
+                );
             }
             views.push(rows);
         }
@@ -1262,9 +1388,9 @@ impl Backend {
         } else {
             Vec::new()
         };
-        model_map::add_source_symbols(&mut rows, &inventory, text, &preferences, |item| {
+        model_map::add_source_symbols(&mut rows, &inventory, text, &index, &preferences, |item| {
             availability
-                .get(item.source_id.as_str())
+                .get(&item.source_id)
                 .map(|state| {
                     if matches!(
                         item.kind,
@@ -1298,112 +1424,106 @@ impl Backend {
     }
 
     fn definition_at(&self, pos: &TextDocumentPositionParams) -> Option<GotoDefinitionResponse> {
-        let mut inner = self.lock_inner();
-        if let Some(target) = locals::definition(&mut inner, pos, false) {
-            return target;
-        }
-        let uri = &pos.text_document.uri;
-        let doc = inner.document(uri)?;
-        let text = doc.text.clone();
-        let index = LineIndex::new(&text);
-        let byte = index.offset_utf16(&text, span_pos(pos.position));
-        let covering = inner
-            .workspace
-            .companion_records(uri.as_str())
-            .map(|recs| {
-                recs.iter()
-                    .filter(|r| r.named_in.start <= byte && byte < r.named_in.end)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if !covering.is_empty() {
-            let locs: Vec<Location> = covering
-                .iter()
-                .filter_map(|r| {
-                    let path = r.path.as_ref()?;
-                    let target = Url::from_file_path(path).ok()?;
-                    Some(Location::new(
-                        target,
-                        Range::new(Position::new(0, 0), Position::new(0, 0)),
-                    ))
+        self.read_current_inputs(|inner| {
+            if let Some(target) = locals::definition(inner, pos, false) {
+                return target;
+            }
+            let uri = &pos.text_document.uri;
+            let doc = inner.document(uri)?;
+            let text = doc.text.clone();
+            let index = inner.written_index(uri, &text);
+            let byte = index.offset_utf16(&text, span_pos(pos.position));
+            let covering = inner
+                .workspace
+                .companion_records(uri.as_str())
+                .map(|recs| {
+                    recs.iter()
+                        .filter(|r| r.named_in.start <= byte && byte < r.named_in.end)
+                        .cloned()
+                        .collect::<Vec<_>>()
                 })
-                .collect();
-            return match locs.len() {
-                0 => None,
-                1 => Some(GotoDefinitionResponse::Scalar(locs.into_iter().next()?)),
-                _ => Some(GotoDefinitionResponse::Array(locs)),
-            };
-        }
-        rename::definition(&mut inner, pos).map(GotoDefinitionResponse::Scalar)
+                .unwrap_or_default();
+            if !covering.is_empty() {
+                let locs: Vec<Location> = covering
+                    .iter()
+                    .filter_map(|r| {
+                        let path = r.path.as_ref()?;
+                        let target = Url::from_file_path(path).ok()?;
+                        Some(Location::new(
+                            target,
+                            Range::new(Position::new(0, 0), Position::new(0, 0)),
+                        ))
+                    })
+                    .collect();
+                return match locs.len() {
+                    0 => None,
+                    1 => Some(GotoDefinitionResponse::Scalar(locs.into_iter().next()?)),
+                    _ => Some(GotoDefinitionResponse::Array(locs)),
+                };
+            }
+            rename::definition(inner, pos).map(GotoDefinitionResponse::Scalar)
+        })
     }
 
     fn ident_highlights(&self, pos: &TextDocumentPositionParams) -> Option<Vec<DocumentHighlight>> {
-        let mut inner = self.lock_inner();
-        if let Some(highlights) = locals::highlights(&mut inner, pos) {
-            return highlights;
-        }
-        let text = inner.document(&pos.text_document.uri)?.text.clone();
-        let file = crate::engine::workspace::include_resolver::normalize_uri(
-            pos.text_document.uri.as_str(),
-        );
-        let index = inner
-            .workspace
-            .source_document(pos.text_document.uri.as_str(), &file)
-            .map(|source| source.source_index())
-            .unwrap_or_else(|| {
-                Arc::new(LineIndex::new(
-                    &crate::engine::language::parser::normalize_newlines(&text),
-                ))
-            });
-        let references = rename::references(&mut inner, pos, true)?;
-        let typed = typed_names::sites(&mut inner, &pos.text_document.uri);
-        let views = inner.name_views(&pos.text_document.uri)?;
-        let sites: Vec<_> = views
-            .iter()
-            .map(|(model, report)| {
-                NameSites::new(model, &report.model_map, &pos.text_document.uri, &text)
-            })
-            .collect();
-        let mut source_uris = HashMap::new();
-        let hits = references
-            .into_iter()
-            .filter(|location| {
-                if location.uri == pos.text_document.uri {
-                    return true;
-                }
-                if let Some(own) = source_uris.get(&location.uri) {
-                    return *own;
-                }
-                let own = crate::engine::workspace::include_resolver::normalize_uri(
-                    location.uri.as_str(),
-                ) == file;
-                source_uris.insert(location.uri.clone(), own);
-                own
-            })
-            .map(|location| {
-                let span = Span {
-                    start: index.offset_utf16(&text, span_pos(location.range.start)),
-                    end: index.offset_utf16(&text, span_pos(location.range.end)),
-                };
-                DocumentHighlight {
-                    range: location.range,
-                    kind: Some(
-                        if typed
-                            .as_ref()
-                            .and_then(|sites| sites.at(span))
-                            .is_some_and(|(_, declaration)| declaration)
-                            || sites.iter().all(|sites| sites.is_write(span))
-                        {
-                            DocumentHighlightKind::WRITE
-                        } else {
-                            DocumentHighlightKind::READ
-                        },
-                    ),
-                }
-            })
-            .collect::<Vec<_>>();
-        if hits.is_empty() { None } else { Some(hits) }
+        self.read_current_inputs(|inner| {
+            if let Some(highlights) = locals::highlights(inner, pos) {
+                return highlights;
+            }
+            let text = inner.document(&pos.text_document.uri)?.text.clone();
+            let file = crate::engine::workspace::include_resolver::normalize_uri(
+                pos.text_document.uri.as_str(),
+            );
+            let index = inner.workspace.written_index(&file, &text);
+            let references = rename::references(inner, pos, true)?;
+            let typed = typed_names::sites(inner, &pos.text_document.uri);
+            let views = inner.name_views(&pos.text_document.uri)?;
+            let sites: Vec<_> = views
+                .iter()
+                .map(|(model, report)| {
+                    NameSites::new(model, &report.model_map, &pos.text_document.uri, &text)
+                })
+                .collect();
+            let mut source_uris = HashMap::new();
+            let hits = references
+                .into_iter()
+                .filter(|location| {
+                    if location.uri == pos.text_document.uri {
+                        return true;
+                    }
+                    if let Some(own) = source_uris.get(&location.uri) {
+                        return *own;
+                    }
+                    let own = crate::engine::workspace::include_resolver::normalize_uri(
+                        location.uri.as_str(),
+                    ) == file;
+                    source_uris.insert(location.uri.clone(), own);
+                    own
+                })
+                .map(|location| {
+                    let span = Span {
+                        start: index.offset_utf16(&text, span_pos(location.range.start)),
+                        end: index.offset_utf16(&text, span_pos(location.range.end)),
+                    };
+                    DocumentHighlight {
+                        range: location.range,
+                        kind: Some(
+                            if typed
+                                .as_ref()
+                                .and_then(|sites| sites.at(span))
+                                .is_some_and(|(_, declaration)| declaration)
+                                || sites.iter().all(|sites| sites.is_write(span))
+                            {
+                                DocumentHighlightKind::WRITE
+                            } else {
+                                DocumentHighlightKind::READ
+                            },
+                        ),
+                    }
+                })
+                .collect::<Vec<_>>();
+            if hits.is_empty() { None } else { Some(hits) }
+        })
     }
 
     fn complete(
@@ -1411,20 +1531,30 @@ impl Backend {
         pos: &TextDocumentPositionParams,
         context: Option<&CompletionContext>,
     ) -> Option<CompletionResponse> {
-        let mut inner = self.lock_inner();
-        let text = inner.document(&pos.text_document.uri)?.text.clone();
-        let normalized = crate::engine::language::parser::normalize_newlines(&text);
-        let index = LineIndex::new(&normalized);
-        let byte = index.offset_utf16(&text, span_pos(pos.position));
-        if let Some(name) = macro_directive_name_at(&normalized, byte) {
+        self.read_current_inputs(|inner| Self::complete_from_inputs(inner, pos, context))
+    }
+
+    fn complete_from_inputs(
+        inner: &mut Inner,
+        pos: &TextDocumentPositionParams,
+        context: Option<&CompletionContext>,
+    ) -> Option<CompletionResponse> {
+        let source = inner.source_document(&pos.text_document.uri)?;
+        let text = source.source();
+        let index = source.source_index();
+        let byte = index.offset_utf16(text, span_pos(pos.position));
+        let directive = with_written_macros(&source, |normalized, tokens| {
+            macro_directive_name_with_tokens(normalized, byte, tokens)
+        });
+        if let Some(name) = directive {
             let edit_start = name.start.min(byte);
             return Some(CompletionResponse::Array(macro_directive_completions(
                 span_range(
                     &index,
-                    &normalized,
+                    text,
                     Span::new(edit_start as usize, name.end as usize),
                 ),
-                &normalized[edit_start as usize..name.start as usize],
+                &text[edit_start as usize..name.start as usize],
             )));
         }
         if context.is_some_and(|context| {
@@ -1433,20 +1563,18 @@ impl Backend {
         }) {
             return Some(CompletionResponse::Array(Vec::new()));
         }
-        let inventory = inner
-            .workspace
-            .source_inventory(pos.text_document.uri.as_str())?;
-        let value_source = inventory.option_value_at(&text, byte);
+        let inventory = source.inventory()?;
+        let value_source = inventory.option_value_at(text, byte);
         let fixed_values =
-            written_values::completions(&inventory, value_source.as_ref(), &text, byte, &index)
-                .or_else(|| option_values::completions(value_source.as_ref(), &text, byte, &index));
+            written_values::completions(&inventory, value_source.as_ref(), text, byte, &index)
+                .or_else(|| option_values::completions(value_source.as_ref(), text, byte, &index));
         if fixed_values.as_ref().is_some_and(|(closed, _)| *closed) {
             return Some(CompletionResponse::Array(fixed_values.unwrap().1));
         }
         let semantic_source =
             inner.semantic_completion_source(&pos.text_document.uri, byte, &inventory);
         if semantic_source
-            && let Some(item) = metadata_completion_item(&mut inner, &pos.text_document.uri, byte)
+            && let Some(item) = metadata_completion_item(inner, &pos.text_document.uri, byte)
         {
             let mut items = vec![item];
             items.extend(fixed_values.map_or_else(Vec::new, |(_, values)| values));
@@ -1454,7 +1582,7 @@ impl Backend {
         }
         let mut syntax_context = inner.syntax_context_with_source(
             &pos.text_document.uri,
-            &text,
+            text,
             byte,
             false,
             &inventory,
@@ -1468,44 +1596,57 @@ impl Backend {
         if syntax_context.language == "macro_expression" {
             let mut items = syntax_intel::completions(&syntax_context);
             items.extend(fixed_values.map_or_else(Vec::new, |(_, items)| items));
-            items.extend(syntax_intel::macro_definitions(&text).into_iter().map(
-                |(name, _, _, function)| CompletionItem {
-                    label: name,
-                    kind: Some(if function {
-                        CompletionItemKind::FUNCTION
-                    } else {
-                        CompletionItemKind::VARIABLE
+            items.extend(
+                syntax_intel::macro_definitions(text, source.cached_macro_source().as_deref())
+                    .into_iter()
+                    .map(|(name, _, _, function)| CompletionItem {
+                        label: name,
+                        kind: Some(if function {
+                            CompletionItemKind::FUNCTION
+                        } else {
+                            CompletionItemKind::VARIABLE
+                        }),
+                        detail: Some("written macro definition".into()),
+                        ..CompletionItem::default()
                     }),
-                    detail: Some("written macro definition".into()),
-                    ..CompletionItem::default()
-                },
-            ));
+            );
             return Some(CompletionResponse::Array(items));
         }
         // Option-value completion can change the display context below. Typed
         // names keep the original source context resolved for this request.
         let source_context = syntax_context.clone();
+        let tokens = source.written_tokens();
+        let cursor = SourceCursor {
+            text,
+            byte,
+            tokens: &tokens,
+        };
+        let options = inner.option_scan.at(text, byte, &tokens);
         let value_context = fixed_values.is_some();
         let value_items = fixed_values.map_or_else(Vec::new, |(_, items)| items);
         if semantic_source
-            && let Some(mut items) =
-                typed_names::completions(&mut inner, &pos.text_document.uri, byte, &source_context)
+            && let Some(mut items) = typed_names::completions(
+                inner,
+                &pos.text_document.uri,
+                cursor,
+                options.as_ref(),
+                &source_context,
+            )
         {
             items.extend(value_items);
             return Some(CompletionResponse::Array(items));
         }
         if value_context {
             syntax_context.language = "expression";
-        } else if let Some((cmd, option)) = crate::lsp::signature_help::option_context(&text, byte)
-        {
+        } else if let Some((cmd, option)) = options {
             if option.is_some() {
                 syntax_context.language = "expression";
             } else {
                 let items = syntax_intel::options(&cmd)
                     .map(|option| {
-                        let name = option.name.as_str();
+                        let name = option.name;
                         let documentation =
-                            shocks_overwrite_doc(&text, byte, &cmd, name, &option.summary);
+                            shocks_overwrite_doc(text, byte, &cmd, name, option.summary);
                         CompletionItem {
                             label: name.into(),
                             kind: Some(CompletionItemKind::PROPERTY),
@@ -1521,7 +1662,7 @@ impl Backend {
                 return Some(CompletionResponse::Array(items));
             }
         }
-        if let Some(head) = heterogeneity_declaration_head(&text, byte) {
+        if let Some(head) = heterogeneity_declaration_head(cursor) {
             return Some(CompletionResponse::Array(vec![CompletionItem {
                 label: "heterogeneity".into(),
                 kind: Some(CompletionItemKind::PROPERTY),
@@ -1532,8 +1673,8 @@ impl Backend {
         }
         let preferences = inner.presentation_for(&pos.text_document.uri);
         let mut items = if semantic_source {
-            let views = inner.name_views(&pos.text_document.uri)?;
-            let mut groups = views.iter().map(|(model, _)| {
+            let views = inner.name_models(&pos.text_document.uri)?;
+            let mut groups = views.iter().map(|model| {
                 default_completions(
                     model,
                     &preferences,
@@ -1544,45 +1685,27 @@ impl Backend {
             });
             let mut items = groups.next()?;
             for group in groups {
-                items.retain(|item| group.contains(item));
+                retain_shared_completions(&mut items, &group);
             }
             items
         } else {
             syntax_intel::completions(&syntax_context)
         };
+        let (locals, typed) = if semantic_source {
+            (
+                locals::completions(inner, &pos.text_document.uri, cursor, &preferences),
+                typed_names::expression_completions(inner, &pos.text_document.uri, &source_context),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        items.reserve_exact(value_items.len() + locals.len() + typed.len());
         items.extend(value_items);
-        if semantic_source {
-            items.extend(locals::completions(
-                &mut inner,
-                &pos.text_document.uri,
-                byte,
-                &preferences,
-            ));
-            items.extend(typed_names::expression_completions(
-                &mut inner,
-                &pos.text_document.uri,
-                &source_context,
-            ));
-        }
-        {
-            let mut names: HashSet<_> = items.iter().map(|item| item.label.clone()).collect();
-            for candidate in inventory.compatible_candidates(byte) {
-                let Some(name) = &candidate.name else {
-                    continue;
-                };
-                if names.insert(name.clone()) {
-                    items.push(CompletionItem {
-                        label: name.clone(),
-                        kind: Some(CompletionItemKind::TEXT),
-                        detail: Some("source candidate · unverified".into()),
-                        ..CompletionItem::default()
-                    });
-                }
-            }
-        }
+        items.extend(locals);
+        items.extend(typed);
+        append_written_candidates(&mut items, &inventory, byte);
         Some(CompletionResponse::Array(items))
     }
-
     fn signature_at(&self, pos: &TextDocumentPositionParams) -> Option<SignatureHelp> {
         let mut inner = self.lock_inner();
         let source = inner.source_document(&pos.text_document.uri)?;
@@ -1637,18 +1760,21 @@ impl Backend {
             return (!actions.is_empty()).then_some(actions);
         }
         let uri = &params.text_document.uri;
-        let rows = inner.routed_library.get(uri).cloned().unwrap_or_default();
+        let rows = inner
+            .published
+            .get(uri)
+            .map(|publication| publication.routes.clone())
+            .unwrap_or_default();
         let mut seen_fixes = HashSet::new();
-        for row in rows {
+        for row in rows.iter() {
             let lib = &row.diagnostic;
             let Some(fix) = &lib.fix else { continue };
-            let index = LineIndex::new(&row.text);
-            let diag_range = span_range(&index, &row.text, lib.span);
+            let diag_range = row.lsp_diagnostic.range;
             if !ranges_overlap(diag_range, params.range) {
                 continue;
             }
             if !params.context.diagnostics.is_empty()
-                && !context_owns_stored_fix(&params.context, lib, diag_range, &row)
+                && !context_owns_stored_fix(&params.context, lib, diag_range, row)
             {
                 continue;
             }
@@ -1699,11 +1825,11 @@ impl Backend {
                 }));
                 continue;
             }
+            let Some(span) = fix.span_in(&row.index, &row.text) else {
+                continue;
+            };
             let edit = TextEdit {
-                range: Range::new(
-                    lsp_pos_from_scalar(&index, &row.text, fix.start_line, fix.start_char),
-                    lsp_pos_from_scalar(&index, &row.text, fix.end_line, fix.end_char),
-                ),
+                range: span_range(&row.index, &row.text, span),
                 new_text: fix.new_text.clone(),
             };
             let action = CodeActionOrCommand::CodeAction(CodeAction {
@@ -1744,7 +1870,7 @@ impl Backend {
                 crate::engine::editing::shock_template::aggregate_deterministic_names(model),
             )
         };
-        let index = LineIndex::new(&text);
+        let index = inner.written_index(uri, &text);
         kinds
             .into_iter()
             .filter_map(|template_kind| {
@@ -1836,17 +1962,14 @@ impl Backend {
     fn folding_ranges(&self, uri: &Url) -> Option<Vec<FoldingRange>> {
         let inner = self.lock_inner();
         let source = inner.source_document(uri)?;
-        let text = source.source();
         let inventory = source.inventory()?;
         let index = source.source_index();
         let mut ranges: Vec<_> = inventory
             .folds
             .iter()
             .filter_map(|fold| {
-                let start_line = index.position_utf16(text, fold.span.start).line;
-                let end_line = index
-                    .position_utf16(text, fold.span.end.saturating_sub(1))
-                    .line;
+                let start_line = index.line(fold.span.start);
+                let end_line = index.line(fold.span.end.saturating_sub(1));
                 (start_line < end_line).then_some(FoldingRange {
                     start_line,
                     end_line,
@@ -1885,7 +2008,7 @@ impl Backend {
         let model = inner.workspace.get_model(uri.as_str())?;
         let index = inner.source_document(uri)?.source_index();
         let tokens = source_projection::selection_tokens(&doc.text);
-        let file_range = full_document_range(&doc.text);
+        let file_range = span_range(&index, &doc.text, Span::new(0, doc.text.len()));
         let mut out = Vec::new();
         for &pos in positions {
             let mut chain = Vec::new();
@@ -1950,46 +2073,48 @@ impl Backend {
         let mut inner = self.lock_inner();
         let source = inner.source_document(uri)?;
         let text = source.source();
-        let includes = inner
-            .workspace
-            .get_model(uri.as_str())
-            .map(|m| m.includes.clone())
-            .unwrap_or_default();
+        let model = inner.workspace.model_snapshot(uri.as_str());
         let index = source.source_index();
-        let records = inner
-            .workspace
-            .include_records(uri.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let companions = inner
+        let mut links = Vec::new();
+        // Resolving executed includes can discover owners. Resolve before
+        // choosing the context used for both executed and written links.
+        let records = inner.workspace.include_records(uri.as_str());
+        if let (Some(model), Some(records)) = (model, records)
+            && !model.includes.is_empty()
+        {
+            // Preserve the first matching record, whether by site or filename.
+            let mut by_site = HashMap::new();
+            let mut by_name = HashMap::new();
+            for (i, record) in records.resolved.iter().enumerate() {
+                by_site.entry(record.span).or_insert(i);
+                by_name.entry(&record.filename).or_insert(i);
+            }
+            for inc in &model.includes {
+                let Some(&i) = by_site
+                    .get(&inc.span)
+                    .into_iter()
+                    .chain(by_name.get(&inc.filename))
+                    .min()
+                else {
+                    continue;
+                };
+                let Ok(target) = Url::from_file_path(&records.resolved[i].path) else {
+                    continue;
+                };
+                links.push(DocumentLink {
+                    range: span_range(&index, text, inc.span),
+                    target: Some(target),
+                    tooltip: Some(format!("Open {}", inc.filename)),
+                    data: None,
+                });
+            }
+        }
+        let executed = links.len();
+        for rec in inner
             .workspace
             .companion_records(uri.as_str())
-            .map(|c| c.to_vec())
-            .unwrap_or_default();
-        let mut links = Vec::new();
-        let roots = inner.context_roots(uri);
-        let source_root = (roots.len() == 1).then(|| roots[0].clone());
-        for inc in &includes {
-            let resolved = records.resolved.iter().find(|r| {
-                (r.span.start == inc.span.start && r.span.end == inc.span.end)
-                    || r.filename == inc.filename
-            });
-            let Some(resolved) = resolved else {
-                continue;
-            };
-            let Ok(target) = Url::from_file_path(&resolved.path) else {
-                continue;
-            };
-            links.push(DocumentLink {
-                range: span_range(&index, text, inc.span),
-                target: Some(target),
-                tooltip: Some(format!("Open {}", inc.filename)),
-                data: source_root
-                    .as_ref()
-                    .map(|root| json!({"dygnosis_source_include":true,"root_uri":root})),
-            });
-        }
-        for rec in &companions {
+            .unwrap_or_default()
+        {
             let Some(path) = rec.path.as_ref() else {
                 continue;
             };
@@ -2007,14 +2132,27 @@ impl Backend {
                 data: None,
             });
         }
-        for link in source_intelligence::literal_links(&mut inner, uri, text, &index) {
-            if let Some(existing) = links
-                .iter_mut()
-                .find(|existing| existing.range == link.range)
-            {
-                *existing = link;
-            } else {
-                links.push(link);
+        if let [root] = inner.context_roots(uri).as_slice() {
+            for link in &mut links[..executed] {
+                link.data = Some(json!({"dygnosis_source_include":true,"root_uri":root}));
+            }
+            let literals = source_intelligence::literal_links(&mut inner, root, uri, text, &index);
+            if !literals.is_empty() {
+                // Written links replace the first matching executed range in place.
+                let mut slots = std::collections::BTreeMap::new();
+                for (i, link) in links.iter().enumerate() {
+                    slots.entry((link.range.start, link.range.end)).or_insert(i);
+                }
+                for link in literals {
+                    let i = *slots
+                        .entry((link.range.start, link.range.end))
+                        .or_insert(links.len());
+                    if i == links.len() {
+                        links.push(link);
+                    } else {
+                        links[i] = link;
+                    }
+                }
             }
         }
         if links.is_empty() { None } else { Some(links) }
@@ -2031,7 +2169,7 @@ impl Backend {
         });
         let typed = typed_names::sites_in_range(&mut inner, uri, byte_range);
         let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
-        let tokens = source_projection::color_tokens(
+        let tokens = source_projection::lexical_tokens(
             text,
             typed
                 .as_ref()
@@ -2099,7 +2237,7 @@ impl Backend {
                         mods |= mapping.declaration;
                     }
                     if role == NameRole::Endogenous
-                        && let Some(info) = timing.get(name)
+                        && let Some(info) = timing.as_ref().and_then(|facts| facts.lookup(name))
                     {
                         match info.class {
                             TimingClass::ForwardLooking | TimingClass::Mixed => {
@@ -2206,9 +2344,7 @@ impl Backend {
             )
         })?;
         let settings = inner.settings.resolve(uri);
-        let index = LineIndex::new(&crate::engine::language::parser::normalize_newlines(
-            &doc.text,
-        ));
+        let index = inner.written_index(uri, &doc.text);
         let selection = if let Some(range) = range {
             if !index.has_line(range.start.line) {
                 return Err(tower_lsp::jsonrpc::Error::invalid_params(
@@ -2325,32 +2461,46 @@ impl Backend {
                 }
             },
         };
-        let mut inner = self.lock_inner();
-        if !is_model_root(&root) {
-            return json!({"error":"Choose a .mod or .dyn owner root for model information", "code":"ROOT_REQUIRED", "owner_roots":inner.known_owner_roots(&root), "inactive_ranges":[]});
+        self.read_current_inputs(|inner| {
+            Some(self.model_info_from_inputs(inner, &root, &document, argument))
+        }).unwrap_or_else(|| json!({
+            "error":"The model inputs changed while preparing model information. Refresh the model to try again.",
+            "code":"INPUT_CHANGED", "inactive_ranges":[]
+        }))
+    }
+
+    fn model_info_from_inputs(
+        &self,
+        inner: &mut Inner,
+        root: &Url,
+        document: &Url,
+        argument: &serde_json::Map<String, Value>,
+    ) -> Value {
+        if !is_model_root(root) {
+            return json!({"error":"Choose a .mod or .dyn owner root for model information", "code":"ROOT_REQUIRED", "owner_roots":inner.known_owner_roots(root), "inactive_ranges":[]});
         }
         if !["file", "untitled"].contains(&root.scheme()) {
             return json!({"error":"Model information requires a file or untitled root URI", "code":"UNSUPPORTED_URI", "inactive_ranges":[]});
         }
-        let revision = inner.root_revision(&root);
-        let analysis = analysis_configuration::metadata(&mut inner, &root);
+        let revision = inner.root_revision(root);
+        let analysis = analysis_configuration::metadata(inner, root);
         let document_key =
             crate::engine::workspace::include_resolver::normalize_uri(document.as_str());
         if document_key != crate::engine::workspace::include_resolver::normalize_uri(root.as_str())
-            && inner.document_contexts.get(&document_key) != Some(&root)
-            && !inner.source_browsing_relation(&root, &document)
+            && inner.document_contexts.get(&document_key) != Some(root)
+            && !inner.source_browsing_relation(root, document)
         {
             return json!({"error":"The displayed document does not belong to the chosen model root", "code":"DOCUMENT_NOT_OWNED", "inactive_ranges":[]});
         }
         if analysis["state"] == "stale" {
-            let Some(revision) = analysis_configuration::context_revision(&mut inner, &root) else {
+            let Some(revision) = analysis_configuration::context_revision(inner, root) else {
                 return json!({"error":"The model root is unavailable", "code":"ROOT_NOT_FOUND", "inactive_ranges":[]});
             };
             let cause = &analysis["cause"];
             return json!({"schema_version":MODEL_INFO_SCHEMA_VERSION,"root_uri":root,"document_uri":document,
-                "document_version":inner.document(&document).map(|doc|doc.version),"revision":revision,"complete":false,
+                "document_version":inner.document(document).map(|doc|doc.version),"revision":revision,"complete":false,
                 "analysis":analysis,"status":"stale","message":cause["message"],"incomplete_reasons":[cause],
-                "owner_roots":inner.known_owner_roots(&document),"browsing_documents":inner.browsing_documents(&root),
+                "owner_roots":inner.known_owner_roots(document),"browsing_documents":inner.browsing_documents(root),
                 "dependency_candidates":inner.workspace.input_candidate_paths(root.as_str())
                     .iter().filter_map(|path| Url::from_file_path(path).ok()).collect::<Vec<_>>(),
                 "statements":[],"declarations":[],"equations":[],"related_files":[],"block_categories":[],"first_model_anchor":null,
@@ -2373,8 +2523,89 @@ impl Backend {
             .include_records(root.as_str())
             .cloned()
             .unwrap_or_default();
+        let incomplete_reasons = (!complete).then(|| self.model_info_reasons(inner, root));
+        let companions = inner
+            .workspace
+            .companion_records(root.as_str())
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        let inactive_ranges = source_activity::requested_document_ranges(inner, root, document);
+        let Some(text) = inner.workspace.get_source(document.as_str()) else {
+            return json!({"error":"The displayed source is unavailable", "code":"DOCUMENT_NOT_FOUND", "inactive_ranges":[]});
+        };
+        let view = WrittenView::new(
+            document,
+            text,
+            &model,
+            &report.model_map,
+            Some(&inner.workspace),
+            complete,
+            true,
+        )
+        .with_known_uris(root, inner.docs.keys());
+        let mut metadata = json!({});
+        metadata["schema_version"] = json!(MODEL_INFO_SCHEMA_VERSION);
+        metadata["root_uri"] = json!(root);
+        metadata["document_uri"] = json!(document);
+        if let Some(source) = inner
+            .workspace
+            .source_document(root.as_str(), &document_key)
+            .and_then(|source| source.cached_macro_source())
+        {
+            metadata["macro_actions"] =
+                json!({"definition":source.has_definition,"branch":source.has_branch});
+        }
+        metadata["inactive_ranges"] = json!(inactive_ranges);
+        metadata["native_ranges"] = json!(view.native_ranges(root));
+        metadata["document_version"] = json!(inner.document(document).map(|doc| doc.version));
+        metadata["revision"] = json!(revision);
+        metadata["complete"] = json!(complete);
+        metadata["analysis"] = analysis;
+        metadata["browsing_documents"] = json!(inner.browsing_documents(root));
+        metadata["source_browsing"] = json!(
+            document != root
+                && !inner.workspace.owner_roots(document.as_str()).contains(
+                    &crate::engine::workspace::include_resolver::normalize_uri(root.as_str())
+                )
+        );
+        metadata["owner_roots"] = json!(inner.known_owner_roots(document));
+        metadata["dependency_candidates"] = json!(
+            inner
+                .workspace
+                .input_candidate_paths(root.as_str())
+                .iter()
+                .filter_map(|path| Url::from_file_path(path).ok())
+                .collect::<Vec<_>>()
+        );
+        metadata["block_categories"] = json!(
+            crate::engine::workspace::model_map::BLOCK_CATEGORIES
+                .iter()
+                .map(|(category, default)| json!({"category":category,"default":default}))
+                .collect::<Vec<_>>()
+        );
+        metadata["related_files"] = crate::engine::analysis::model_info::related_files_json(
+            &includes,
+            &companions,
+            |path| path.to_string_lossy().into_owned(),
+        );
+
+        // Reacquire the root and all mutable display metadata even for a
+        // conditional read. A helper can have a separate browsing lifetime.
+        let conditional = argument
+            .get("if_snapshot")
+            .filter(|value| complete && root == document && (value.is_null() || value.is_string()));
+        let proof = conditional
+            .map(|_| model_map::ModelInfoProof::capture(&model, &report, &view, &metadata));
+        if let Some((proof, id)) = proof.as_ref().zip(conditional.and_then(Value::as_str))
+            && inner.model_info_proofs.matches(id, proof)
+        {
+            return json!({"schema_version":MODEL_INFO_SCHEMA_VERSION,"root_uri":root,"document_uri":document,
+                "document_version":metadata["document_version"],"revision":revision,
+                "complete":true,"snapshot_id":id,"unchanged":true});
+        }
+
         let semantic = complete
-            .then(|| inner.semantic_views.get(&root))
+            .then(|| inner.semantic_views.get(root))
             .flatten()
             .filter(|view| view.complete && view.revision == revision)
             .cloned();
@@ -2384,7 +2615,8 @@ impl Backend {
             .as_ref()
             .map(|view| view.local_facts())
             .or(local_owned.as_ref());
-        let timing = complete.then(|| crate::engine::analysis::timing::TimingAnalysis::new(&model));
+        let timing =
+            complete.then(|| crate::engine::analysis::timing::TimingAnalysis::for_model(&model));
         let mut result = if let Some(local_facts) = local_facts {
             crate::engine::analysis::model_info::model_info_json_with_locals_and_timing(
                 &model,
@@ -2392,87 +2624,33 @@ impl Backend {
                 timing.as_ref().unwrap(),
             )
         } else {
-            let reasons = self.model_info_reasons(&mut inner, &root);
+            let reasons = incomplete_reasons.unwrap();
             crate::engine::analysis::model_info::model_incomplete_status_with_reasons(
                 reasons.as_array().unwrap(),
             )
         };
-        let inactive_ranges = source_activity::requested_document_ranges(&inner, &root, &document);
-        let Some(text) = inner.workspace.get_source(document.as_str()) else {
-            return json!({"error":"The displayed source is unavailable", "code":"DOCUMENT_NOT_FOUND", "inactive_ranges":[]});
-        };
-        let view = WrittenView::new(
-            &document,
-            text,
-            &model,
-            &report.model_map,
-            Some(&inner.workspace),
-            complete,
-            true,
-        )
-        .with_known_uris(inner.docs.keys().chain(std::iter::once(&root)));
-        let facts = view.facts_json(timing.as_ref());
+        let facts = view.facts_json(
+            timing.as_deref(),
+            argument.get("document_ranges").and_then(Value::as_bool) == Some(true),
+        );
         if let Some(local_facts) = local_facts {
             locals::info_origins(&view, local_facts, &report.model_map, &mut result);
         }
         if let Value::Object(facts) = facts {
             result.as_object_mut().unwrap().extend(facts);
         }
-        result["schema_version"] = json!(MODEL_INFO_SCHEMA_VERSION);
-        result["root_uri"] = json!(root);
-        result["document_uri"] = json!(document);
-        if let Some(source) = inner
-            .workspace
-            .source_document(root.as_str(), &document_key)
-            .and_then(|source| source.cached_macro_source())
-        {
-            result["macro_actions"] =
-                json!({"definition":source.has_definition,"branch":source.has_branch});
+        if let Value::Object(fields) = metadata {
+            result.as_object_mut().unwrap().extend(fields);
         }
-        result["inactive_ranges"] = json!(inactive_ranges);
-        result["native_ranges"] = json!(view.native_ranges(&root));
-        result["document_version"] = json!(inner.document(&document).map(|doc| doc.version));
-        result["revision"] = json!(revision);
-        result["complete"] = json!(complete);
-        result["analysis"] = analysis;
-        result["browsing_documents"] = json!(inner.browsing_documents(&root));
-        result["source_browsing"] = json!(
-            document != root
-                && !inner.workspace.owner_roots(document.as_str()).contains(
-                    &crate::engine::workspace::include_resolver::normalize_uri(root.as_str())
-                )
-        );
-        result["owner_roots"] = json!(inner.known_owner_roots(&document));
-        result["dependency_candidates"] = json!(
-            inner
-                .workspace
-                .input_candidate_paths(root.as_str())
-                .iter()
-                .filter_map(|path| Url::from_file_path(path).ok())
-                .collect::<Vec<_>>()
-        );
-        result["block_categories"] = json!(
-            crate::engine::workspace::model_map::BLOCK_CATEGORIES
-                .iter()
-                .map(|(category, default)| json!({"category":category,"default":default}))
-                .collect::<Vec<_>>()
-        );
-        let companions = inner
-            .workspace
-            .companion_records(root.as_str())
-            .map(<[_]>::to_vec)
-            .unwrap_or_default();
-        result["related_files"] = crate::engine::analysis::model_info::related_files_json(
-            &includes,
-            &companions,
-            |path| path.to_string_lossy().into_owned(),
-        );
+        if let Some(id) = proof.and_then(|proof| inner.model_info_proofs.remember(proof)) {
+            result["snapshot_id"] = Value::String(id);
+        }
         result
     }
-
     fn capture_snapshot_input(
         &self,
         input: &crate::engine::comparison::compare_snapshots::SnapshotInput,
+        tree: Option<&crate::engine::comparison::compare_snapshots::GitTree>,
         previous: Option<&crate::engine::comparison::compare_snapshots::CapturedSnapshot>,
     ) -> crate::engine::comparison::compare_snapshots::SnapshotCapture {
         use crate::engine::comparison::compare_snapshots::{
@@ -2487,7 +2665,7 @@ impl Backend {
                         .and_then(|repository| repository.join(&input.root_file).ok())
                         .map(|root| self.lock_inner().settings.resolve(&root).macro_work_limit)
                         .unwrap_or_default();
-                capture_git_snapshot_with_limit(input, None, macro_work_limit)
+                capture_git_snapshot_with_limit(input, tree, None, macro_work_limit)
             }
             SnapshotInput::Working {
                 input_id,
@@ -2591,11 +2769,11 @@ impl Backend {
             }
             result
         }
+        use serde::Deserialize;
         let request = arguments
             .first()
-            .cloned()
-            .and_then(|value| serde_json::from_value::<SnapshotCompareRequest>(value).ok());
-        let Some(request) =
+            .and_then(|value| SnapshotCompareRequest::deserialize(value).ok());
+        let Some(mut request) =
             request.filter(|request| request.schema_version == SNAPSHOT_SCHEMA_VERSION)
         else {
             return SnapshotFailure::new(
@@ -2605,9 +2783,15 @@ impl Backend {
             )
             .response("before");
         };
-        let mut old = self.capture_snapshot_input(&request.before, None);
+        let reuse = arguments.get(1).and_then(|arg| arg.get("reuse_manifests"));
+        let id = reuse.and_then(Value::as_str);
+        let Some(trees) = self.pending_trees.acquire(&mut request, id) else {
+            return json!({"state":"needs_manifests","message":"The pinned Git trees are no longer available for these inputs. Resend the full manifests."});
+        };
+        let mut old = self.capture_snapshot_input(&request.before, trees.before(), None);
         let mut new = self.capture_snapshot_input(
             &request.after,
+            trees.after(),
             match &old {
                 SnapshotCapture::Ready(input) => Some(input),
                 _ => None,
@@ -2663,7 +2847,13 @@ impl Backend {
             }
         }
         if !needs.is_empty() {
-            return json!({"state":"needs_sources","requests":needs});
+            let mut result = json!({"state":"needs_sources","requests":needs});
+            if (id.is_some() || reuse.and_then(Value::as_bool) == Some(true))
+                && let Some(id) = self.pending_trees.retain(trees)
+            {
+                result["manifest_id"] = Value::String(id);
+            }
+            return result;
         }
         let (SnapshotCapture::Ready(old_input), SnapshotCapture::Ready(new_input)) =
             (&mut old, &mut new)
@@ -3156,6 +3346,7 @@ impl LanguageServer for Backend {
         let mut inner = self.lock_inner();
         inner.document_analysis.cancel();
         inner.workspace_checks.shutdown = true;
+        inner.workspace_checks.pending_publication = None;
         inner.workspace_checks.cancel_workers();
         inner.workspace_checks.epoch += 1;
         ordering::committed();
@@ -3167,9 +3358,7 @@ impl LanguageServer for Backend {
         ordering::ready().await;
         let output = self.output_gate.lock().await;
         let doc = params.text_document;
-        let uri = doc.uri.clone();
-        self.store_document(doc.uri, doc.text, doc.version);
-        self.lock_inner().queue_document_analysis(&uri);
+        self.store_and_queue(doc.uri, doc.text, doc.version);
         ordering::committed();
         drop(output);
         self.kick_document_analysis();
@@ -3186,19 +3375,17 @@ impl LanguageServer for Backend {
         {
             return;
         }
-        let Some(change) = params.content_changes.last() else {
+        let Some(change) = params.content_changes.into_iter().next_back() else {
             return;
         };
         if change.range.is_some() {
             return;
         }
-        let uri = params.text_document.uri.clone();
-        self.store_document(
+        self.store_and_queue(
             params.text_document.uri,
-            change.text.clone(),
+            change.text,
             params.text_document.version,
         );
-        self.lock_inner().queue_document_analysis(&uri);
         ordering::committed();
         drop(output);
         self.kick_document_analysis();
@@ -3219,8 +3406,7 @@ impl LanguageServer for Backend {
             (None, Some((text, version))) => (text, version),
             (None, None) => return,
         };
-        self.store_document(uri.clone(), text, version);
-        self.lock_inner().queue_document_analysis(&uri);
+        self.store_and_queue(uri, text, version);
         ordering::committed();
         drop(output);
         self.kick_document_analysis();
@@ -3234,26 +3420,8 @@ impl LanguageServer for Backend {
         let to_publish = {
             let mut inner = self.lock_inner();
             inner.document_analysis.cancel();
-            let key = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
-            let mut sources = self.written_sources.lock().unwrap();
-            inner.docs.retain(|candidate, _| {
-                let keep =
-                    crate::engine::workspace::include_resolver::normalize_uri(candidate.as_str())
-                        != key;
-                if !keep {
-                    sources.remove(candidate);
-                }
-                keep
-            });
-            drop(sources);
-            inner.parameter_hints.retain(|candidate, _| {
-                crate::engine::workspace::include_resolver::normalize_uri(candidate.as_str()) != key
-            });
-            inner.document_contexts.remove(&key);
-            inner.source_inspection_notices.retain(|candidate, _| {
-                crate::engine::workspace::include_resolver::normalize_uri(candidate.as_str()) != key
-            });
-            inner.workspace.remove_document(uri.as_str());
+            let key = normalize_uri(uri.as_str());
+            inner.retire_overlays(&uri, &key, &mut self.written_sources.lock().unwrap(), true);
             inner.workspace_changed(&uri, false);
             inner.refresh_diagnostics(Some(&uri))
         };
@@ -3275,6 +3443,7 @@ impl LanguageServer for Backend {
         ordering::ready().await;
         self.wait_document_analysis(Some(&params.text_document.uri))
             .await;
+        self.flush_workspace_publication().await;
         let items = self.pull_items(&params.text_document.uri);
         Ok(DocumentDiagnosticReportResult::Report(
             DocumentDiagnosticReport::Full(RelatedFullDocumentDiagnosticReport {
@@ -3293,17 +3462,21 @@ impl LanguageServer for Backend {
     ) -> Result<WorkspaceDiagnosticReportResult> {
         ordering::ready().await;
         self.wait_document_analysis(None).await;
+        self.flush_workspace_publication().await;
         let inner = self.lock_inner();
+        let mut versions = DocumentVersions::new(&inner.docs);
         let mut items: Vec<_> = inner
             .published
             .iter()
-            .map(|(uri, diagnostics)| {
+            .map(|(uri, publication)| {
                 WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
                     uri: uri.clone(),
-                    version: inner.document(uri).map(|doc| i64::from(doc.version)),
+                    version: versions
+                        .get(uri, |uri| normalize_uri(uri.as_str()))
+                        .map(i64::from),
                     full_document_diagnostic_report: FullDocumentDiagnosticReport {
                         result_id: None,
-                        items: diagnostics.clone(),
+                        items: publication.diagnostics(),
                     },
                 })
             })
@@ -3434,17 +3607,12 @@ impl LanguageServer for Backend {
             &params.text_document_position_params.text_document.uri,
         ))
         .await;
-        {
-            let mut inner = self.lock_inner();
-            if let Some(target) =
-                locals::definition(&mut inner, &params.text_document_position_params, true)
-            {
-                return Ok(target);
-            }
-        }
-        Ok(self
-            .decl_location(&params.text_document_position_params)
-            .map(GotoDefinitionResponse::Scalar))
+        let pos = &params.text_document_position_params;
+        Ok(self.read_current_inputs(|inner| {
+            locals::definition(inner, pos, true).unwrap_or_else(|| {
+                rename::definition(inner, pos).map(GotoDefinitionResponse::Scalar)
+            })
+        }))
     }
 
     async fn goto_type_definition(
@@ -3465,21 +3633,12 @@ impl LanguageServer for Backend {
         ordering::ready().await;
         self.wait_document_analysis(Some(&params.text_document_position.text_document.uri))
             .await;
-        {
-            let mut inner = self.lock_inner();
-            if let Some(locations) = locals::references(
-                &mut inner,
-                &params.text_document_position,
-                params.context.include_declaration,
-            ) {
-                return Ok(locations);
-            }
-        }
-        Ok(rename::references(
-            &mut self.lock_inner(),
-            &params.text_document_position,
-            params.context.include_declaration,
-        ))
+        let pos = &params.text_document_position;
+        let include = params.context.include_declaration;
+        Ok(self.read_current_inputs(|inner| {
+            locals::references(inner, pos, include)
+                .unwrap_or_else(|| rename::references(inner, pos, include))
+        }))
     }
 
     async fn document_highlight(
@@ -3548,6 +3707,7 @@ impl LanguageServer for Backend {
         self.wait_document_analysis(Some(&params.text_document.uri))
             .await;
         let automatic = params.context.trigger_kind == Some(CodeActionTriggerKind::AUTOMATIC);
+        self.flush_workspace_publication().await;
         let mut actions = self.quick_fixes(&params).unwrap_or_default();
         if !automatic {
             for action in self.shock_templates(&params) {
@@ -3575,7 +3735,7 @@ impl LanguageServer for Backend {
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         ordering::ready().await;
-        let result = self.folding_ranges(&params.text_document.uri);
+        let result = with_verified_keys(|| self.folding_ranges(&params.text_document.uri));
         self.report_source_inspection(&params.text_document.uri)
             .await;
         Ok(result)
@@ -3595,7 +3755,9 @@ impl LanguageServer for Backend {
         ordering::ready().await;
         self.wait_document_analysis(Some(&params.text_document.uri))
             .await;
-        Ok(self.document_links(&params.text_document.uri))
+        Ok(with_verified_keys(|| {
+            self.document_links(&params.text_document.uri)
+        }))
     }
 
     async fn semantic_tokens_full(
@@ -3605,9 +3767,10 @@ impl LanguageServer for Backend {
         ordering::ready().await;
         self.wait_document_analysis(Some(&params.text_document.uri))
             .await;
-        Ok(self
-            .semantic_tokens(&params.text_document.uri, None)
-            .map(SemanticTokensResult::Tokens))
+        Ok(
+            with_verified_keys(|| self.semantic_tokens(&params.text_document.uri, None))
+                .map(SemanticTokensResult::Tokens),
+        )
     }
 
     async fn semantic_tokens_range(
@@ -3623,9 +3786,10 @@ impl LanguageServer for Backend {
         }
         self.wait_document_analysis(Some(&params.text_document.uri))
             .await;
-        Ok(self
-            .semantic_tokens(&params.text_document.uri, Some(params.range))
-            .map(SemanticTokensRangeResult::Tokens))
+        Ok(with_verified_keys(|| {
+            self.semantic_tokens(&params.text_document.uri, Some(params.range))
+        })
+        .map(SemanticTokensRangeResult::Tokens))
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
@@ -3874,14 +4038,14 @@ pub fn initialize_result() -> InitializeResult {
                 ..WorkspaceServerCapabilities::default()
             }),
             experimental: Some(json!({"dygnosis": {
-                "modelInfo": {"command": "dynare/modelInfo", "schema_version": MODEL_INFO_SCHEMA_VERSION, "dependency_candidates": true, "model_locals": true},
+                "modelInfo": {"command": "dynare/modelInfo", "schema_version": MODEL_INFO_SCHEMA_VERSION, "dependency_candidates": true, "model_locals": true, "conditional":true, "document_ranges":true},
                 "modelInfoChanged": true,
                 "documentContext": {"command":"dynare/setDocumentContext", "schema_version":1},
                 "documentOwners": {"command":"dynare/documentOwners", "schema_version":1},
                 "outlineActivity": {"notification":"dynare/outlineActivityChanged", "schema_version":1},
                 "analysisConfiguration": {"schema_version":1,"context_command":"dynare/analysisContext","set_command":"dynare/setAnalysisConfiguration","source_candidates_command":"dynare/sourceCandidates"},
                 "rename": {"command":"dynare/captureRename", "schema_version":1, "max_source_bytes":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_SOURCE_BYTES},
-                "compareModelSnapshots": {"command":"dynare/compareModelSnapshots", "schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_SCHEMA_VERSION, "navigation_schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_NAVIGATION_SCHEMA_VERSION, "needs_sources":true, "max_manifest_files":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_FILES, "max_source_bytes":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_SOURCE_BYTES,"semantic_schema_version":3,"source_changes_schema_version":2,"coverage_schema_version":1},
+                "compareModelSnapshots": {"command":"dynare/compareModelSnapshots", "schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_SCHEMA_VERSION, "navigation_schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_NAVIGATION_SCHEMA_VERSION, "needs_sources":true, "reuse_manifests":true, "max_manifest_files":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_FILES, "max_source_bytes":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_SOURCE_BYTES,"semantic_schema_version":3,"source_changes_schema_version":2,"coverage_schema_version":1},
                 "effectivePreview": {"command":"dynare/showEffectiveModel", "navigation_schema_version":crate::engine::preview::preview_navigation::NAVIGATION_SCHEMA_VERSION, "source_navigation_schema_version":crate::engine::preview::source_navigation::SOURCE_NAVIGATION_SCHEMA_VERSION, "dependency_candidates":true, "readable_layout":true, "source_layout":true, "macro_ranges":true, "macro_messages":true, "document_symbols":true, "hover":true},
                 "configuration": {"schema_version": CONFIGURATION_SCHEMA_VERSION}
                 ,"workspaceDiagnostics": {"schema_version":workspace_checks::SCHEMA_VERSION,"status_command":"dynare/workspaceStatus","recheck_command":"dynare/recheckWorkspace","cancel_command":"dynare/cancelWorkspace","check_location_command":workspace_checks::CHECK_LOCATION_COMMAND,"active_model_notification":"dynare/activeModelChanged","status_notification":"dynare/workspaceStatusChanged","dependency_notification":workspace_checks::DEPENDENCY_NOTIFICATION,"typing_pause_ms":250}
@@ -3897,14 +4061,14 @@ pub fn initialize_result() -> InitializeResult {
 
 /// Library diagnostics as LSP items, using the shared [`check_file`] checks.
 pub fn diagnostics_for(uri: &str, text: &str) -> Vec<Diagnostic> {
-    library_to_lsp(text, &check_file(text, uri))
+    library_to_lsp(&LineIndex::written(text), text, &check_file(text, uri))
 }
 
 fn library_to_lsp<'a>(
+    index: &LineIndex,
     text: &str,
     diags: impl IntoIterator<Item = &'a crate::Diagnostic>,
 ) -> Vec<Diagnostic> {
-    let index = LineIndex::new(text);
     diags
         .into_iter()
         .filter(|d| !is_dropped_code(&d.code))
@@ -3932,6 +4096,7 @@ fn library_to_lsp<'a>(
 /// Convert one root once, outside the background commit lock. Each written
 /// file has one shared source snapshot and line index for diagnostic routing.
 fn prepare_root_report(
+    workspace: &Workspace,
     root: &Url,
     check: WorkspaceCheck,
     text: Arc<str>,
@@ -3959,6 +4124,7 @@ fn prepare_root_report(
     }
     type FileDiagnostics = (Arc<str>, Vec<DiagnosticToRoute>);
     let mut files: HashMap<Url, FileDiagnostics> = HashMap::new();
+    let root_file = crate::engine::workspace::include_resolver::normalize_uri(root.as_str());
     let mut cause_row: Option<(u8, usize)> = None;
     for (index, mut diagnostic) in set.diagnostics.into_iter().enumerate() {
         if is_dropped_code(&diagnostic.code) {
@@ -3966,9 +4132,7 @@ fn prepare_root_report(
         }
         let origin = set.origins.get(index).and_then(Option::as_ref);
         let (uri, source) = if let Some(origin) = origin {
-            let Some(uri) = (if origin.file
-                == crate::engine::workspace::include_resolver::normalize_uri(root.as_str())
-            {
+            let Some(uri) = (if origin.file == root_file {
                 Some(root.clone())
             } else {
                 file_url_from_path_key(&origin.file)
@@ -4010,7 +4174,13 @@ fn prepare_root_report(
     let routes = files
         .into_iter()
         .map(|(uri, (source, diagnostics))| {
-            let converted = library_to_lsp(&source, diagnostics.iter().map(|row| &row.diagnostic));
+            let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
+            let lines = workspace.written_index(&file, &source);
+            let converted = library_to_lsp(
+                &lines,
+                &source,
+                diagnostics.iter().map(|row| &row.diagnostic),
+            );
             let rows = diagnostics
                 .into_iter()
                 .zip(converted)
@@ -4022,18 +4192,12 @@ fn prepare_root_report(
                     } = row;
                     if cause_row.is_some_and(|(_, chosen)| chosen == index) {
                         let target = if written && uri.scheme() == "file" {
-                            workspace_cause_range(&source, diagnostic.span, item.range).map(
-                                |range| {
-                                    // Stored fixes still use the established diagnostic coordinates.
-                                    if diagnostic.fix.is_none() {
-                                        item.range = range;
-                                    }
-                                    WorkspaceCauseTarget {
-                                        location: Location::new(uri.clone(), range),
-                                        source: Arc::clone(&source),
-                                    }
-                                },
-                            )
+                            source
+                                .get(diagnostic.span.start as usize..diagnostic.span.end as usize)
+                                .map(|_| WorkspaceCauseTarget {
+                                    location: Location::new(uri.clone(), item.range),
+                                    source: Arc::clone(&source),
+                                })
                         } else {
                             None
                         };
@@ -4058,6 +4222,7 @@ fn prepare_root_report(
                     RoutedDiagnostic {
                         diagnostic,
                         lsp_diagnostic: item,
+                        index: Arc::clone(&lines),
                         text: Arc::clone(&source),
                         root: root.clone(),
                         revision: revision.clone(),
@@ -4080,21 +4245,6 @@ fn prepare_root_report(
     }
 }
 
-fn workspace_cause_range(source: &str, span: Span, routed: Range) -> Option<Range> {
-    source.get(span.start as usize..span.end as usize)?;
-    let preceding = &source[..span.end as usize];
-    // The ordinary diagnostic index already handles LF and CRLF. Only an
-    // earlier bare CR needs the written-source projection used by navigation.
-    if preceding
-        .match_indices('\r')
-        .any(|(offset, _)| source.as_bytes().get(offset + 1) != Some(&b'\n'))
-    {
-        model_map::written_range(source, span)
-    } else {
-        Some(routed)
-    }
-}
-
 fn related_location(site: &crate::engine::diagnostics::DiagnosticOrigin) -> Option<Location> {
     site.text
         .get(site.span.start as usize..site.span.end as usize)?;
@@ -4103,8 +4253,7 @@ fn related_location(site: &crate::engine::diagnostics::DiagnosticOrigin) -> Opti
     } else {
         file_url_from_path_key(&site.file)?
     };
-    let normalized = crate::engine::language::parser::normalize_newlines(&site.text);
-    let index = LineIndex::new(&normalized);
+    let index = LineIndex::written(&site.text);
     Some(Location::new(
         uri,
         span_range(&index, &site.text, site.span),
@@ -4159,7 +4308,7 @@ fn naming_code_actions(inner: &mut Inner, params: &CodeActionParams) -> Vec<Code
         .published
         .get(requested)
         .into_iter()
-        .flatten()
+        .flat_map(Publication::visible)
         .filter(|diag| {
             matches!(&diag.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), "I208" | "I209"))
                 && ranges_overlap(diag.range, params.range)
@@ -4271,7 +4420,7 @@ fn naming_action_for_root(
     for edit in plan.edits {
         let url = naming_edit_url(inner, &params.text_document.uri, &edit.file)?;
         let text = inner.workspace.get_source(&edit.file)?;
-        let index = LineIndex::new(text);
+        let index = inner.workspace.written_index(&edit.file, text);
         changes.entry(url).or_default().push(TextEdit {
             range: span_range(&index, text, edit.span),
             new_text: edit.new_text,
@@ -4397,41 +4546,34 @@ fn span_pos(pos: Position) -> crate::engine::language::span::Position {
     }
 }
 
-/// A stored fix uses scalar columns. The edit sent to the editor is UTF-16.
-fn lsp_pos_from_scalar(index: &LineIndex, text: &str, line: u32, character: u32) -> Position {
-    let byte = index.offset(
-        text,
-        crate::engine::language::span::Position { line, character },
-    );
-    let pos = index.position_utf16(text, byte);
-    Position::new(pos.line, pos.character)
-}
-
 fn lsp_macro_messages(
     workspace: &crate::engine::workspace::Workspace,
     root: &str,
     report: &crate::engine::language::expand::ExpandReport,
 ) -> Vec<serde_json::Value> {
+    let mut sources = HashMap::new();
     report
         .macro_messages
         .iter()
         .map(|message| {
-            let source = message
-                .file
-                .as_deref()
-                .and_then(|file| workspace.get_source(file))
-                .or_else(|| workspace.get_source(root));
+            let file = message.file.as_deref();
+            let (source, uri) = sources.entry(file).or_insert_with(|| {
+                let key =
+                    crate::engine::workspace::include_resolver::normalize_uri(file.unwrap_or(root));
+                let source = workspace
+                    .source_for_normalized_key(&key)
+                    .or_else(|| workspace.get_source(root))
+                    .map(|text| (text, workspace.written_index(&key, text)));
+                (source, file.and_then(file_url_from_path_key))
+            });
             let mut row = serde_json::json!({
                 "kind": message.kind,
                 "message": message.message,
             });
-            if let Some(source) = source {
-                let index = LineIndex::new(source);
-                row["range"] = serde_json::json!(span_range(&index, source, message.span));
+            if let Some((text, index)) = source {
+                row["range"] = serde_json::json!(span_range(index, text, message.span));
             }
-            if let Some(file) = &message.file
-                && let Some(uri) = file_url_from_path_key(file)
-            {
+            if let Some(uri) = uri {
                 row["uri"] = serde_json::json!(uri);
             }
             row
@@ -4540,8 +4682,8 @@ fn shocks_overwrite_doc(
     }
 }
 
-fn heterogeneity_declaration_head(src: &str, byte: u32) -> Option<String> {
-    let owner = option_owner_at(src, byte)?;
+fn heterogeneity_declaration_head(cursor: SourceCursor<'_>) -> Option<String> {
+    let owner = cursor.option_owner()?;
     if ["var", "varexo", "parameters", "model"]
         .iter()
         .any(|head| owner.eq_ignore_ascii_case(head))
@@ -4551,7 +4693,6 @@ fn heterogeneity_declaration_head(src: &str, byte: u32) -> Option<String> {
         None
     }
 }
-
 fn markdown_hover(value: String, range: Option<Range>) -> Hover {
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -4572,8 +4713,8 @@ fn decl_hover_markdown(
         word,
         preferences,
         || {
-            classify_variable_timing(model)
-                .get(word)
+            crate::engine::analysis::timing::TimingAnalysis::for_model(model)
+                .lookup(word)
                 .map(format_timing_line)
         },
         || {
@@ -4767,7 +4908,7 @@ fn metadata_completion_item(inner: &mut Inner, uri: &Url, byte: u32) -> Option<C
     }
     let completion = agreed?;
     let text = inner.document(uri)?.text.as_str();
-    let index = LineIndex::new(text);
+    let index = inner.written_index(uri, text);
     let replacement = &completion.edit.new_text;
     let new_text = if inner.completion_snippets {
         let literal = |text: &str| {
@@ -4810,12 +4951,23 @@ fn metadata_completion_item(inner: &mut Inner, uri: &Url, byte: u32) -> Option<C
 
 /// The macro scanner owns which written markers are directives. Completion
 /// reads only the name on that token's first line, without expanding the file.
-fn macro_directive_name_at(text: &str, byte: u32) -> Option<Span> {
-    macro_directive_name_with_tokens(
-        text,
-        byte,
-        &crate::engine::language::macro_expand::scan_macro_tokens(text),
-    )
+/// Share the parser's line boundaries across cursor requests. In particular
+/// a bare CR after a line comment ends it even before an Outline request.
+fn with_written_macros<R>(
+    document: &SourceDocument,
+    read: impl FnOnce(&str, &[crate::engine::language::lexer::Token]) -> R,
+) -> R {
+    if let Some(source) = document.cached_macro_source() {
+        return read(&source.normalized, &source.tokens);
+    }
+    let normalized = crate::engine::language::parser::normalized_source(document.source());
+    let tokens = crate::engine::language::macro_expand::scan_macro_tokens(&normalized);
+    read(&normalized, &tokens)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTIVE_CANDIDATES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
 }
 
 fn macro_directive_name_with_tokens(
@@ -4823,10 +4975,16 @@ fn macro_directive_name_with_tokens(
     byte: u32,
     tokens: &[crate::engine::language::lexer::Token],
 ) -> Option<Span> {
-    tokens
+    // Written macro spans have ordered ends. The prefix and directive
+    // can overlap, and completion includes the byte just after a name.
+    let first = tokens.partition_point(|token| token.span.end < byte);
+    tokens[first..]
         .iter()
+        .take_while(|token| token.span.start <= byte)
         .filter(|token| token.kind == TokenKind::MacroDir)
         .find_map(|token| {
+            #[cfg(test)]
+            DIRECTIVE_CANDIDATES.update(|n| n + 1);
             let start = token.span.start as usize + 2;
             let end = token.span.end as usize;
             let bytes = text.as_bytes();
@@ -4850,7 +5008,16 @@ fn macro_directive_name_with_tokens(
 }
 
 fn macro_directive_completions(range: Range, prefix: &str) -> Vec<CompletionItem> {
-    crate::engine::catalog::syntax::in_context("macro_directive", Some("macro_directive"), None)
+    crate::engine::catalog::syntax::editor_reference()
+        .headings
+        .iter()
+        .filter(|row| {
+            row.kind == "macro_directive"
+                && row
+                    .contexts
+                    .iter()
+                    .any(|context| context.eq_ignore_ascii_case("macro_directive"))
+        })
         .enumerate()
         .map(|(order, record)| {
             let name = record.name.trim_start_matches("@#");
@@ -4873,6 +5040,52 @@ fn macro_directive_completions(range: Range, prefix: &str) -> Vec<CompletionItem
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPLETION_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep the first owner's order and every candidate shared with this owner.
+/// Labels narrow the search but don't determine equality. Different kinds,
+/// snippets and documentation can all accompany the same label.
+fn retain_shared_completions(items: &mut Vec<CompletionItem>, group: &[CompletionItem]) {
+    let mut sorted: Vec<_> = group.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.label.cmp(&b.label));
+    items.retain(|item| {
+        let start = sorted.partition_point(|other| other.label < item.label);
+        sorted[start..]
+            .iter()
+            .take_while(|other| other.label == item.label)
+            .any(|&other| {
+                #[cfg(test)]
+                COMPLETION_COMPARISONS.update(|n| n + 1);
+                item == other
+            })
+    });
+}
+
+fn append_written_candidates(
+    items: &mut Vec<CompletionItem>,
+    inventory: &crate::engine::analysis::source_inventory::SourceInventory,
+    byte: u32,
+) {
+    let missing: Vec<_> = {
+        let mut names: HashSet<_> = items.iter().map(|item| item.label.as_str()).collect();
+        inventory
+            .compatible_candidates(byte)
+            .filter_map(|candidate| candidate.name.as_deref())
+            .filter(|&name| names.insert(name))
+            .collect()
+    };
+    items.reserve_exact(missing.len());
+    items.extend(missing.into_iter().map(|name| CompletionItem {
+        label: name.to_owned(),
+        kind: Some(CompletionItemKind::TEXT),
+        detail: Some("source candidate · unverified".into()),
+        ..CompletionItem::default()
+    }));
+}
+
 fn default_completions(
     model: &Model,
     preferences: &PresentationSettings,
@@ -4881,7 +5094,17 @@ fn default_completions(
     context: &syntax_intel::Context,
 ) -> Vec<CompletionItem> {
     let mut items = syntax_intel::completions(context);
-    for d in model.final_decls(&["var"]) {
+    let variables = model.final_decls(&["var"]);
+    let exogenous = model.final_decls(&["varexo", "varexo_det"]);
+    let parameters = model.final_parameters();
+    let blocks = ["model", "steady_state_model", "initval", "endval", "shocks"];
+    let block_count = if context.language == "top_level" {
+        blocks.len()
+    } else {
+        0
+    };
+    items.reserve_exact(variables.len() + exogenous.len() + parameters.len() + block_count);
+    for d in variables {
         let name = model.name(d.name);
         items.push(name_completion(
             d,
@@ -4892,7 +5115,7 @@ fn default_completions(
             label_details,
         ));
     }
-    for d in model.final_decls(&["varexo", "varexo_det"]) {
+    for d in exogenous {
         let name = model.name(d.name);
         let role = if model.final_symbol_kind(d.name) == Some("varexo_det") {
             "deterministic exogenous variable"
@@ -4908,7 +5131,7 @@ fn default_completions(
             label_details,
         ));
     }
-    for d in model.final_parameters() {
+    for d in parameters {
         let name = model.name(d.name);
         items.push(name_completion(
             d,
@@ -4919,10 +5142,7 @@ fn default_completions(
             label_details,
         ));
     }
-    for block in ["model", "steady_state_model", "initval", "endval", "shocks"]
-        .into_iter()
-        .filter(|_| context.language == "top_level")
-    {
+    for block in blocks.into_iter().take(block_count) {
         items.push(CompletionItem {
             label: block.into(),
             kind: Some(CompletionItemKind::SNIPPET),
@@ -5132,31 +5352,6 @@ fn range_strictly_contains(outer: Range, inner: Range) -> bool {
     pos_in_range(inner.start, outer) && pos_in_range(inner.end, outer)
 }
 
-fn line_end_utf16(text: &str, line: u32) -> u32 {
-    let index = LineIndex::new(text);
-    let last = index.position_utf16(text, text.len() as u32).line;
-    if line > last {
-        return 0;
-    }
-    let byte = index.offset_utf16(
-        text,
-        crate::engine::language::span::Position {
-            line,
-            character: u32::MAX,
-        },
-    );
-    index.position_utf16(text, byte).character
-}
-
-fn full_document_range(text: &str) -> Range {
-    let index = LineIndex::new(text);
-    let line = index.position_utf16(text, text.len() as u32).line;
-    Range::new(
-        Position::new(0, 0),
-        Position::new(line, line_end_utf16(text, line)),
-    )
-}
-
 fn request_indent(options: &FormattingOptions) -> String {
     if !options.insert_spaces {
         return "\t".to_owned();
@@ -5284,7 +5479,13 @@ mod diagnostic_revision_tests {
             .workspace
             .update_document(root.as_str(), "var y; model; y=2; end;");
         let input_revision = inner.workspace.input_revision(root.as_str()).unwrap();
+        crate::engine::workspace::INPUT_REVISION_CHECKS.set(0);
         let changes = inner.changed_model_info();
+        assert_eq!(
+            crate::engine::workspace::INPUT_REVISION_CHECKS.get(),
+            1,
+            "the notification must use one observation for both identifiers"
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0]["input_revision"], input_revision);
         assert_eq!(changes[0]["revision"], inner.root_revision(&root).unwrap());

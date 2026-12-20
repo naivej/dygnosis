@@ -463,7 +463,7 @@ pub(super) fn rename(
             tokens[order].lexeme = Some(replacement.into());
         }
     }
-    let (renamed, _) = crate::engine::language::parser::parse_expanded_controlled(
+    let renamed = crate::engine::language::parser::parse_expanded_controlled(
         &view.model.source,
         tokens,
         None,

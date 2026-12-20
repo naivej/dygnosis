@@ -4,7 +4,8 @@
 //! absolute path; including-file directory; configured `search_paths`; then
 //! virtual `known_paths` (exact, then unique suffix).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Normalize a directive filename's separators (`\` → `/`).
@@ -67,11 +68,107 @@ pub fn path_key(path: &Path) -> String {
     normcase(&absolute)
 }
 
+/// Input guards require a fresh successful lookup. Normalize its result
+/// directly instead of opening the canonical path a second time.
+pub(super) fn file_identity(path: &Path) -> Option<String> {
+    let path = strip_verbatim(std::fs::canonicalize(path).ok()?);
+    Some(if path.is_absolute() {
+        normcase(&path)
+    } else {
+        path_key(&path)
+    })
+}
+
+/// Resolve the same document alias once across a synchronous source read.
+/// Only URI-to-key conversion is scoped. Candidate resolution, independent
+/// input byte checks and filesystem identities always observe the filesystem.
+#[derive(Default)]
+struct FileKeys {
+    entries: HashMap<String, String>,
+    editor_only: bool,
+}
+
+fn install_keys(editor_only: bool) -> impl Drop {
+    // The guard restores this thread's previous scope, even on unwind. Do
+    // not let it cross a suspension point on an async worker.
+    struct Restore(Option<FileKeys>, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_KEYS.set(self.0.take());
+        }
+    }
+    let previous = READ_KEYS.replace(Some(FileKeys {
+        editor_only,
+        ..Default::default()
+    }));
+    Restore(previous, std::marker::PhantomData)
+}
+
+/// Resolve a displayed file URI once for a synchronous editor mutation.
+/// The worker snapshot and its eventual commit must each start a new scope.
+/// No native paths, candidate checks or input proofs use these entries.
+#[must_use]
+pub(crate) fn observe_editor_uris() -> impl Drop {
+    install_keys(true)
+}
+
+thread_local! {
+    static READ_KEYS: RefCell<Option<FileKeys>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    pub(super) static CANDIDATE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    pub(crate) static PATH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn with_verified_keys<T>(read: impl Fn() -> T) -> T {
+    // Editor reads may be retried once with independent path lookups.
+    read_verified_keys(&read, |stale| {
+        drop(stale);
+        read()
+    })
+}
+
+/// A capture consumes its input and must refuse a changed alias instead of
+/// relabeling the earlier facts. Keep the fallback outside the key cache.
+pub(crate) fn read_verified_keys<T>(read: impl FnOnce() -> T, on_change: impl FnOnce(T) -> T) -> T {
+    let _restore = install_keys(false);
+    let result = read();
+    let keys = READ_KEYS.take().expect("active path read");
+    if keys.entries.iter().all(|(uri, key)| file_key(uri) == *key) {
+        return result;
+    }
+    on_change(result)
+}
+
 /// Normalize a URI or path string to a [`path_key`].
 pub fn normalize_uri(uri_or_path: &str) -> String {
     if is_virtual_uri(uri_or_path) {
         return uri_or_path.to_owned();
     }
+    READ_KEYS.with_borrow_mut(|scope| {
+        let Some(keys) = scope else {
+            return file_key(uri_or_path);
+        };
+        if keys.editor_only && !uri_or_path.starts_with("file:") {
+            return file_key(uri_or_path);
+        }
+        if let Some(key) = keys.entries.get(uri_or_path) {
+            return key.clone();
+        }
+        let key = file_key(uri_or_path);
+        // A verified read will check every captured alias again. An edit
+        // shares only existing file URIs for the open views and reports.
+        let limit = if keys.editor_only { 256 } else { 16 };
+        if keys.entries.len() < limit {
+            keys.entries.insert(uri_or_path.to_owned(), key.clone());
+        }
+        key
+    })
+}
+
+fn file_key(uri_or_path: &str) -> String {
+    #[cfg(test)]
+    PATH_LOOKUPS.with(|count| count.set(count.get() + 1));
     path_key(&uri_to_path(uri_or_path))
 }
 
@@ -155,14 +252,14 @@ fn resolve_include_path_inner(
 
     if is_abs_path(&candidate_rel) {
         return if matches_candidate(&candidate_rel, known) {
-            Some(resolve_or_abs(&candidate_rel))
+            Some(make_absolute(&candidate_rel))
         } else {
             None
         };
     }
 
     let including_path = uri_to_path(including_file_uri_or_path);
-    let including_dir = if including_path.is_file() || has_suffix(&including_path) {
+    let including_dir = if has_suffix(&including_path) || including_path.is_file() {
         including_path
             .parent()
             .map(Path::to_path_buf)
@@ -173,13 +270,13 @@ fn resolve_include_path_inner(
 
     let sibling = including_dir.join(&candidate_rel);
     if matches_candidate(&sibling, known) {
-        return Some(resolve_or_abs(&sibling));
+        return Some(make_absolute(&sibling));
     }
 
     for sp in search_paths {
         let candidate = sp.join(&candidate_rel);
         if matches_candidate(&candidate, known) {
-            return Some(resolve_or_abs(&candidate));
+            return Some(make_absolute(&candidate));
         }
     }
 
@@ -187,7 +284,7 @@ fn resolve_include_path_inner(
         return None;
     }
     if matches_known(&candidate_rel, known) {
-        return Some(resolve_or_abs(&candidate_rel));
+        return Some(make_absolute(&candidate_rel));
     }
     match_unique_known_relative_path(&candidate_rel, known)
 }
@@ -220,6 +317,88 @@ pub fn resolve_companion_path(
         }
     }
     None
+}
+
+pub(super) fn source_candidates<'a>(
+    including: &'a str,
+    name: &'a Path,
+    paths: &'a [PathBuf],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let absolute = name.is_absolute();
+    let first = if absolute {
+        Some(name.to_path_buf())
+    } else {
+        Path::new(including).parent().map(|dir| dir.join(name))
+    };
+    let search = if absolute { &[][..] } else { paths };
+    first
+        .into_iter()
+        .chain(search.iter().map(move |dir| dir.join(name)))
+}
+
+pub(super) fn file_candidates_match(including: &str, name: &Path) -> bool {
+    has_suffix(Path::new(including)) && name.is_absolute() == is_abs_path(name)
+}
+
+/// Keep the observation path when it selected a different physical path.
+/// A junction can change targets without either target changing its bytes.
+#[derive(Clone, Default)]
+pub(super) struct Candidates {
+    pub keys: HashSet<String>,
+    pub aliases: BTreeMap<String, String>,
+}
+
+impl Candidates {
+    fn record(&mut self, path: &Path, resolved: &Path, key: String) {
+        if path.as_os_str() != resolved.as_os_str() {
+            let spelling = normcase(&absolute_fallback(path));
+            if spelling != key {
+                // Keep the first observation so a retarget during a walk
+                // cannot relabel earlier results with the last target.
+                self.aliases.entry(spelling).or_insert_with(|| key.clone());
+            }
+        }
+        self.keys.insert(key);
+    }
+
+    pub(super) fn observe(&mut self, path: &Path) -> PathBuf {
+        let resolved = make_absolute(path);
+        self.record(path, &resolved, normcase(&resolved));
+        resolved
+    }
+}
+
+pub(super) fn aliases_current(aliases: &BTreeMap<String, String>) -> bool {
+    aliases.iter().all(|(path, target)| {
+        !crate::engine::control::cancelled()
+            && file_identity(Path::new(path)).as_ref() == Some(target)
+    })
+}
+
+/// Observe the key once for both resolution and invalidation. A failed
+/// lookup can still name an unsaved document. Only definite absence rules
+/// out a regular file without a separate metadata query.
+pub(super) fn resolve_and_record(
+    path: &Path,
+    guards: &mut Candidates,
+    known: impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    let (absolute, missing) = match candidate_identity(path) {
+        Ok(found) => (found, false),
+        Err(error) => (
+            absolute_fallback(path),
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        ),
+    };
+    let key = normcase(&absolute);
+    let matched = (!missing && path.is_file())
+        || known(&key)
+        || (absolute.as_os_str() != path.as_os_str() && known(&normcase(path)));
+    guards.record(path, &absolute, key);
+    matched.then_some(absolute)
 }
 
 fn matches_candidate(p: &Path, known: &HashSet<String>) -> bool {
@@ -262,7 +441,7 @@ fn match_unique_known_relative_path(p: &Path, known: &HashSet<String>) -> Option
         if !parts_equal(suffix, &target_parts) {
             continue;
         }
-        let resolved = resolve_or_abs(&known_path);
+        let resolved = make_absolute(&known_path);
         let key = path_key(&resolved);
         if seen.insert(key) {
             matches.push(resolved);
@@ -305,22 +484,26 @@ fn has_suffix(p: &Path) -> bool {
     p.extension().is_some()
 }
 
+fn candidate_identity(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    CANDIDATE_LOOKUPS.with(|count| count.set(count.get() + 1));
+    std::fs::canonicalize(path).map(strip_verbatim)
+}
+
 pub(crate) fn make_absolute(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return strip_verbatim(canonical);
+    if let Ok(canonical) = candidate_identity(path) {
+        return canonical;
     }
+    absolute_fallback(path)
+}
+
+fn absolute_fallback(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
     std::env::current_dir()
         .map(|cwd| cwd.join(path))
         .unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn resolve_or_abs(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p)
-        .map(strip_verbatim)
-        .unwrap_or_else(|_| make_absolute(p))
 }
 
 fn strip_verbatim(p: PathBuf) -> PathBuf {
@@ -392,5 +575,74 @@ fn from_hex(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // When a missing file appears, canonicalization can collapse a previously
+    // literal ".." in both a file URI and a native path. Retry the projection
+    // against the new identity, even across nested reads.
+    #[test]
+    fn new_file_changes_are_visible_before_and_after_a_path_read() {
+        let dir = std::env::temp_dir().join(format!("dygnosis path read {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for (i, name) in ["first.mod", "λ % #.mod"].iter().enumerate() {
+            let target = dir.join(name);
+            let alias = dir.join("sub").join("..").join(name);
+            let query = if i == 0 {
+                alias.to_string_lossy().into_owned()
+            } else {
+                tower_lsp::lsp_types::Url::from_file_path(&alias)
+                    .unwrap()
+                    .to_string()
+            };
+            let missing = normalize_uri(&query);
+            let result = with_verified_keys(|| {
+                let before = normalize_uri(&query);
+                if !target.exists() {
+                    std::fs::write(&target, "var y;").unwrap();
+                }
+                let nested = with_verified_keys(|| normalize_uri(&query));
+                (before, nested)
+            });
+            let current = normalize_uri(&query);
+            assert_ne!(missing, current);
+            assert_eq!(result, (current.clone(), current));
+            // A consuming capture cannot retry. A disappearing alias must
+            // discard the first result and run only its refusal path.
+            let captured = read_verified_keys(
+                || {
+                    let key = normalize_uri(&query);
+                    std::fs::remove_file(&target).unwrap();
+                    Some(key)
+                },
+                |_| None,
+            );
+            assert!(captured.is_none());
+            assert_eq!(normalize_uri(&query), missing);
+
+            // A synchronous edit can share its URI observation. Native
+            // paths, nested proofs and subsequent edits must see changes.
+            let uri = tower_lsp::lsp_types::Url::from_file_path(&alias).unwrap();
+            let native = alias.to_str().unwrap();
+            {
+                let _editor = observe_editor_uris();
+                assert_eq!(normalize_uri(uri.as_str()), missing);
+                assert_eq!(normalize_uri(native), missing);
+                std::fs::write(&target, "var x;").unwrap();
+                let present = path_key(&target);
+                assert_eq!(normalize_uri(native), present);
+                assert_eq!(with_verified_keys(|| normalize_uri(uri.as_str())), present);
+                assert_eq!(normalize_uri(uri.as_str()), missing);
+            }
+            let _editor = observe_editor_uris();
+            assert_eq!(normalize_uri(uri.as_str()), path_key(&target));
+            std::fs::remove_file(&target).unwrap();
+        }
+        std::fs::remove_dir(dir.join("sub")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

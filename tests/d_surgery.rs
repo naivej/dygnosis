@@ -365,3 +365,168 @@ fn refused_tag_list_does_not_remove_an_equation() {
     assert_eq!(model.equations.len(), 3);
     assert!(model.equation_surgery[0].removed.is_empty());
 }
+
+// Selector order cannot reorder the effective model. Only model_remove
+// changes types, and only a use outside the removal keeps a name exogenous.
+#[test]
+fn tag_sets_remove_the_union_and_replacement_preserves_original_types() {
+    for mask in 1..16 {
+        let selected = |i: usize| mask & (1 << i) != 0;
+        let names = |picked: bool| {
+            (0..4)
+                .filter(|i| selected(*i) == picked)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+        };
+        let mut source = String::from("var v3 v1 v2 v0 y; model;\n");
+        for i in 0..4 {
+            let group = if selected(i) { "take" } else { "stay" };
+            source.push_str(&format!(
+                "[name='n{i}', grp='{group}', part='p'] v{i}={i};\n"
+            ));
+        }
+        source.push_str("y=v0+v2; end;\ninitval; v3=3; v1=1; v0=0; v2=2; end;\n");
+        let selected_names = names(true);
+        let reverse = (0..4)
+            .rev()
+            .filter(|i| selected(*i))
+            .map(|i| format!("'n{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for tags in [reverse.as_str(), "grp='take'", "[part='p', grp='take']"] {
+            for replace in [false, true] {
+                let mut expected = names(false);
+                expected.push("y".to_owned());
+                let command = if replace {
+                    let mut body = String::new();
+                    for name in selected_names.iter().rev() {
+                        expected.push(name.clone());
+                        body.push_str(&format!("{name}=5;\n"));
+                    }
+                    format!("model_replace({tags});\n{body}end;")
+                } else {
+                    format!("model_remove({tags});")
+                };
+                let text = format!("{source}{command}\n");
+                let model = parse(&text);
+                let op = &model.equation_surgery[0];
+                assert!(op.unmatched.is_empty() && op.tag_twice.is_empty(), "{text}");
+                assert_eq!(
+                    op.removed.iter().map(|row| row.number).collect::<Vec<_>>(),
+                    (1..=4).filter(|i| selected(i - 1)).collect::<Vec<_>>(),
+                    "{text}"
+                );
+                assert_eq!(
+                    model
+                        .equations
+                        .iter()
+                        .map(|eq| eq.lhs.as_str())
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{text}"
+                );
+                for i in 0..4 {
+                    let name = format!("v{i}");
+                    let removed = selected(i) && !replace;
+                    assert_eq!(endogenous(&model, &name), !removed, "{text} {i}");
+                    assert_eq!(
+                        exogenous(&model, &name),
+                        removed && i % 2 == 0,
+                        "{text} {i}"
+                    );
+                    let pruned = removed && i % 2 == 1;
+                    assert_eq!(
+                        model.initval.iter().any(|row| model.name(row.name) == name),
+                        !pruned,
+                        "{text} {i}"
+                    );
+                    assert_eq!(
+                        model
+                            .pruned_initializations
+                            .iter()
+                            .any(|row| model.name(row.name) == name),
+                        pruned,
+                        "{text} {i}"
+                    );
+                }
+                let rows = analyze(&model);
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| matches!(row.code.as_str(), "E001" | "E335" | "E336" | "E337")),
+                    "{text} {rows:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn each_refused_selector_leaves_the_named_equation_in_place() {
+    // A malformed tag must not select a row by a remaining subset of keys.
+    let base = "var x; model; [name='one', grp='test'] x=1; end;\n";
+    for tags in [
+        "",
+        "[]",
+        "name=one",
+        "[grp='test',name=one]",
+        "[grp=test,name='one']",
+    ] {
+        for command in ["model_remove", "model_replace"] {
+            let tail = if command == "model_replace" {
+                " x=2; end;"
+            } else {
+                ""
+            };
+            let text = format!("{base}{command}({tags});{tail}");
+            let model = parse(&text);
+            let diags = analyze(&model);
+            assert!(
+                diags.iter().any(|row| row.code == "E001"),
+                "{text} {diags:?}"
+            );
+            assert!(model.equation_surgery[0].removed.is_empty(), "{text}");
+            assert_eq!(model.equations[0].rhs, "1", "{text}");
+        }
+    }
+}
+
+// Removing an equation and dropping its variable used to erase an
+// earlier unknown-symbol refusal when the declaration came too late.
+#[test]
+fn removed_equations_keep_the_declarations_visible_when_parsed() {
+    for name in ["x", "tmp_42"] {
+        let declaration = format!("var {name};\n");
+        let block = format!("model;\n [name='old'] {name}=0;\n y=1;\nend;\n");
+        let removal = "model_remove('old');\n";
+        for late in [false, true] {
+            let (first, second) = if late {
+                (block.clone(), format!("{declaration}{removal}"))
+            } else {
+                (format!("{declaration}{block}"), removal.to_owned())
+            };
+            for reverse in [false, true] {
+                let text = if reverse {
+                    format!(
+                        "var y;\n@#for i in 1:2\n@#if i == 2\n{second}@#else\n{first}@#endif\n@#endfor\n"
+                    )
+                } else {
+                    format!("var y;\n{first}{second}")
+                };
+                let model = parse(&text);
+                assert_eq!(model.equation_surgery[0].removed.len(), 1, "{text}");
+                let rows = analyze(&model);
+                let unknown: Vec<_> = rows.iter().filter(|d| d.code == "E020").collect();
+                assert_eq!(unknown.len(), usize::from(late), "{text} {rows:?}");
+                if late {
+                    let at = text.find(&format!("{name}=0")).unwrap();
+                    assert_eq!(
+                        unknown[0].span,
+                        dygnosis::span::Span::new(at, at + name.len()),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+}

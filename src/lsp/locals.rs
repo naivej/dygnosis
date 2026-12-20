@@ -12,7 +12,7 @@ struct LocalView {
 enum LocalAnalysis {
     Effective(Arc<crate::engine::analysis::symbols::SemanticModel>),
     Standalone {
-        model: Box<Model>,
+        model: Arc<Model>,
         facts: ModelLocals,
     },
 }
@@ -76,7 +76,7 @@ fn views(inner: &mut Inner, uri: &Url) -> Vec<LocalView> {
                 });
             }
             inner.root_revision(&root)?;
-            let model = Box::new(inner.workspace.get_model(root.as_str())?.clone());
+            let model = inner.workspace.model_snapshot(root.as_str())?;
             let facts = ModelLocals::collect_before(
                 &model,
                 crate::engine::diagnostics::parse_preflight::first_refusal(&model)
@@ -100,31 +100,32 @@ fn written(view: &LocalView, span: Span) -> Option<(String, Span)> {
     }
 }
 
-fn location(inner: &mut Inner, view: &LocalView, span: Span) -> Option<Location> {
-    let (file, span) = written(view, span)?;
-    let uri = naming_edit_url(inner, &view.root, &file)?;
-    let source = inner.workspace.get_source(&file)?;
-    source.get(span.start as usize..span.end as usize)?;
-    Some(Location::new(
-        uri,
-        span_range(&local_source_index(source), source, span),
-    ))
-}
-
 #[cfg(test)]
 thread_local! {
     static LOCAL_SOURCE_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn local_source_index(source: &str) -> LineIndex {
+fn local_source_index(inner: &Inner, file: &str, source: &str) -> Arc<LineIndex> {
+    let index = inner.workspace.written_index(file, source);
     #[cfg(test)]
-    LOCAL_SOURCE_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    LineIndex::new(source)
+    if !matches!(inner.workspace.source_with_cached_index(file),
+        Some((_, Some(cached))) if std::ptr::eq(cached, index.as_ref()))
+    {
+        LOCAL_SOURCE_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    }
+    index
+}
+
+fn cursor_byte(inner: &Inner, pos: &TextDocumentPositionParams) -> Option<u32> {
+    let uri = &pos.text_document.uri;
+    let source = &inner.document(uri)?.text;
+    let file = normalize_uri(uri.as_str());
+    Some(local_source_index(inner, &file, source).offset_utf16(source, span_pos(pos.position)))
 }
 
 struct DescriptionSource<'a> {
     text: &'a str,
-    index: LineIndex,
+    index: Arc<LineIndex>,
     uri: Option<Url>,
 }
 
@@ -153,7 +154,7 @@ impl<'a> DescriptionSources<'a> {
                 let text = inner.workspace.get_source(file)?;
                 Some(DescriptionSource {
                     text,
-                    index: local_source_index(text),
+                    index: local_source_index(inner, file, text),
                     uri: naming_edit_url(inner, root, file),
                 })
             })
@@ -172,8 +173,17 @@ impl<'a> DescriptionSources<'a> {
 }
 
 fn at(view: &LocalView, file: &str, byte: u32, span: Span) -> bool {
-    written(view, span)
-        .is_some_and(|(target, span)| target == file && span.start <= byte && byte <= span.end)
+    match &view.analysis {
+        LocalAnalysis::Effective(semantic) => semantic
+            .written_ref(span)
+            .is_some_and(|(target, span)| target == file && span.start <= byte && byte <= span.end),
+        LocalAnalysis::Standalone { .. } => {
+            span.start <= byte
+                && byte <= span.end
+                && crate::engine::workspace::include_resolver::normalize_uri(view.root.as_str())
+                    == file
+        }
+    }
 }
 
 fn selected(view: &LocalView, uri: &Url, byte: u32) -> Vec<Binding> {
@@ -393,16 +403,18 @@ pub(super) fn preview_hover(
 }
 
 /// The outer option distinguishes a local site from the ordinary request path.
-pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Option<Option<Hover>> {
-    let text = inner.document(&pos.text_document.uri)?.text.clone();
-    let index = LineIndex::new(&text);
-    let byte = index.offset_utf16(&text, span_pos(pos.position));
-    let (hovered, span) = ident_at(&text, byte)?;
-    let preferences = inner.presentation_for(&pos.text_document.uri);
+pub(super) fn hover(
+    inner: &mut Inner,
+    uri: &Url,
+    cursor: SourceCursor<'_>,
+    index: &LineIndex,
+) -> Option<Option<Hover>> {
+    let (hovered, span) = cursor.ident()?;
+    let preferences = inner.presentation_for(uri);
     let mut descriptions = Vec::new();
     let mut found = false;
-    for view in views(inner, &pos.text_document.uri) {
-        let bindings = selected(&view, &pos.text_document.uri, byte);
+    for view in views(inner, uri) {
+        let bindings = selected(&view, uri, cursor.byte);
         found |= !bindings.is_empty();
         if bindings.len() != 1 {
             descriptions.push(None);
@@ -417,7 +429,7 @@ pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Opti
         return None;
     }
     let first = descriptions.first().cloned().flatten();
-    let range = span_range(&index, &text, span);
+    let range = span_range(index, cursor.text, span);
     Some(
         first
             .filter(|first| {
@@ -428,17 +440,16 @@ pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Opti
             .map(|markdown| markdown_hover(without_hover_name(markdown, &hovered), Some(range))),
     )
 }
-
 pub(super) fn definition(
     inner: &mut Inner,
     pos: &TextDocumentPositionParams,
     declaration: bool,
 ) -> Option<Option<GotoDefinitionResponse>> {
-    let text = inner.document(&pos.text_document.uri)?.text.clone();
-    let byte = LineIndex::new(&text).offset_utf16(&text, span_pos(pos.position));
+    let byte = cursor_byte(inner, pos)?;
     let mut found = false;
     let mut targets = Vec::new();
     for view in views(inner, &pos.text_document.uri) {
+        let mut sources = DescriptionSources::new(inner, &view.root);
         for binding in selected(&view, &pos.text_document.uri, byte) {
             found = true;
             let span = if declaration {
@@ -455,7 +466,7 @@ pub(super) fn definition(
                     .definition
                     .map(|id| view.facts().definitions[id].target_span)
             };
-            if let Some(target) = span.and_then(|span| location(inner, &view, span))
+            if let Some(target) = span.and_then(|span| sources.location(&view, span))
                 && !targets.contains(&target)
             {
                 targets.push(target);
@@ -499,8 +510,7 @@ pub(super) fn references(
     pos: &TextDocumentPositionParams,
     include_declaration: bool,
 ) -> Option<Option<Vec<Location>>> {
-    let text = inner.document(&pos.text_document.uri)?.text.clone();
-    let byte = LineIndex::new(&text).offset_utf16(&text, span_pos(pos.position));
+    let byte = cursor_byte(inner, pos)?;
     let mut found = false;
     let mut result = Vec::new();
     let views = views(inner, &pos.text_document.uri);
@@ -510,9 +520,11 @@ pub(super) fn references(
         if views.len() != 1 || bindings.len() != 1 {
             continue;
         }
+        let mut sources = DescriptionSources::new(inner, &view.root);
+        let mut seen = HashSet::new();
         for (span, _) in sites(view, bindings[0], include_declaration) {
-            if let Some(target) = location(inner, view, span)
-                && !result.contains(&target)
+            if let Some(target) = sources.location(view, span)
+                && seen.insert((target.uri.clone(), model_map::range_key(target.range)))
             {
                 result.push(target);
             }
@@ -525,8 +537,7 @@ pub(super) fn highlights(
     inner: &mut Inner,
     pos: &TextDocumentPositionParams,
 ) -> Option<Option<Vec<DocumentHighlight>>> {
-    let text = inner.document(&pos.text_document.uri)?.text.clone();
-    let byte = LineIndex::new(&text).offset_utf16(&text, span_pos(pos.position));
+    let byte = cursor_byte(inner, pos)?;
     let views = views(inner, &pos.text_document.uri);
     let mut found = false;
     let mut result = Vec::new();
@@ -536,9 +547,13 @@ pub(super) fn highlights(
         if views.len() != 1 || bindings.len() != 1 {
             continue;
         }
+        let mut sources = DescriptionSources::new(inner, &view.root);
+        let mut seen = HashSet::new();
         for (span, write) in sites(view, bindings[0], true) {
-            if let Some(target) =
-                location(inner, view, span).filter(|target| target.uri == pos.text_document.uri)
+            if let Some(target) = sources
+                .location(view, span)
+                .filter(|target| target.uri == pos.text_document.uri)
+                && seen.insert((model_map::range_key(target.range), write))
             {
                 let highlight = DocumentHighlight {
                     range: target.range,
@@ -548,9 +563,7 @@ pub(super) fn highlights(
                         DocumentHighlightKind::READ
                     }),
                 };
-                if !result.contains(&highlight) {
-                    result.push(highlight);
-                }
+                result.push(highlight);
             }
         }
     }
@@ -559,17 +572,14 @@ pub(super) fn highlights(
 
 /// Map the cursor to every parser execution at that written site.
 fn expression_orders(
-    inner: &mut Inner,
     view: &LocalView,
     uri: &Url,
-    byte: u32,
+    cursor: SourceCursor<'_>,
 ) -> Vec<(Option<Name>, usize)> {
-    let Some(text) = inner.workspace.get_source(uri.as_str()).map(str::to_owned) else {
-        return Vec::new();
-    };
+    let SourceCursor { text, byte, tokens } = cursor;
     // The written lexer proves that the cursor is outside comments and strings.
-    let tokens = tokenize(&text);
-    if tokens.iter().any(|token| {
+    let current = tokens.partition_point(|token| token.span.end <= byte);
+    if tokens.get(current).is_some_and(|token| {
         matches!(
             token.kind,
             TokenKind::String | TokenKind::Latex | TokenKind::MacroDir | TokenKind::MacroInterp
@@ -578,7 +588,8 @@ fn expression_orders(
     }) {
         return Vec::new();
     }
-    let previous = tokens
+    let before = tokens.partition_point(|token| token.span.start < byte);
+    let previous = tokens[..before]
         .iter()
         .rev()
         .find(|token| token.kind != TokenKind::Eof && token.span.start < byte);
@@ -594,16 +605,37 @@ fn expression_orders(
     }
     let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
     let mut candidates = Vec::new();
-    for (order, token) in view.model().expanded_tokens.iter().enumerate() {
+    let tokens = &view.model().expanded_tokens;
+    let orders: Box<dyn Iterator<Item = usize> + '_> = match &view.analysis {
+        LocalAnalysis::Effective(semantic) => {
+            let start = previous.map_or(byte, |token| token.span.end.min(byte));
+            Box::new(semantic.token_candidates(Span { start, end: byte }))
+        }
+        LocalAnalysis::Standalone { .. } => {
+            if crate::engine::workspace::include_resolver::normalize_uri(view.root.as_str()) != file
+            {
+                return candidates;
+            }
+            Box::new(0..tokens.len())
+        }
+    };
+    for order in orders {
+        let token = &tokens[order];
         if token.kind == TokenKind::Eof {
             continue;
         }
-        let Some((target, span)) = written(view, token.span) else {
-            continue;
+        let span = match &view.analysis {
+            LocalAnalysis::Effective(semantic) => {
+                let Some((target, span)) = semantic.written_ref(token.span) else {
+                    continue;
+                };
+                if target != file {
+                    continue;
+                }
+                span
+            }
+            LocalAnalysis::Standalone { .. } => token.span,
         };
-        if target != file {
-            continue;
-        }
         let direct = span.start < byte && byte <= span.end;
         let adjacent = previous.is_some_and(|previous| previous.span == span && span.end <= byte);
         if !direct && !adjacent {
@@ -638,13 +670,16 @@ fn expression_orders(
 pub(super) fn completions(
     inner: &mut Inner,
     uri: &Url,
-    byte: u32,
+    cursor: SourceCursor<'_>,
     preferences: &PresentationSettings,
 ) -> Vec<CompletionItem> {
     let views = views(inner, uri);
     let mut groups = Vec::new();
     for view in &views {
-        let orders = expression_orders(inner, view, uri, byte);
+        if view.facts().declarations.is_empty() && view.facts().definitions.is_empty() {
+            return Vec::new();
+        }
+        let orders = expression_orders(view, uri, cursor);
         if orders.is_empty() {
             return Vec::new();
         }
@@ -672,9 +707,8 @@ pub(super) fn completions(
                     })),
                     ..CompletionItem::default()
                 };
-                if !items.contains(&item) {
-                    items.push(item);
-                }
+                // ModelLocals::available already yields one binding per name.
+                items.push(item);
             }
             groups.push(items);
         }
@@ -682,7 +716,10 @@ pub(super) fn completions(
     let Some(mut items) = groups.pop() else {
         return Vec::new();
     };
-    items.retain(|item| groups.iter().all(|group| group.contains(item)));
+    for group in groups {
+        let by_name: HashMap<_, _> = group.iter().map(|item| (&item.label, item)).collect();
+        items.retain(|item| by_name.get(&item.label) == Some(&item));
+    }
     items
 }
 
@@ -720,11 +757,7 @@ pub(super) fn info_origins(
             let Some(source) = source else {
                 continue;
             };
-            let source = view.source_json(source);
-            if !source["location"].is_null() {
-                row["origin"] = source["location"].clone();
-            }
-            row["origin_frames"] = source["origin_frames"].clone();
+            view.attach_local_origin(source, row);
         }
     }
 }
@@ -732,6 +765,69 @@ pub(super) fn info_origins(
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn repeated_local_sites_share_coordinates_and_keep_exact_utf16_ranges() {
+        // A reference used to rebuild the entire source index per occurrence.
+        // Changing the prefix or line ending must move all ranges together.
+        let uri = Url::parse("untitled:many-local-references.mod").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        for (version, (prefix, ending)) in [
+            ("", "\n"),
+            ("// λ\r\n", "\r\n"),
+            ("// λ\r", "\r"),
+            ("// changed\n", "\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut text = format!("{prefix}var y; model; #factor=.125;{ending}");
+            for _ in 0..96 {
+                text.push_str(&format!("/* 🧮 */ y=factor*factor;{ending}"));
+            }
+            text.push_str("end;");
+            let normalized = crate::engine::language::parser::normalize_newlines(&text);
+            let index = LineIndex::new(&normalized);
+            let expected: Vec<_> = text
+                .match_indices("factor")
+                .map(|(start, _)| span_range(&index, &text, Span::new(start, start + 6)))
+                .collect();
+            let pos = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: expected.last().unwrap().start,
+            };
+            server.upsert(uri.clone(), text, version as i32 + 1);
+            for declarations in [false, true] {
+                LOCAL_SOURCE_INDEX_BUILDS.set(0);
+                let sites = references(&mut server.lock_inner(), &pos, declarations)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    sites.iter().map(|site| site.range).collect::<Vec<_>>(),
+                    expected[usize::from(!declarations)..]
+                );
+                assert!(
+                    LOCAL_SOURCE_INDEX_BUILDS.get() <= 1,
+                    "{} reference index builds",
+                    LOCAL_SOURCE_INDEX_BUILDS.get()
+                );
+            }
+            LOCAL_SOURCE_INDEX_BUILDS.set(0);
+            let hits = server.ident_highlights(&pos).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.range).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(hits[0].kind, Some(DocumentHighlightKind::WRITE));
+            assert!(
+                hits[1..]
+                    .iter()
+                    .all(|hit| hit.kind == Some(DocumentHighlightKind::READ))
+            );
+            assert!(LOCAL_SOURCE_INDEX_BUILDS.get() <= 1);
+        }
+    }
 
     #[test]
     fn model_information_shares_accepted_locals_and_keeps_origins_current() {
@@ -875,8 +971,8 @@ mod snapshot_tests {
             }
             assert_eq!(
                 LOCAL_SOURCE_INDEX_BUILDS.with(std::cell::Cell::get),
-                2,
-                "one source index per written completion source is sufficient"
+                0,
+                "LF and CRLF completion sources should reuse each document index"
             );
             assert_eq!(
                 SYNTAX_CONTEXT_READS.with(std::cell::Cell::get),
@@ -888,24 +984,39 @@ mod snapshot_tests {
 
     #[test]
     fn standalone_helper_keeps_its_written_model_with_a_cached_effective_view() {
-        // Guards using an expanded snapshot for a helper with no model owner.
+        // An unowned helper must use its own parse. A plain file can share
+        // the effective model, while includes make the two parses different.
         let uri = Url::parse("file:///standalone-local-requests.inc").unwrap();
-        let text = "var y; model; #z=1; y=z; end;";
-        let mut inner = Inner::default();
-        inner.workspace.update_document(uri.as_str(), text);
-        let effective = typed_names::root_view(&mut inner, &uri).unwrap();
-        let views = views(&mut inner, &uri);
-        let [view] = views.as_slice() else {
-            panic!("one standalone view required")
-        };
-        assert!(matches!(view.analysis, LocalAnalysis::Standalone { .. }));
-        assert!(!std::ptr::eq(view.model(), &*effective.model));
-        let target = text.find("y=z").unwrap() as u32 + 2;
-        let bindings = selected(view, &uri, target);
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(expression(view, bindings[0]), Some("1"));
+        for suffix in ["", "\n@#include \"local-sibling.inc\"\n"] {
+            for value in ["1", "42"] {
+                let text = format!("var y; model; #z={value}; y=z; end;{suffix}");
+                let mut inner = Inner::default();
+                inner.workspace.update_document(uri.as_str(), &text);
+                inner.workspace.update_document(
+                    uri.join("local-sibling.inc").unwrap().as_str(),
+                    "parameters sibling; sibling=7;",
+                );
+                let effective = typed_names::root_view(&mut inner, &uri).unwrap();
+                let views = views(&mut inner, &uri);
+                let [view] = views.as_slice() else {
+                    panic!("one standalone view required")
+                };
+                assert!(matches!(view.analysis, LocalAnalysis::Standalone { .. }));
+                assert!(std::ptr::eq(
+                    view.model(),
+                    inner.workspace.get_model(uri.as_str()).unwrap()
+                ));
+                if !suffix.is_empty() {
+                    assert!(effective.model.source.contains("sibling=7"));
+                    assert!(!view.model().source.contains("sibling=7"));
+                }
+                let target = text.find("y=z").unwrap() as u32 + 2;
+                let bindings = selected(view, &uri, target);
+                assert_eq!(bindings.len(), 1);
+                assert_eq!(expression(view, bindings[0]), Some(value));
+            }
+        }
     }
-
     fn assert_shared(
         inner: &mut Inner,
         uri: &Url,

@@ -20,6 +20,65 @@ fn choose(view: &SemanticModel, name: &str) -> Binding {
     view.select(Selector::Name(name)).unwrap().unwrap()
 }
 
+// Completion must visit every execution of a repeated written token even
+// when include offsets reverse direction or interpolation anchors overlap.
+#[test]
+fn local_cursor_candidates_keep_all_executions_in_source_order() {
+    for copies in [1, 3, 11] {
+        for n in [16, 65] {
+            let rows: String = (0..n)
+                .map(|i| format!("#q{i}_@{{j}}=y(-1)+@{{j}};\r\n"))
+                .collect();
+            let text = format!(
+                "var y; model;\n@#for j in 1:{copies}\n@#include \"defs.inc\"\n@#endfor\ny=q0_1; end;"
+            );
+            let view = capture(
+                "root.mod",
+                &[("root.mod", &text), ("defs.inc", &rows)],
+                "cursor",
+            );
+            let tokens = &view.model.expanded_tokens;
+            let all: Vec<_> = tokens
+                .iter()
+                .map(|token| view.written(token.span))
+                .collect();
+            for byte in [
+                1,
+                rows.find("y(").unwrap() as u32 + 1,
+                rows.rfind("@{j}").unwrap() as u32 + 1,
+                rows.len() as u32,
+            ] {
+                let matches = |&order: &usize| {
+                    all[order].as_ref().is_some_and(|(file, span)| {
+                        file == "defs.inc" && span.start <= byte && byte <= span.end
+                    })
+                };
+                let expected: Vec<_> = (0..tokens.len()).filter(matches).collect();
+                let projected: Vec<_> = view
+                    .token_candidates(Span {
+                        start: byte,
+                        end: byte,
+                    })
+                    .collect();
+                if byte == 1 {
+                    assert!(expected.len() >= copies);
+                    if n == 65 {
+                        assert!(
+                            projected.len() < tokens.len() / 2,
+                            "cursor lookup scanned all tokens"
+                        );
+                    }
+                }
+                assert_eq!(
+                    projected.into_iter().filter(matches).collect::<Vec<_>>(),
+                    expected,
+                    "{byte} in {n} × {copies}"
+                );
+            }
+        }
+    }
+}
+
 // Guards deep model copies and one declaration-history scan per queried name.
 #[test]
 fn binding_inventory_borrows_model_and_indexes_declarations_once() {
@@ -45,6 +104,225 @@ fn binding_inventory_borrows_model_and_indexes_declarations_once() {
         ordinary::DECLARATION_EVENT_VISITS.with(std::cell::Cell::get),
         owner.symbol_type_events.len()
     );
+}
+
+#[test]
+fn declaration_roles_and_refusals_match_parser_events_by_token_order() {
+    // A refused declaration or an unrelated token with the same name
+    // must not acquire a declaration role. A type change is a reference.
+    for count in [1, 4, 59] {
+        let vars = (0..count).map(|n| format!("v{n} ")).collect::<String>();
+        let rows = (0..count)
+            .map(|n| format!("v{n}=a*v{n}(-1);"))
+            .collect::<String>();
+        for tail in [
+            "",
+            "change_type(varexo) v0;",
+            "parameters v0 bad;",
+            "verbatim; a=v0; end;",
+        ] {
+            let source = format!("parameters a; var {vars}; {tail} model; {rows} end;");
+            let view = model(&source);
+            let expected = view
+                .model
+                .type_event_occurrences
+                .iter()
+                .filter_map(|(i, range)| {
+                    let event = &view.model.symbol_type_events[*i];
+                    (view.accepted_events.contains(i) && !event.changed)
+                        .then_some((view.model.name(event.name), range.start))
+                })
+                .collect::<HashSet<_>>();
+            let mut declarations = HashSet::new();
+            for (name, site) in view.accepted_ordinary_sites() {
+                let key = (name, site.order);
+                assert_eq!(
+                    site.declaration,
+                    expected.contains(&key),
+                    "{key:?} {source}"
+                );
+                if site.declaration {
+                    declarations.insert(key);
+                }
+                assert!(view.parse_stop.is_none_or(|stop| site.order < stop));
+            }
+            assert!(
+                declarations.iter().any(|(name, _)| *name == "a"),
+                "{source} {declarations:?}"
+            );
+            assert!(
+                declarations.iter().any(|(name, _)| *name == "v0"),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mcp-reuse")]
+#[test]
+fn a_single_lookup_uses_the_accepted_name_index_without_expanding_other_bindings() {
+    // The inventory used to repeat the event walk, hash every spelling and
+    // allocate a full slot for every key, even after a digit-only revision.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [1, 97, 1501] {
+        let variables = (0..n)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for tail in ["", "change_type(varexo) x0;", "parameters x0 bad;"] {
+            let text = format!(
+                "var {variables}; parameters p; p=2; {tail} model; #u=p; x0=sin(u)+p; end;"
+            );
+            let view = model(&text);
+            let _ = view.ordinary_declarations().unwrap();
+            let owner = Owner::new();
+            let selected = {
+                let _scope = Scope::enter(owner.clone());
+                choose(&view, "p")
+            };
+            assert_eq!(selected.kind, "parameters");
+            let bytes = owner.peak_bytes();
+            assert!(
+                bytes <= n * 24 + 4096,
+                "{bytes} bytes for {n} names and {tail}"
+            );
+            let all = view.bindings();
+            for name in [
+                "p",
+                "x0",
+                &format!("x{}", n - 1),
+                "bad",
+                "u",
+                "sIn",
+                "absent",
+            ] {
+                for by_position in [false, true] {
+                    let expected = all
+                        .iter()
+                        .filter(|b| {
+                            b.name == name
+                                || by_position && b.kind == "external_function"
+                                || b.identity == Identity::Builtin
+                                    && b.name.eq_ignore_ascii_case(name)
+                        })
+                        .collect::<Vec<_>>();
+                    let narrow = view
+                        .binding_candidates(Some(name), by_position)
+                        .collect::<Vec<_>>();
+                    assert_eq!(narrow, expected, "{tail}: {name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selecting_one_ordinary_symbol_does_not_copy_every_written_origin() {
+    // A definition request used to own a filename for every unrelated
+    // reference. Preserve the exact sites through both includes and macros.
+    for count in [32, 257] {
+        let declarations = (0..count)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = (0..count)
+            .map(|i| format!("v{i}=v{i}(-1);\n"))
+            .collect::<String>();
+        let prefix =
+            format!("parameters rate; rate=.5; var {declarations} y;\nmodel;\ny=rate*y(-1);\n");
+        for execution in ["literal", "include", "macro"] {
+            let expanded = match execution {
+                "include" => "@#include \"body.inc\"\n".to_string(),
+                "macro" => format!(
+                    "@#for i in 0:{}\nv@{{i}}=v@{{i}}(-1);\n@#endfor\n",
+                    count - 1
+                ),
+                _ => body.clone(),
+            };
+            let text = format!("{prefix}{expanded}end;");
+            let view = capture(
+                "root.mod",
+                &[("root.mod", &text), ("body.inc", &body)],
+                "rev",
+            );
+            OWNED_ORIGINS.set(0);
+            let binding = choose(&view, "rate");
+            assert_eq!(
+                OWNED_ORIGINS.get(),
+                1,
+                "{execution}: selecting one name built unrelated declarations"
+            );
+            OWNED_ORIGINS.set(0);
+            HASHED_SITES.set(0);
+            SITE_NAME_LOOKUPS.set(0);
+            REFERENCE_LOOKUPS.set(0);
+            for (byte, _) in text.match_indices("rate") {
+                let selected = view
+                    .select(Selector::Target {
+                        file: "root.mod",
+                        byte: byte as u32 + 1,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(selected.id, binding.id);
+            }
+            let sites = view.references(&binding, true);
+            let expected = text
+                .match_indices("rate")
+                .map(|(at, _)| ("root.mod", Span::new(at, at + 4)))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sites
+                    .iter()
+                    .map(|r| {
+                        let (file, span) = r.written.as_ref().unwrap();
+                        (file.as_str(), *span)
+                    })
+                    .collect::<Vec<_>>(),
+                expected,
+                "{execution}"
+            );
+            assert!(sites[0].declaration && sites[1..].iter().all(|r| !r.declaration));
+            assert!(
+                OWNED_ORIGINS.get() <= sites.len(),
+                "{} origins for {execution}",
+                OWNED_ORIGINS.get()
+            );
+            assert_eq!(
+                REFERENCE_LOOKUPS.get(),
+                1,
+                "{execution} copied references during selection"
+            );
+            let full = view.bindings();
+            assert_eq!(full.iter().find(|b| b.name == "rate"), Some(&binding));
+            for name in ["v0".to_owned(), format!("v{}", count - 1), "y".to_owned()] {
+                let row = full.iter().find(|b| b.name == name).unwrap();
+                assert_eq!(
+                    view.select(Selector::Id(&row.id)).unwrap().as_ref(),
+                    Some(row)
+                );
+                assert_eq!(choose(&view, &name), *row);
+                // First and last macro iterations can share both written
+                // ranges but still need their own two reads and declaration.
+                let references = view.references(row, true);
+                assert_eq!(references.len(), 3, "{execution} {name}: {references:?}");
+                assert!(references[0].declaration);
+                assert!(references[1..].iter().all(|r| !r.declaration));
+            }
+            if execution != "macro" {
+                assert_eq!(
+                    HASHED_SITES.get(),
+                    0,
+                    "{execution}: indexed resolved token positions a second time by span"
+                );
+                assert_eq!(
+                    SITE_NAME_LOOKUPS.get(),
+                    0,
+                    "{execution}: looked up already resolved spellings"
+                );
+            }
+        }
+    }
 }
 
 // Empty written targets must not ask every binding to construct references.
@@ -148,10 +426,9 @@ fn target_selection_keeps_raw_names_beside_macro_interpolations() {
             .unwrap()
         );
     }
-    let tokens = cached.source_tokens("root.mod").unwrap();
     assert_eq!(
-        tokens.target_tokens(text).unwrap().as_ptr(),
-        tokens.target_tokens(text).unwrap().as_ptr()
+        cached.raw_source_tokens("root.mod").unwrap().as_ptr(),
+        cached.raw_source_tokens("root.mod").unwrap().as_ptr()
     );
 }
 
@@ -245,7 +522,7 @@ fn cancelled_binding_and_call_projection_do_not_publish_partial_facts() {
     crate::engine::control::cancel_after(&flag, 7);
     assert!(crate::engine::control::run(Some(flag), || view.bindings()).is_err());
     assert!(view.bindings.get().is_none());
-    assert!(view.ordinary_declarations.get().is_none());
+    assert!(view.ordinary_facts().declarations.get().is_none());
     assert!(ordinary::DECLARATION_EVENT_VISITS.with(std::cell::Cell::get) > 0);
     let binding = choose(&view, "sin");
     let flag = Arc::new(AtomicBool::new(false));
@@ -466,6 +743,50 @@ fn cancelled_written_proof_does_not_publish_its_cache() {
     assert!(crate::engine::control::run(Some(flag), || view.written_tokens("root.mod")).is_err());
     assert!(view.source_tokens["root.mod"].get().is_none());
     assert!(view.written_tokens("root.mod").is_some());
+}
+
+#[test]
+fn row_targets_use_the_parser_receipts_without_indexing_unrelated_numbers() {
+    // Homotopy and OSR rows own an exact first token. Looking it up used
+    // to visit all tokens, even for a model with neither kind of row.
+    use crate::engine::control;
+    for width in [160, 400] {
+        for tail in [
+            "",
+            "homotopy_setup; p,0,1; q,1,0; end;",
+            "osr_params p q; osr_params_bounds; q,-1,1; p,0,2; end;",
+        ] {
+            let text = format!(
+                "var y; parameters p q; model; y=p*q{}; end;\n{tail}",
+                "+1".repeat(width)
+            );
+            let view = model(&text);
+            let mut found = HashSet::new();
+            // Enough work for all the named slots, even with the longer
+            // tail. A pass over the unrelated arithmetic would exhaust it.
+            let completed = control::within_checks(view.model.expanded_tokens.len() / 2, || {
+                ordinary::visit_binding_sites(&view.model, &mut |id, span| {
+                    found.insert((view.model.name(id), span));
+                });
+            });
+            assert!(completed.is_ok(), "scanned unrelated tokens for {tail:?}");
+            for name in ["p", "q"] {
+                let binding = choose(&view, name);
+                let references = view.references(&binding, true);
+                for token in &view.model.expanded_tokens {
+                    if token.kind != TokenKind::Ident || token.text(&view.model.source) != name {
+                        continue;
+                    }
+                    let span = token.span;
+                    assert!(found.contains(&(name, span)), "{span:?} in {tail}");
+                    assert!(
+                        references.iter().any(|site| site.span == span),
+                        "{span:?} in {tail}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // Every accepted row slot and value must participate in the shared binding;
@@ -790,35 +1111,43 @@ fn repeated_occurrences_keep_identity_and_deduplicate_edits() {
 // Literal semantic names can be edited without changing quote or bound text.
 #[test]
 fn tag_references_and_generated_bounds_preserve_literal_edits() {
-    let text = "@#define bound=0\nvar y;model;[name='label y',mcp='  y  > @{bound}'] y=0;end;";
-    let view = model(text);
-    let byte = text.find("y  >").unwrap() as u32;
-    let binding = view
-        .select(Selector::Target {
-            file: "root.mod",
-            byte,
-        })
-        .unwrap()
-        .unwrap();
-    assert!(view.references(&binding, true).iter().any(|site| {
-        site.role == "tag_reference"
-            && site
-                .written
-                .as_ref()
-                .is_some_and(|(_, span)| span.start == byte)
-    }));
-    let proposal = rename(&[view], 0, &binding, "z").unwrap();
-    let mut result = text.to_owned();
-    for edit in proposal.edits.iter().rev() {
-        result.replace_range(
-            edit.span.start as usize..edit.span.end as usize,
-            &edit.replacement,
-        );
+    for (from, to) in [("y", "z"), ("output_2", "Y"), ("X", "next_value")] {
+        for gap in ["", "  ", "\t"] {
+            for (op, bound) in [(">", "@{bound}"), ("<", "0"), (">", "-2")] {
+                let render = |name: &str| {
+                    format!(
+                        "@#define bound=0\nvar {name};model;[name='label {from}',mcp='{gap}{name}{gap}{op} {bound}'] {name}=0;end;"
+                    )
+                };
+                let text = render(from);
+                let view = model(&text);
+                let byte = text.find(&format!("{from}{gap}{op}")).unwrap() as u32;
+                let binding = view
+                    .select(Selector::Target {
+                        file: "root.mod",
+                        byte,
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(view.references(&binding, true).iter().any(|site| {
+                    site.role == "tag_reference"
+                        && site
+                            .written
+                            .as_ref()
+                            .is_some_and(|(_, span)| span.start == byte)
+                }));
+                let proposal = rename(&[view], 0, &binding, to).unwrap();
+                let mut result = text;
+                for edit in proposal.edits.iter().rev() {
+                    result.replace_range(
+                        edit.span.start as usize..edit.span.end as usize,
+                        &edit.replacement,
+                    );
+                }
+                assert_eq!(result, render(to));
+            }
+        }
     }
-    assert!(
-        result.contains("[name='label y',mcp='  z  > @{bound}'] z=0;"),
-        "{result}"
-    );
 }
 
 // A stale binding ID cannot silently select the same name in a new snapshot.
@@ -836,6 +1165,50 @@ fn binding_identity_requires_its_original_snapshot() {
         rename(&[second], 0, &binding, "z").unwrap_err().code,
         "INPUT_CHANGED"
     );
+}
+
+#[test]
+fn builtin_order_uses_only_accepted_call_nodes() {
+    // Looking for built-ins used to scan every literal and arithmetic
+    // node. Nested calls must still appear in arena order, with a single
+    // binding per spelling and independent references for every call.
+    for n in [1, 39, 509] {
+        for tail in ["", "+cos(y)+sin(y)", "+sin(y)+cos(y)"] {
+            let text = format!(
+                "var y; parameters p; model; y={}+exp(sin(y)){tail}; end; verbatim; log(y); end;",
+                vec!["p"; n].join("+")
+            );
+            let view = model(&text);
+            BINDING_NODES.set(0);
+            let bindings = view.bindings();
+            let builtin = bindings
+                .iter()
+                .filter(|b| b.identity == Identity::Builtin)
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                builtin,
+                if tail.is_empty() {
+                    vec!["sin", "exp"]
+                } else {
+                    vec!["sin", "exp", "cos"]
+                }
+            );
+            let calls = view.references(&choose(&view, "SiN"), false);
+            assert_eq!(calls.len(), 1 + usize::from(!tail.is_empty()));
+            assert!(
+                calls
+                    .iter()
+                    .map(|c| c.span.start as usize)
+                    .eq(text.match_indices("sin").map(|(i, _)| i))
+            );
+            assert!(
+                BINDING_NODES.get() <= view.accepted_calls.len(),
+                "{} visits in {n} terms",
+                BINDING_NODES.get()
+            );
+        }
+    }
 }
 
 // Built-in calls have accepted references but never ordinary Rename ownership.
@@ -912,7 +1285,7 @@ fn repeated_literal_with_native_execution_withholds_rename() {
     let text = "parameters p;var y;\n@#for block in [\"model\",\"verbatim\"]\n@{block};\ny=p;\nend;\n@#endfor\n";
     let view = model(text);
     let binding = choose(&view, "p");
-    let native_orders = ordinary::native_orders(&view.model);
+    let roles = ordinary::token_roles(&view.model);
     assert!(
         view.model
             .statements
@@ -922,7 +1295,7 @@ fn repeated_literal_with_native_execution_withholds_rename() {
     assert!(
         view.references(&binding, true)
             .iter()
-            .all(|site| !native_orders.contains(&site.order))
+            .all(|site| roles[site.order] != ordinary::TokenRole::Excluded)
     );
     assert_eq!(rename(&[view], 0, &binding, "rho").unwrap_err(), BINDING);
 }
@@ -930,27 +1303,37 @@ fn repeated_literal_with_native_execution_withholds_rename() {
 // Parse refusal takes precedence over a later binding-capture decision.
 #[test]
 fn rename_refuses_to_capture_unresolved_replacement_uses() {
-    for text in [
-        "var y;model;#helper=1;y=helper+other;end;",
-        "var y;parameters helper;model;y=helper+other;end;",
-    ] {
-        let view = model(text);
-        let binding = choose(&view, "helper");
-        assert_eq!(
-            rename(&[view], 0, &binding, "other").unwrap_err().code,
-            "INCOMPLETE_INPUT"
-        );
+    for (from, to) in [("helper", "other"), ("Beta_1", "aX"), ("p", "parameter_2")] {
+        for expression in [
+            format!("{from}+{to}"),
+            format!("{to}-2*{from}"),
+            format!("({to}+{from})*{to}"),
+        ] {
+            for declaration in [
+                format!("model;#{from}=1;"),
+                format!("parameters {from};model;"),
+            ] {
+                let view = model(&format!("var y;{declaration}y={expression};end;"));
+                let binding = choose(&view, from);
+                assert_eq!(
+                    rename(&[view], 0, &binding, to).unwrap_err().code,
+                    "INCOMPLETE_INPUT",
+                    "{declaration} {expression}"
+                );
+            }
+            // VAREXP accepts an unresolved read. Rename must not silently
+            // bind it, even if it occurs before or on both sides of a use.
+            let view = model(&format!(
+                "parameters {from};var_expectation_model(model_name=m,expression={expression},auxiliary_model_name=aux,horizon=1);"
+            ));
+            let binding = choose(&view, from);
+            assert_eq!(
+                rename(&[view], 0, &binding, to).unwrap_err().code,
+                "BINDING_CAPTURE",
+                "{expression}"
+            );
+        }
     }
-    // VAREXP's expression accepts an unresolved name at Parse. Rename still
-    // must not give that existing read the parameter's binding.
-    let view = model(
-        "parameters helper;var_expectation_model(model_name=m,expression=helper+other,auxiliary_model_name=aux,horizon=1);",
-    );
-    let binding = choose(&view, "helper");
-    assert_eq!(
-        rename(&[view], 0, &binding, "other").unwrap_err().code,
-        "BINDING_CAPTURE"
-    );
 }
 
 // Compatible owners can share one verified local declaration and definition.
@@ -1003,6 +1386,45 @@ fn shared_local_owners_require_matching_written_binding_and_scope() {
     );
 }
 
+#[cfg(feature = "mcp-reuse")]
+#[test]
+fn sparse_reads_retain_sites_instead_of_spare_capacity_for_every_declaration() {
+    // A single declaration used to retain room for four uses in a private
+    // allocation. Every actual read still needs its own ordered occurrence.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [71, 509, 1501] {
+        let names = (0..n).map(|i| format!("v{i}")).collect::<Vec<_>>();
+        let read = &names[n / 2];
+        for count in [1, 9, 73] {
+            let expression = vec![read.as_str(); count].join("+");
+            let text = format!(
+                "parameters {}; v1=v0; var y; model; y={expression}; end;",
+                names.join(" ")
+            );
+            let view = model(&text);
+            let binding = choose(&view, read);
+            let owner = Owner::new();
+            let total = {
+                let _scope = Scope::enter(owner.clone());
+                view.accepted_ordinary_sites().count()
+            };
+            let bytes = owner.bytes();
+            assert!(
+                bytes <= total * 80 + 4096,
+                "{bytes} bytes for {total} sites"
+            );
+            let sites = view.references(&binding, true);
+            assert_eq!(sites.len(), count + 1);
+            assert!(sites[0].declaration);
+            assert!(sites[1..].iter().all(|r| !r.declaration));
+            assert!(sites.windows(2).all(|w| w[0].order < w[1].order));
+            for r in sites {
+                assert_eq!(&text[r.span.start as usize..r.span.end as usize], read);
+            }
+        }
+    }
+}
+
 // Guards bulk color-site projection using equal text as evidence. Only the
 // parser's declaration/write/read sites can acquire an ordinary role.
 #[test]
@@ -1034,4 +1456,222 @@ fn accepted_ordinary_inventory_excludes_native_and_named_lookalikes() {
     let without_declaration = view.references(&ordinary, false);
     assert_eq!(without_declaration.len(), 2);
     assert!(without_declaration.iter().all(|site| !site.declaration));
+}
+
+#[test]
+fn calibration_edits_reuse_ordinary_positions_but_refresh_the_value_and_rebind_names() {
+    // A value-only change used to rebuild all ordinary references. A
+    // moved or renamed occurrence must still appear at the current byte.
+    for nl in ["\n", "\r\n", "\r"] {
+        let mut workspace = Workspace::new();
+        for (value, rhs, rebuild) in [
+            (1, "p", true),
+            (2, "p", false),
+            (2, "q", true),
+            (3, "q", false),
+            (3, "p+q", true),
+            (4, "p+q", false),
+        ] {
+            let text =
+                format!("var y; parameters p q; p={value}; q=1;{nl}model; y={rhs}*y(-1); end;");
+            let inspect = |view: &SemanticModel| {
+                assert_eq!(view.hover_value("p"), Some(value as f64));
+                view.references(&choose(view, "p"), true)
+                    .into_iter()
+                    .map(|site| (site.order, site.span, site.written, site.declaration))
+                    .collect::<Vec<_>>()
+            };
+            let mut fresh = Workspace::new();
+            fresh.update_document("root.mod", text.clone());
+            let rev = fresh.input_revision("root.mod").unwrap();
+            let expected = inspect(&SemanticModel::capture(&mut fresh, "root.mod", rev).unwrap());
+            workspace.update_document("root.mod", text.clone());
+            let revision = workspace.input_revision("root.mod").unwrap();
+            ORDINARY_SITE_BUILDS.set(0);
+            ordinary::DECLARATION_EVENT_VISITS.set(0);
+            let view = SemanticModel::capture(&mut workspace, "root.mod", revision).unwrap();
+            assert_eq!(inspect(&view), expected, "{text:?}");
+            assert_eq!(ORDINARY_SITE_BUILDS.get(), usize::from(rebuild), "{text:?}");
+            assert_eq!(
+                ordinary::DECLARATION_EVENT_VISITS.get() > 0,
+                rebuild,
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cancelled_site_traversal_does_not_erase_references_on_the_next_request() {
+    // An interrupted inventory previously installed an empty map permanently
+    // in a shared semantic view. Every retry must see the complete binding.
+    use crate::engine::control;
+    use std::sync::atomic::AtomicBool;
+
+    for width in [12, 64] {
+        let terms = (1..=width)
+            .map(|n| format!("+p*y(-{n})"))
+            .collect::<String>();
+        let text = format!("var y; parameters p; p=0.1; model; y=1{terms}; end;");
+        let fresh = model(&text);
+        let expected: Vec<_> = fresh
+            .references(&choose(&fresh, "p"), true)
+            .into_iter()
+            .map(|site| (site.order, site.written, site.role))
+            .collect();
+        assert!(expected.len() >= width);
+        for checks in [1, 2, 7, 15, 31, 63] {
+            let view = model(&text);
+            let binding = choose(&view, "p");
+            let flag = Arc::new(AtomicBool::new(false));
+            control::cancel_after(&flag, checks);
+            let stopped = control::run(Some(flag), || view.accepted_ordinary_sites().count());
+            assert!(stopped.is_err(), "no cancellation at {checks}");
+            let retried: Vec<_> = view
+                .references(&binding, true)
+                .into_iter()
+                .map(|site| (site.order, site.written, site.role))
+                .collect();
+            assert_eq!(
+                retried, expected,
+                "{width} terms, interrupted after {checks} checks"
+            );
+        }
+    }
+}
+
+#[test]
+fn reference_scopes_ignore_native_tokens_and_do_not_rescan_aggregate_statements() {
+    // Each accepted site used to search every preceding statement for a
+    // dimension, including models where no dimension could possibly apply.
+    use crate::engine::analysis::model_locals::SCOPE_VISITS;
+    for n in [1, 17, 100] {
+        let prefix = (0..n).map(|i| format!("p={i};\n")).collect::<String>();
+        let mut body = "y=sin(p)".to_owned();
+        body.push_str(&"+p*y(-1)".repeat(n));
+        let text =
+            format!("var y; parameters p; {prefix}verbatim;\ny=p;\nend;\nmodel; {body}; end;");
+        let view = model(&text);
+        let binding = choose(&view, "p");
+        let call = choose(&view, "sin");
+        SCOPE_VISITS.with(|count| count.set(0));
+        let sites = view.references(&binding, true);
+        let calls = view.references(&call, true);
+        assert_eq!(sites.len(), 2 * n + 2);
+        assert_eq!(calls.len(), 1);
+        assert!(
+            sites
+                .iter()
+                .chain(&calls)
+                .all(|site| site.dimension.is_none())
+        );
+        assert!(
+            !sites
+                .iter()
+                .any(|site| site.span.start as usize == text.find("y=p;").unwrap() + 2)
+        );
+        assert_eq!(SCOPE_VISITS.with(std::cell::Cell::get), 0);
+    }
+
+    for (first, second) in [("h", "k"), ("k", "h")] {
+        let text = format!(
+            "heterogeneity_dimension h k; parameters p; p=1;
+            var(heterogeneity={first}) a; var(heterogeneity={second}) b;
+            model(heterogeneity={first}); a=sin(p); end;
+            model(heterogeneity={second}); b=sin(p); end;"
+        );
+        let view = model(&text);
+        for name in ["p", "sin"] {
+            let sites = view.references(&choose(&view, name), true);
+            let dimensions: Vec<_> = sites
+                .iter()
+                .filter_map(|site| site.dimension.as_deref())
+                .collect();
+            assert_eq!(dimensions, [first, second], "{name}");
+        }
+    }
+}
+
+#[test]
+fn scope_lookup_matches_the_editable_walk_at_every_statement_boundary() {
+    // An indexed lookup must still accept EOF inside an unfinished model,
+    // and must ignore openers, gaps, native code and closed terminators.
+    use crate::engine::analysis::model_locals::{SCOPE_VISITS, scope_at_order};
+    for terminator in ["end;", "end", "", "/* still typing */"] {
+        for n in [1, 29] {
+            let prefix = "p=0.5;\n".repeat(n);
+            let text = format!(
+                "heterogeneity_dimension h; parameters p; {prefix}
+                var y; var(heterogeneity=h) a;
+                model; y=p; end; verbatim; a=p; end;
+                model(heterogeneity=h); a=y(-1); {terminator}"
+            );
+            let view = model(&text);
+            let editable = (*view.model).clone();
+            let last = view.model.expanded_tokens.len();
+            let scopes = |model: &Model| {
+                (0..=last)
+                    .map(|order| scope_at_order(model, order))
+                    .collect::<Vec<_>>()
+            };
+            let expected = scopes(&editable);
+            assert!(expected.iter().any(|value| matches!(value, Some(Some(_)))));
+            SCOPE_VISITS.with(|count| count.set(0));
+            assert_eq!(
+                scopes(&view.model),
+                expected,
+                "{terminator:?} after {n} assignments"
+            );
+            let visits = SCOPE_VISITS.with(std::cell::Cell::get);
+            assert!(
+                visits <= last * 2,
+                "{visits} statement visits for {last} tokens"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_file_locations_keep_constant_storage_across_token_and_name_counts() {
+    // A copied origin used to allocate one map entry per token. Preserve
+    // arbitrary inner spans, comments, EOF and every reference in that range.
+    for ending in ["\n", "\r\n", "\r"] {
+        let mut cost = None;
+        for n in [1, 16, 1000] {
+            let rows = (0..n)
+                .map(|i| format!("parameters p{i}; p{i}={i};\n"))
+                .collect::<String>();
+            let text =
+                format!("% λ 😀\n{rows}var y;\nmodel; y=p0*y(-1); end;\n").replace('\n', ending);
+            let view = model(&text);
+            let len = text.len();
+            let expected = |span| Some(("root.mod", span));
+            for span in [
+                Span::new(0, len),
+                Span::new(0, 1),
+                Span::new(3, len - 1),
+                Span::new(len, len),
+            ] {
+                assert_eq!(view.written_ref(span), expected(span));
+            }
+            assert!(view.written_ref(Span::new(len, len + 1)).is_none());
+            for token in &view.model.expanded_tokens {
+                assert_eq!(view.written_ref(token.span), expected(token.span));
+            }
+            let binding = choose(&view, "p0");
+            let sites = view.references(&binding, true);
+            assert_eq!(sites.len(), text.match_indices("p0").count());
+            assert!(
+                sites
+                    .iter()
+                    .all(|site| view.written_ref(site.span) == expected(site.span))
+            );
+            let entries = view.mappings.len();
+            assert_eq!(
+                *cost.get_or_insert(entries),
+                entries,
+                "{n} declarations, {ending:?}"
+            );
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::engine::analysis::equations::count_gap;
+use crate::engine::analysis::equations::aggregate_count;
 use crate::engine::analysis::equations::{IdentClass, identifier_class};
 use crate::engine::analysis::model_locals::ModelLocals;
 use crate::engine::language::intern::Name;
@@ -120,95 +120,104 @@ pub(crate) fn hover_assigned_number_values(model: &Model) -> HashMap<Name, f64> 
 #[derive(Default)]
 pub(crate) struct AssignedNumbers<'a> {
     values: HashMap<Name, f64>,
-    assignments: HashMap<Name, &'a Assignment>,
-    producers: HashMap<Name, (Name, &'a Assignment)>,
-    final_producers: HashMap<Name, (&'a Assignment, usize)>,
+    writes: HashMap<Name, ParameterWrite<'a>>,
+}
+
+struct ParameterWrite<'a> {
+    assignment: &'a Assignment,
+    epoch: usize,
+    producer: Option<&'a Assignment>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Calibration<'a> {
+    pub assignment: Option<&'a Assignment>,
+    pub value: Option<f64>,
+    pub producer: Option<Name>,
 }
 
 impl<'a> AssignedNumbers<'a> {
-    pub(crate) fn value(&self, model: &Model, name: &str) -> Option<f64> {
-        self.values.get(&model.intern.lookup(name)?).copied()
+    pub(crate) fn calibration(&self, name: Name) -> Calibration<'a> {
+        let write = self.writes.get(&name);
+        // An equal reassignment still replaces the displayed producer.
+        let producer = write
+            .and_then(|w| w.producer)
+            .and_then(|a| std::ptr::eq(self.writes.get(&a.name)?.assignment, a).then_some(a.name));
+        Calibration {
+            assignment: write.map(|w| w.assignment),
+            value: self.values.get(&name).copied(),
+            producer,
+        }
     }
 
-    pub(crate) fn assignment(&self, model: &Model, name: &str) -> Option<&'a Assignment> {
-        self.assignments.get(&model.intern.lookup(name)?).copied()
-    }
-
-    pub(crate) fn direct_producer<'m>(&self, model: &'m Model, name: &str) -> Option<&'m str> {
-        // The legacy walk does not execute native code or interleave helpers.
-        // Without that evidence it cannot prove a producer across such work.
-        if !model.opaque_tokens.is_empty() || !model.helper_assignments.is_empty() {
-            return None;
-        }
-        let child = model.intern.lookup(name)?;
-        let (parent, producer) = self.producers.get(&child)?;
-        let displayed_child = self.assignments.get(&child)?;
-        let displayed_parent = self.assignments.get(parent)?;
-        if !std::ptr::eq(*displayed_child, self.final_producers.get(&child)?.0)
-            || !std::ptr::eq(*displayed_parent, *producer)
-            || !std::ptr::eq(*displayed_parent, self.final_producers.get(parent)?.0)
-        {
-            return None;
-        }
-        Some(model.name(*parent))
+    pub(crate) fn named(&self, model: &Model, name: &str) -> Calibration<'a> {
+        #[cfg(test)]
+        CALIBRATION_NAMES.update(|n| n + 1);
+        model
+            .intern
+            .lookup(name)
+            .map(|id| self.calibration(id))
+            .unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static CALIBRATION_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ASSIGNED_NUMBER_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn assigned_numbers(model: &Model) -> AssignedNumbers<'_> {
-    let mut assignments = HashMap::new();
-    let mut producers = HashMap::new();
-    let mut final_producers = HashMap::new();
+    let capacity = model.param_assignments.len().min(model.intern.len());
+    let mut writes: HashMap<Name, ParameterWrite<'_>> = HashMap::with_capacity(capacity);
+    // The legacy walk does not execute native code or interleave helpers.
+    let can_link = model.opaque_tokens.is_empty() && model.helper_assignments.is_empty();
     let values = legacy_assigned_values(
         model,
         NumberMode::Legacy,
         |assignment, parameter_index, value| {
-            if let Some(index) = parameter_index {
-                assignments.insert(assignment.name, assignment);
-                producers.remove(&assignment.name);
-                if value.is_some()
-                    && let Some(id) = assignment.expr
-                    && model
-                        .assignment_syntax
-                        .get(&id)
-                        .is_some_and(|syntax| syntax.full_rhs)
-                    && let crate::engine::language::expr::ExprKind::Ident {
-                        name,
-                        timing: 0,
-                        timing_span: None,
-                        ..
-                    } = model.exprs.get(id).kind
-                    && let Some((producer, producer_epoch)) = final_producers.get(&name).copied()
-                    && let Some(&epoch) = model.parameter_assignment_epochs.get(index)
-                    && epoch != usize::MAX
-                    && epoch == producer_epoch
-                {
-                    producers.insert(assignment.name, (name, producer));
-                }
-            }
-            final_producers.remove(&assignment.name);
-            if let Some(index) = parameter_index
-                && value.is_some()
-            {
-                let epoch = model
+            let Some(index) = parameter_index else {
+                return;
+            };
+            let epoch = if can_link && value.is_some() {
+                model
                     .parameter_assignment_epochs
                     .get(index)
                     .copied()
-                    .unwrap_or(usize::MAX);
-                final_producers.insert(assignment.name, (assignment, epoch));
-            }
+                    .unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
+            let producer = if epoch != usize::MAX
+                && let Some(id) = assignment.expr
+                && model
+                    .assignment_syntax
+                    .get(&id)
+                    .is_some_and(|syntax| syntax.full_rhs)
+                && let crate::engine::language::expr::ExprKind::Ident {
+                    name,
+                    timing: 0,
+                    timing_span: None,
+                    ..
+                } = model.exprs.get(id).kind
+                && let Some(parent) = writes.get(&name)
+                && parent.epoch == epoch
+            {
+                Some(parent.assignment)
+            } else {
+                None
+            };
+            writes.insert(
+                assignment.name,
+                ParameterWrite {
+                    assignment,
+                    epoch,
+                    producer,
+                },
+            );
         },
     );
-    AssignedNumbers {
-        values,
-        assignments,
-        producers,
-        final_producers,
-    }
+    AssignedNumbers { values, writes }
 }
 
 // Single-name hover queries need values only. Comparison also keeps the last
@@ -257,7 +266,7 @@ pub fn model_info_json(model: &Model) -> Value {
 
 /// Complete model facts with the same accepted locals used for source origins.
 pub(crate) fn model_info_json_with_locals(model: &Model, locals: &ModelLocals) -> Value {
-    model_info_json_with_locals_and_timing(model, Some(locals), &TimingAnalysis::new(model))
+    model_info_json_with_locals_and_timing(model, Some(locals), &TimingAnalysis::for_model(model))
 }
 
 /// Project one request's shared timing and accepted-local facts. A caller
@@ -275,90 +284,71 @@ pub(crate) fn model_info_json_with_locals_and_timing(
             &collected_locals
         }
     };
-    let endogenous: Vec<String> = timing
-        .symbols
-        .declarations(model, &["var"])
-        .into_iter()
-        .filter(|decl| timing.symbols.heterogeneity(decl).is_none())
-        .map(|d| model.name(d.name).to_string())
-        .collect();
-    let exogenous: Vec<String> = timing
-        .symbols
-        .declarations(model, &["varexo", "varexo_det"])
-        .into_iter()
-        .filter(|decl| timing.symbols.heterogeneity(decl).is_none())
-        .map(|d| model.name(d.name).to_string())
-        .collect();
-    let parameters: Vec<String> = timing
-        .symbols
-        .declarations(model, &["parameters"])
-        .into_iter()
-        .filter(|decl| timing.symbols.heterogeneity(decl).is_none())
-        .map(|d| model.name(d.name).to_string())
-        .collect();
+    // Partition each final declaration list once. A new dimension must not
+    // trigger another walk over every other dimension's declarations.
+    let split_names = |kinds: &[&str]| {
+        let mut aggregate = Vec::new();
+        let mut dimensions: HashMap<Name, Vec<&str>> = HashMap::new();
+        for decl in timing.symbols.declarations(model, kinds) {
+            let name = model.name(decl.name);
+            if let Some(dimension) = timing.symbols.heterogeneity(decl) {
+                dimensions.entry(dimension).or_default().push(name);
+            } else {
+                aggregate.push(name);
+            }
+        }
+        (aggregate, dimensions)
+    };
+    let (endogenous, mut by_dimension) = split_names(&["var"]);
+    let (exogenous, mut shocks_by_dimension) = split_names(&["varexo", "varexo_det"]);
+    let (parameters, mut params_by_dimension) = split_names(&["parameters"]);
     let mut static_vars = Vec::new();
     let mut predetermined = Vec::new();
     let mut forward_looking = Vec::new();
     let mut mixed = Vec::new();
-    for name in &endogenous {
+    for &name in &endogenous {
         if crate::engine::control::cancelled() {
             break;
         }
-        match timing.aggregate.get(name).map(|t| t.class) {
-            Some(TimingClass::Mixed) => mixed.push(name.clone()),
-            Some(TimingClass::ForwardLooking) => forward_looking.push(name.clone()),
-            Some(TimingClass::Predetermined) => predetermined.push(name.clone()),
-            _ => static_vars.push(name.clone()),
+        match timing.lookup(name).map(|t| t.class) {
+            Some(TimingClass::Mixed) => mixed.push(name),
+            Some(TimingClass::ForwardLooking) => forward_looking.push(name),
+            Some(TimingClass::Predetermined) => predetermined.push(name),
+            _ => static_vars.push(name),
         }
     }
     let summary = model.summary();
-    let model_locals = model_locals_json_with_facts(model, locals, timing);
+    let model_locals = model_locals_json_with_facts(model, locals, Some(timing));
+    let mut equation_counts: HashMap<Name, usize> = HashMap::new();
+    for block in &model.heterogeneous_models {
+        *equation_counts.entry(block.dimension).or_default() += block
+            .equations
+            .iter()
+            .filter(|eq| !eq.is_local && !eq.static_tag)
+            .count();
+    }
     let heterogeneous_dimensions: Vec<Value> = heterogeneous_dimension_names(model)
         .into_iter()
         .map(|dimension| {
-            let names: Vec<String> = timing
-                .symbols
-                .declarations(model, &["var"])
-                .into_iter()
-                .filter(|decl| timing.symbols.heterogeneity(decl) == Some(dimension))
-                .map(|decl| model.name(decl.name).to_string())
-                .collect();
-            let shocks: Vec<String> = timing
-                .symbols
-                .declarations(model, &["varexo", "varexo_det"])
-                .into_iter()
-                .filter(|decl| timing.symbols.heterogeneity(decl) == Some(dimension))
-                .map(|decl| model.name(decl.name).to_string())
-                .collect();
-            let params: Vec<String> = timing
-                .symbols
-                .declarations(model, &["parameters"])
-                .into_iter()
-                .filter(|decl| timing.symbols.heterogeneity(decl) == Some(dimension))
-                .map(|decl| model.name(decl.name).to_string())
-                .collect();
+            let names = by_dimension.remove(&dimension).unwrap_or_default();
+            let shocks = shocks_by_dimension.remove(&dimension).unwrap_or_default();
+            let params = params_by_dimension.remove(&dimension).unwrap_or_default();
             let mut static_vars = Vec::new();
             let mut predetermined = Vec::new();
             let mut forward_looking = Vec::new();
             let mut mixed = Vec::new();
-            for name in &names {
+            for &name in &names {
                 if crate::engine::control::cancelled() {
                     break;
                 }
-                match timing.all.get(name).map(|info| info.class) {
-                    Some(TimingClass::Mixed) => mixed.push(name.clone()),
-                    Some(TimingClass::ForwardLooking) => forward_looking.push(name.clone()),
-                    Some(TimingClass::Predetermined) => predetermined.push(name.clone()),
-                    _ => static_vars.push(name.clone()),
+                match timing.lookup(name).map(|info| info.class) {
+                    Some(TimingClass::Mixed) => mixed.push(name),
+                    Some(TimingClass::ForwardLooking) => forward_looking.push(name),
+                    Some(TimingClass::Predetermined) => predetermined.push(name),
+                    _ => static_vars.push(name),
                 }
             }
-            let n_equations = model
-                .heterogeneous_models
-                .iter()
-                .filter(|block| block.dimension == dimension)
-                .flat_map(|block| block.equations.iter())
-                .filter(|eq| !eq.is_local && !eq.static_tag)
-                .count();
+            let n_equations = equation_counts.get(&dimension).copied().unwrap_or_default();
             json!({
                 "dimension": model.name(dimension),
                 "n_endogenous": names.len(),
@@ -375,14 +365,14 @@ pub(crate) fn model_info_json_with_locals_and_timing(
             })
         })
         .collect();
-    json!({
+    let mut result = json!({
         "n_endogenous": endogenous.len(),
         "endogenous": endogenous,
         "n_exogenous": exogenous.len(),
         "exogenous": exogenous,
         "n_parameters": parameters.len(),
         "parameters": parameters,
-        "n_equations": count_gap(model).n_equations,
+        "n_equations": aggregate_count(model),
         "static": static_vars,
         "predetermined": predetermined,
         "forward_looking": forward_looking,
@@ -401,14 +391,16 @@ pub(crate) fn model_info_json_with_locals_and_timing(
         "has_steady_state_model_block": summary.has_steady_state_model_block,
         "has_initval_block": summary.has_initval_block,
         "has_shocks_block": summary.has_shocks_block,
-        "heterogeneity_dimensions": heterogeneous_dimensions,
-        "model_locals": model_locals,
-    })
+    });
+    result["heterogeneity_dimensions"] = Value::Array(heterogeneous_dimensions);
+    result["model_locals"] = model_locals;
+    result
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static MODEL_INFO_LOCAL_FACT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCAL_USE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Accepted locals for a model-information response and its source origins.
@@ -424,11 +416,13 @@ pub(crate) fn accepted_model_locals(model: &Model) -> ModelLocals {
 
 /// Parsed model-local declarations and definitions shared by MCP and LSP.
 /// Source origins are attached by the transport that owns the source map.
-fn model_locals_json_with_facts(
+pub(crate) fn model_locals_json_with_facts(
     model: &Model,
     facts: &ModelLocals,
-    timing: &TimingAnalysis,
+    timing: Option<&TimingAnalysis>,
 ) -> Value {
+    // A local-only query needs timing only if an identifier is presented.
+    let fallback = std::cell::LazyCell::new(|| TimingAnalysis::for_model(model));
     let declarations: Vec<Value> = facts
         .declarations
         .iter()
@@ -438,6 +432,16 @@ fn model_locals_json_with_facts(
                 row["tex_name"] = json!(tex_name);
             }
             row
+        })
+        .collect();
+    let local_uses: HashSet<_> = facts
+        .uses
+        .iter()
+        .take_while(|_| !crate::engine::control::cancelled())
+        .map(|usage| {
+            #[cfg(test)]
+            LOCAL_USE_VISITS.update(|n| n + 1);
+            (usage.equation_index, usage.name, usage.span)
         })
         .collect();
     let definitions: Vec<Value> = facts
@@ -451,11 +455,12 @@ fn model_locals_json_with_facts(
                 .exprs
                 .walk_idents(definition.rhs_expr)
                 .map(|reference| {
-                    let is_local = facts.uses.iter().any(|usage| {
-                        usage.equation_index == definition.equation_index
-                            && usage.name == reference.name
-                            && usage.span == reference.span
-                    });
+                    let timing = timing.unwrap_or_else(|| &fallback);
+                    let is_local = local_uses.contains(&(
+                        definition.equation_index,
+                        reference.name,
+                        reference.span,
+                    ));
                     let class = identifier_class(model, reference.name, is_local);
                     let mut ident = json!({
                         "name": model.name(reference.name),
@@ -467,29 +472,29 @@ fn model_locals_json_with_facts(
                         },
                         "class": class.as_str(),
                     });
-                    if class == IdentClass::Endogenous {
-                        let timing_classes = if definition.dimension.is_some() {
-                            &timing.all
-                        } else {
-                            &timing.aggregate
-                        };
-                        if let Some(info) = timing_classes.get(model.name(reference.name)) {
-                            ident["timing_class"] = json!(info.class.label());
-                        }
+                    if class == IdentClass::Endogenous
+                        && let Some(info) =
+                            timing.for_reference(reference.name, definition.dimension)
+                    {
+                        ident["timing_class"] = json!(info.class.label());
                     }
                     ident
                 })
                 .collect();
-            json!({
+            let mut row = json!({
                 "name": model.name(definition.name),
                 "dimension": definition.dimension.map(|dimension| model.name(dimension)),
                 "text": equation.text,
                 "expression": expression_text,
-                "idents": idents,
-            })
+            });
+            row["idents"] = Value::Array(idents);
+            row
         })
         .collect();
-    json!({ "declarations": declarations, "definitions": definitions })
+    let mut locals = json!({});
+    locals["declarations"] = Value::Array(declarations);
+    locals["definitions"] = Value::Array(definitions);
+    locals
 }
 
 const MACRO_INCOMPLETE_MESSAGE: &str = "Macro expansion is incomplete";
@@ -796,4 +801,54 @@ pub(crate) fn heterogeneous_dimension_names(model: &Model) -> Vec<Name> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn local_identifier_classes_keep_their_own_equation_and_dimension() {
+        // Scanning the entire use list for each identifier made Model Info
+        // quadratic. Identical local names in separate trees must stay distinct.
+        for count in [1, 3, 25] {
+            let dims: Vec<_> = (0..count).map(|i| format!("h{i}")).collect();
+            let mut source = format!(
+                "heterogeneity_dimension {}; var y; parameters p; varexo e;\n",
+                dims.join(",")
+            );
+            for d in &dims {
+                source.push_str(&format!("var(heterogeneity={d}) x{d}; parameters(heterogeneity={d}) p{d}; varexo(heterogeneity={d}) e{d};\n"));
+            }
+            source.push_str("model; y=p*y(-1)+e; end;\n");
+            for d in dims.iter().rev() {
+                source.push_str(&format!("model(heterogeneity={d}); #base=p{d}; #scaled=base*x{d}(-1); x{d}=scaled+e{d}; end;\n"));
+            }
+            let model = crate::parse(&source);
+            let facts = accepted_model_locals(&model);
+            LOCAL_USE_VISITS.set(0);
+            let response = model_info_json_with_locals(&model, &facts);
+            let definitions = &response["model_locals"]["definitions"];
+            assert_eq!(response["endogenous"], json!(["y"]));
+            for (i, d) in dims.iter().enumerate() {
+                let row = &response["heterogeneity_dimensions"][i];
+                assert_eq!(row["dimension"], *d);
+                assert_eq!(row["endogenous"], json!([format!("x{d}")]));
+                assert_eq!(row["parameters"], json!([format!("p{d}")]));
+                assert_eq!(row["exogenous"], json!([format!("e{d}")]));
+                assert_eq!(row["n_equations"], 1);
+                let def = &definitions[(count - i) * 2 - 1];
+                assert_eq!(def["dimension"], *d);
+                assert_eq!(def["idents"][0]["class"], "model_local");
+                assert_eq!(def["idents"][1]["class"], "endogenous");
+                assert_eq!(def["idents"][1]["timing"], -1);
+            }
+            assert!(
+                LOCAL_USE_VISITS.get() <= facts.uses.len(),
+                "{} inspections for {} local uses",
+                LOCAL_USE_VISITS.get(),
+                facts.uses.len()
+            );
+        }
+    }
 }

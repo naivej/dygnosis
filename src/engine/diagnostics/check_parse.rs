@@ -2,9 +2,9 @@
 
 use crate::engine::diagnostics::{Diagnostic, Severity, TextEdit};
 use crate::engine::language::intern::Name;
-use crate::engine::language::lexer::{Token, TokenKind, tokenize};
+use crate::engine::language::lexer::{Token, TokenKind};
 use crate::engine::language::model::{Decl, Model, ParseIssueKind, ShocksSemiFamily};
-use crate::engine::language::span::{LineIndex, Span};
+use crate::engine::language::span::{LineIndex, Span, SpanCoverage};
 
 const BLOCK_OPENERS: &[&str] = &[
     "model",
@@ -41,68 +41,9 @@ const DECL_OR_BLOCK: &[&str] = &[
 /// still the command: `steady = 0.9;` is `parser::INITIAL_COMMANDS`.
 const DYNARE_COMMANDS: &[&str] = &["stoch_simul", "simul", "forecast", "identification"];
 
-const TERMINAL_COMMANDS: &[&str] = &[
-    "stoch_simul",
-    "estimation",
-    "simul",
-    "perfect_foresight_solver",
-    "ramsey_policy",
-    "discretionary_policy",
-    "osr",
-    "sensitivity",
-    "dynare_sensitivity",
-    "send_endogenous_variables_to_workspace",
-];
-
-const BUILTINS: &[&str] = &[
-    "exp",
-    "log",
-    "ln",
-    "log2",
-    "log10",
-    "sqrt",
-    "cbrt",
-    "abs",
-    "sign",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "sinh",
-    "cosh",
-    "tanh",
-    "asinh",
-    "acosh",
-    "atanh",
-    "floor",
-    "ceil",
-    "round",
-    "min",
-    "max",
-    "normpdf",
-    "normcdf",
-    "norminv",
-    "logncdf",
-    "erf",
-    "erfc",
-    "inf",
-    "nan",
-    "steady_state",
-    "expectation",
-    "pac_expectation",
-    "var_expectation",
-    "pac_target_nonstationary",
-    "diff",
-    "adl",
-];
-
-const EXPRESSION_OPERATOR_RESERVED: &[&str] = &["var_expectation", "pac_target_nonstationary"];
-
 #[cfg(test)]
 thread_local! {
-    static DIRECTIVE_TOKEN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXECUTION_TOKEN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Declaration keywords and `varobs`. Each has a `<DYNARE_STATEMENT>` rule, so
@@ -119,17 +60,46 @@ const RESERVED_BLOCK_KEYWORDS: &[&str] = &[
     "varobs",
 ];
 
+#[cfg(any(test, feature = "mcp-perf"))]
+thread_local! {
+    pub(crate) static PARSE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn check_parse(model: &Model) -> Vec<Diagnostic> {
+    std::sync::Arc::unwrap_or_clone(
+        model
+            .parse_diagnostics
+            .get_or_compute(|| parse_diagnostics(model)),
+    )
+}
+
+fn parse_diagnostics(model: &Model) -> Vec<Diagnostic> {
+    #[cfg(any(test, feature = "mcp-perf"))]
+    PARSE_CHECKS.with(|count| count.set(count.get() + 1));
     let execution = ExecutionTokens::new(model);
-    let index = LineIndex::new(&model.source);
-    let tokens = tokenize(&model.source);
+    let index = model.line_index();
+    let tokens = model.written_tokens();
     let mut out = Vec::new();
     out.extend(format_recorded_issues(&execution, &index));
     out.extend(invalid_ident_diags(model, &tokens, &index));
     out.extend(reserved_ident_diags(model, &index));
     out.extend(reserved_symbol_use_diags(model));
-    out.extend(merged_equation_diags(&execution, &index, &out));
-    out.extend(merged_assignment_diags(&execution, &index, &out));
+    // A terminating-semicolon refusal already explains a merged row.
+    // The merged-equation suggestions themselves are a different message.
+    let reported = SpanCoverage::new(
+        out.iter()
+            .take_while(|_| !crate::engine::control::cancelled())
+            .filter_map(|d| {
+                #[cfg(test)]
+                crate::engine::language::parser::CHECKED_SEPARATORS.update(|n| n + 1);
+                d.message
+                    .contains("missing its terminating semicolon")
+                    .then_some(d.span)
+            })
+            .collect(),
+    );
+    out.extend(merged_equation_diags(&execution, &index, &reported));
+    out.extend(merged_assignment_diags(&execution, &index, &reported));
     out.extend(unbalanced_paren_diags(&execution));
     out
 }
@@ -251,7 +221,11 @@ fn ident_eq(tok: &Token, src: &str, name: &str) -> bool {
 }
 
 fn ident_in(tok: &Token, src: &str, names: &[&str]) -> bool {
-    tok.kind == TokenKind::Ident && names.iter().any(|n| tok.text(src).eq_ignore_ascii_case(n))
+    if tok.kind != TokenKind::Ident {
+        return false;
+    }
+    let name = tok.text(src);
+    names.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
 fn skip_balanced(tokens: &[Token], mut i: usize, open: TokenKind, close: TokenKind) -> usize {
@@ -274,63 +248,39 @@ fn skip_balanced(tokens: &[Token], mut i: usize, open: TokenKind, close: TokenKi
     i
 }
 
-/// A block opener at `i`: the word heads a statement, and its `;` closes that
-/// statement. A spelling the file declares as a symbol before `i` is a use, not an
-/// opener — their lexer scopes every opener rule to `INITIAL` and reads a declared
-/// name inside a body through the identifier rule, so `var y shocks;` declares two
-/// endogenous and `+ shocks` resolves against the declaration. A word whose `;` is
-/// followed by `end;` is a bare row of the open body, whose block would otherwise be
-/// empty and which 7.1 refuses.
-fn opener_at(
-    tokens: &[Token],
-    src: &str,
-    i: usize,
-    declared: &[(String, u32)],
-) -> Option<(String, Span, usize)> {
-    let tok = tokens.get(i)?;
-    if tok.kind != TokenKind::Ident {
-        return None;
+/// Original-source checks recognize only a statement head. A prior
+/// declaration makes that name an identifier inside a body. In particular,
+/// a bare row just before `end;` must not start an empty block.
+fn complete_block_ranges(tokens: &[Token], src: &str, model: &Model) -> Vec<Span> {
+    let mut first = [u32::MAX; BLOCK_OPENERS.len()];
+    let opener = |name: &str| {
+        BLOCK_OPENERS
+            .iter()
+            .position(|key| key.eq_ignore_ascii_case(name))
+    };
+    for decl in identifier_declarations(model) {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        if let Some(key) = opener(model.name(decl.name)) {
+            first[key] = first[key].min(decl.span.start);
+        }
     }
-    if !at_statement_head(tokens, i) {
-        return None;
-    }
-    let name = tok.text(src);
-    let key = BLOCK_OPENERS
-        .iter()
-        .find(|k| name.eq_ignore_ascii_case(k))?
-        .to_string();
-    if declared
-        .iter()
-        .any(|(spelling, start)| spelling.eq_ignore_ascii_case(&key) && *start < tok.span.start)
-    {
-        return None;
-    }
-    let mut j = i + 1;
-    if tokens.get(j).is_some_and(|t| t.kind == TokenKind::LParen) {
-        j = skip_balanced(tokens, j, TokenKind::LParen, TokenKind::RParen);
-    }
-    let semi = tokens.get(j)?;
-    if semi.kind != TokenKind::Semi {
-        return None;
-    }
-    if ident_eq(&tokens[j + 1], src, "end")
-        && tokens.get(j + 2).is_some_and(|t| t.kind == TokenKind::Semi)
-    {
-        return None;
-    }
-    Some((
-        key,
-        Span {
-            start: tok.span.start,
-            end: semi.span.end,
-        },
-        j,
-    ))
+    crate::engine::language::command_skip::block_ranges(tokens, src, |i, name, semi| {
+        opener(name).is_some_and(|key| first[key] >= tokens[i].span.start)
+            && at_statement_head(tokens, i)
+            && !(tokens
+                .get(semi + 1)
+                .is_some_and(|t| ident_eq(t, src, "end"))
+                && tokens
+                    .get(semi + 2)
+                    .is_some_and(|t| t.kind == TokenKind::Semi))
+    })
 }
 
 /// The token at `i` heads a statement: it is the first token, or the token after a
 /// `;`. Macro directives carry no token of their own once the file is expanded, so
-/// they are stepped over, exactly as `Parser::starts_statement` does.
+/// the written scan steps over them.
 fn at_statement_head(tokens: &[Token], i: usize) -> bool {
     let mut k = i;
     while k > 0 && tokens[k - 1].kind == TokenKind::MacroDir {
@@ -340,61 +290,6 @@ fn at_statement_head(tokens: &[Token], i: usize) -> bool {
         k -= 1;
     }
     k == 0 || tokens.get(k - 1).is_some_and(|t| t.kind == TokenKind::Semi)
-}
-
-/// Every declared symbol with the offset of its declaration, for the as-of test the
-/// opener walk needs.
-fn declared_spellings(model: &Model) -> Vec<(String, u32)> {
-    model
-        .endogenous
-        .iter()
-        .chain(&model.exogenous)
-        .chain(&model.deterministic_exogenous)
-        .chain(&model.parameters)
-        .chain(&model.predetermined)
-        .map(|decl| (model.name(decl.name).to_string(), decl.span.start))
-        .collect()
-}
-
-fn is_end_semi(tokens: &[Token], src: &str, i: usize) -> bool {
-    ident_eq(&tokens[i], src, "end") && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Semi)
-}
-
-fn complete_block_ranges(tokens: &[Token], src: &str, declared: &[(String, u32)]) -> Vec<Span> {
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        if let Some((_, span, semi_i)) = opener_at(tokens, src, i, declared) {
-            let mut j = semi_i + 1;
-            while j < tokens.len() {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                if is_end_semi(tokens, src, j) {
-                    ranges.push(Span {
-                        start: span.start,
-                        end: tokens[j + 1].span.end,
-                    });
-                    break;
-                }
-                if opener_at(tokens, src, j, declared).is_some() {
-                    break;
-                }
-                j += 1;
-            }
-            i = semi_i + 1;
-            continue;
-        }
-        i += 1;
-    }
-    ranges
-}
-
-fn inside_span(offset: u32, ranges: &[Span]) -> bool {
-    ranges.iter().any(|r| offset >= r.start && offset < r.end)
 }
 
 fn last_eq_line(src: &str, index: &LineIndex, from: u32, to: u32) -> Option<u32> {
@@ -424,7 +319,7 @@ fn last_eq_line(src: &str, index: &LineIndex, from: u32, to: u32) -> Option<u32>
             }
         }
         let semi_abs = from + rel as u32;
-        last = Some(index.position(src, semi_abs).line + 1);
+        last = Some(index.line(semi_abs) + 1);
     }
     last
 }
@@ -474,18 +369,20 @@ fn leading_ident(s: &str) -> Option<&str> {
 }
 
 fn format_recorded_issues(execution: &ExecutionTokens<'_>, index: &LineIndex) -> Vec<Diagnostic> {
-    format_issues(execution, index, &execution.model.parse_issues)
+    format_issues(execution, index, &execution.model.parse_issues, None)
 }
 
 pub(crate) fn recorded_refusal(
     model: &Model,
     issue: &crate::engine::language::model::ParseIssue,
+    order: usize,
 ) -> Option<Diagnostic> {
     let execution = ExecutionTokens::new(model);
     format_issues(
         &execution,
-        &LineIndex::new(&model.source),
+        &model.line_index(),
         std::slice::from_ref(issue),
+        Some(order),
     )
     .into_iter()
     .next()
@@ -495,11 +392,12 @@ fn format_issues(
     execution: &ExecutionTokens<'_>,
     index: &LineIndex,
     issues: &[crate::engine::language::model::ParseIssue],
+    single_order: Option<usize>,
 ) -> Vec<Diagnostic> {
     let model = execution.model;
     let src = &model.source;
     let mut out = Vec::new();
-    for issue in issues {
+    for (issue_index, issue) in issues.iter().enumerate() {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
@@ -521,8 +419,8 @@ fn format_issues(
                 ..
             } => {
                 let last = last_eq_line(src, index, issue.span.end, *insert_offset);
-                let start_line = index.position(src, issue.span.start).line + 1;
-                let insert_line = index.position(src, *insert_offset).line + 1;
+                let start_line = index.line(issue.span.start) + 1;
+                let insert_line = index.line(*insert_offset) + 1;
                 let msg = if let (Some(label), Some(last_eq)) = (next_block_label.as_deref(), last)
                 {
                     format!(
@@ -562,53 +460,31 @@ fn format_issues(
                 next_is_assign,
                 next_span,
             } => {
-                if let Some(next_span) = next_span {
-                    out.push(decl_semi_diagnostic(
-                        src,
-                        index,
-                        keyword,
-                        issue.span.start,
-                        issue.span.end,
-                        *next_is_assign,
-                        *next_span,
-                    ));
-                } else {
-                    let lines: Vec<&str> = src.split('\n').collect();
-                    let mut fix_line = lines.len().saturating_sub(1) as u32;
-                    while fix_line > 0 {
-                        if crate::engine::control::cancelled() {
-                            return Default::default();
-                        }
-                        let t = lines[fix_line as usize].trim();
-                        if t.is_empty() || t.starts_with("@#") {
-                            fix_line -= 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    let code = strip_line_comment(lines[fix_line as usize]);
-                    out.push(e001(
-                        issue.span,
-                        format!(
-                            "Declaration '{keyword}' is missing its terminating semicolon. \
-                             Add ';' after the last variable name in this declaration."
-                        ),
-                        Some(TextEdit {
-                            start_line: fix_line,
-                            start_char: code.chars().count() as u32,
-                            end_line: fix_line,
-                            end_char: code.chars().count() as u32,
-                            new_text: ";".to_string(),
-                        }),
-                    ));
-                }
+                // The callback cursor points at the first refused token. Later
+                // post-parse suggestions have no callback and never own an edit.
+                let order = single_order.or_else(|| {
+                    model
+                        .parse_issue_callbacks
+                        .get(issue_index)
+                        .filter(|(recorded, _)| recorded == issue)
+                        .map(|(_, order)| *order)
+                });
+                out.push(decl_semi_diagnostic(
+                    execution,
+                    index,
+                    keyword,
+                    issue.span,
+                    *next_is_assign,
+                    *next_span,
+                    order,
+                ));
             }
             ParseIssueKind::MissingAssignSemi { name } => {
                 let start = index.position(src, issue.span.start);
-                let line = src.split('\n').nth(start.line as usize).unwrap_or("");
+                let line = line_text(src, index, start.line);
                 let code = strip_line_comment(line);
                 let fix_char = code.chars().count() as u32;
-                let complete = complete_equation(&tokens_starting_in(model, issue.span));
+                let complete = complete_equation(&execution.tokens_starting_in(issue.span));
                 let mut message =
                     format!("Parameter assignment '{name}' is missing its terminating semicolon.");
                 if complete {
@@ -651,7 +527,7 @@ fn format_issues(
                 ));
             }
             ParseIssueKind::MissingSurgeryTag { keyword } => {
-                let line = index.position(src, issue.span.start).line + 1;
+                let line = index.line(issue.span.start) + 1;
                 out.push(e001(
                     issue.span,
                     format!(
@@ -662,7 +538,7 @@ fn format_issues(
                 ));
             }
             ParseIssueKind::DoubleQuotedString => {
-                let line = index.position(src, issue.span.start).line + 1;
+                let line = index.line(issue.span.start) + 1;
                 out.push(e001(
                     issue.span,
                     format!(
@@ -674,7 +550,7 @@ fn format_issues(
                 ));
             }
             ParseIssueKind::SurgeryTagUnquoted { keyword } => {
-                let line = index.position(src, issue.span.start).line + 1;
+                let line = index.line(issue.span.start) + 1;
                 out.push(e001(
                     issue.span,
                     format!(
@@ -685,7 +561,7 @@ fn format_issues(
                 ));
             }
             ParseIssueKind::EmptyReplaceBody => {
-                let line = index.position(src, issue.span.start).line + 1;
+                let line = index.line(issue.span.start) + 1;
                 out.push(e001(
                     issue.span,
                     format!(
@@ -779,6 +655,15 @@ fn format_issues(
     out
 }
 
+/// Same delimiters as split('\n'), including a trailing CR on CRLF lines.
+fn line_text<'a>(src: &'a str, index: &LineIndex, line: u32) -> &'a str {
+    let start = index.line_start(line).unwrap_or(src.len());
+    let end = index
+        .line_start(line + 1)
+        .map_or(src.len(), |next| next - 1);
+    src.get(start..end).unwrap_or("")
+}
+
 fn strip_line_comment(line: &str) -> &str {
     if let Some(i) = line.find("//") {
         return line[..i].trim_end();
@@ -789,157 +674,77 @@ fn strip_line_comment(line: &str) -> &str {
     line.trim_end()
 }
 
-fn last_ident_in(text: &str) -> Option<&str> {
-    let mut last = None;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let c = bytes[i];
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                i += 1;
-            }
-            last = Some(&text[start..i]);
-        } else {
-            i += 1;
-        }
-    }
-    last
-}
-
 fn decl_semi_diagnostic(
-    src: &str,
+    execution: &ExecutionTokens<'_>,
     index: &LineIndex,
     kw: &str,
-    kw_start: u32,
-    range_end: u32,
+    span: Span,
     is_assign: bool,
-    next_span: Span,
+    next: Option<Span>,
+    order: Option<usize>,
 ) -> Diagnostic {
-    let next_pos = index.position(src, next_span.start);
-    let next_line_1 = next_pos.line + 1;
-    let lines: Vec<&str> = src.split('\n').collect();
-    let mut insert_line = next_line_1.saturating_sub(1);
-    let mut last_var = String::new();
-    while insert_line > 0 {
-        if crate::engine::control::cancelled() {
-            break;
+    let model = execution.model;
+    let src = &model.source;
+    // Comments and other statements may precede the declaration on any
+    // line. Insert after the last accepted token, never on a guessed line.
+    let edge = order.and_then(|at| {
+        let previous = at.checked_sub(1)?;
+        let tokens = execution.get(&(previous..(at + 1).min(model.expanded_tokens.len())))?;
+        let last = &tokens[0];
+        if last.span.start < span.end
+            || !matches!(
+                last.kind,
+                TokenKind::Ident | TokenKind::Latex | TokenKind::RParen
+            )
+            || !proved_separator_edge(src, tokens, 0, last.span.end)
+        {
+            return None;
         }
-        let idx = (insert_line - 1) as usize;
-        if idx >= lines.len() {
-            break;
-        }
-        let line_text = lines[idx].trim();
-        if line_text.starts_with("@#") {
-            insert_line -= 1;
-            continue;
-        }
-        if line_text.is_empty() {
-            insert_line -= 1;
-            continue;
-        }
-        let no_comment = strip_line_comment(line_text).trim();
-        if no_comment.is_empty() {
-            insert_line -= 1;
-            continue;
-        }
-        if let Some(id) = last_ident_in(no_comment) {
-            last_var = id.to_string();
-        }
-        break;
-    }
+        Some((last, index.position(src, last.span.end)))
+    });
+    let fix = edge.map(|(_, position)| TextEdit {
+        start_line: position.line,
+        start_char: position.character,
+        end_line: position.line,
+        end_char: position.character,
+        new_text: ";".to_owned(),
+    });
+    let Some(next) = next else {
+        return e001(
+            span,
+            format!(
+                "Declaration '{kw}' is missing its terminating semicolon. Add ';' after the last variable name in this declaration."
+            ),
+            fix,
+        );
+    };
     let next_label = if is_assign {
         "assignment".to_string()
     } else {
         format!(
             "'{}' declaration",
-            src[next_span.start as usize..next_span.end as usize].trim()
+            src[next.start as usize..next.end as usize].trim()
         )
     };
     let mut msg = format!(
-        "Declaration '{kw}' appears to be missing its terminating semicolon \
-         (the next {next_label} starts before a ';' is found). "
+        "Declaration '{kw}' appears to be missing its terminating semicolon (the next {next_label} starts before a ';' is found). "
     );
-    if last_var.is_empty() {
+    if let Some((last, position)) = edge
+        && last.kind == TokenKind::Ident
+        && position.line < index.line(next.start)
+    {
+        msg.push_str(&format!(
+            "Fix: add ';' at the end of line {} (after '{}').",
+            position.line + 1,
+            last.text(src)
+        ));
+    } else {
         msg.push_str(&format!(
             "Add ';' after the last variable name in this {kw} declaration."
         ));
-    } else {
-        msg.push_str(&format!(
-            "Fix: add ';' at the end of line {insert_line} (after '{last_var}')."
-        ));
     }
-    let mut fix_line_0 = insert_line.saturating_sub(1);
-    if fix_line_0 >= lines.len() as u32 {
-        fix_line_0 = lines.len().saturating_sub(1) as u32;
-    }
-    let fix_line_text = lines.get(fix_line_0 as usize).copied().unwrap_or("");
-    let fix = if next_pos.line == fix_line_0 {
-        let mut start_char = next_pos.character as i32;
-        if is_assign {
-            // Same-line assignment: only auto-fix when a prior decl name exists.
-            start_char = -1;
-        }
-        if start_char >= 0 {
-            let mut sc = start_char as usize;
-            let bytes = fix_line_text.as_bytes();
-            while sc > 0 && matches!(bytes.get(sc - 1), Some(b' ' | b'\t')) {
-                if crate::engine::control::cancelled() {
-                    break;
-                }
-                sc -= 1;
-            }
-            Some(TextEdit {
-                start_line: fix_line_0,
-                start_char: sc as u32,
-                end_line: fix_line_0,
-                end_char: sc as u32,
-                new_text: ";".to_string(),
-            })
-        } else {
-            None
-        }
-    } else {
-        let code = strip_line_comment(fix_line_text);
-        let sc = code.chars().count() as u32;
-        Some(TextEdit {
-            start_line: fix_line_0,
-            start_char: sc,
-            end_line: fix_line_0,
-            end_char: sc,
-            new_text: ";".to_string(),
-        })
-    };
-    e001(
-        Span {
-            start: kw_start,
-            end: range_end,
-        },
-        msg,
-        fix,
-    )
+    e001(span, msg, fix)
 }
-
-fn trailing_code_line(tokens: &[Token], src: &str, index: &LineIndex) -> Option<u32> {
-    for tok in tokens {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        if ident_in(tok, src, TERMINAL_COMMANDS) {
-            return Some(index.position(src, tok.span.start).line);
-        }
-    }
-    None
-}
-
 fn looks_like_matlab(rhs: &str) -> bool {
     rhs.contains('\'')
         || rhs.contains('"')
@@ -953,27 +758,27 @@ fn looks_like_matlab(rhs: &str) -> bool {
 }
 
 fn invalid_ident_diags(model: &Model, tokens: &[Token], index: &LineIndex) -> Vec<Diagnostic> {
-    let _ = index;
     let src = &model.source;
     let mut out = Vec::new();
     // Decl-overlap refuses to guess: emit E001 only when a run overlaps an
     // active Decl. Incomplete expansion must not hide those decidable errors.
-    let inactive = model.inactive_macro_spans();
-    let active_decls = active_decl_spans(model);
-    let declared = declared_spellings(model);
-    let mut blocks = complete_block_ranges(tokens, src, &declared);
+    let inactive = SpanCoverage::new(model.inactive_macro_spans().to_vec());
+    let active_decls = std::cell::LazyCell::new(|| SpanCoverage::new(active_decl_spans(model)));
+    let overlaps_decl = |span| active_decls.overlaps(span);
+    let mut blocks = complete_block_ranges(tokens, src, model);
     // Statements the parser read claim their own spans: a `keyword=[…]` option
     // value inside one is not a declaration.
     blocks.extend(model.statement_spans());
+    let blocks = SpanCoverage::new(blocks);
     let mut i = 0;
     while i < tokens.len() {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
         let tok = &tokens[i];
-        if inside_span(tok.span.start, &blocks)
-            || inside_span(tok.span.start, inactive)
-            || !ident_in(tok, src, DECL_KEYWORDS)
+        if !ident_in(tok, src, DECL_KEYWORDS)
+            || blocks.contains(tok.span.start)
+            || inactive.contains(tok.span.start)
         {
             i += 1;
             continue;
@@ -1015,7 +820,7 @@ fn invalid_ident_diags(model: &Model, tokens: &[Token], index: &LineIndex) -> Ve
             }
             if tokens[t].kind == TokenKind::Latex
                 || tokens[t].kind == TokenKind::MacroDir
-                || inside_span(tokens[t].span.start, inactive)
+                || inactive.contains(tokens[t].span.start)
             {
                 t += 1;
                 continue;
@@ -1025,7 +830,7 @@ fn invalid_ident_diags(model: &Model, tokens: &[Token], index: &LineIndex) -> Ve
                 continue;
             }
             if tokens[t].kind == TokenKind::Comma {
-                flush_invalid_runs(src, tokens, &kept, &active_decls, &mut out);
+                flush_invalid_runs(src, tokens, &kept, &overlaps_decl, &mut out);
                 kept.clear();
                 t += 1;
                 continue;
@@ -1033,14 +838,23 @@ fn invalid_ident_diags(model: &Model, tokens: &[Token], index: &LineIndex) -> Ve
             kept.push(t);
             t += 1;
         }
-        flush_invalid_runs(src, tokens, &kept, &active_decls, &mut out);
+        flush_invalid_runs(src, tokens, &kept, &overlaps_decl, &mut out);
         i = k + 1;
     }
-    push_unrecognized_file_gaps(src, tokens, &excluded_character_spans(model), &mut out);
+    // The existing UTF-16 index saw every continuation byte. Only a
+    // discarded non-ASCII scalar can trigger the file gap diagnostic.
+    if index.has_non_ascii() {
+        push_unrecognized_file_gaps(
+            src,
+            tokens,
+            SpanCoverage::new(excluded_character_spans(model)),
+            &mut out,
+        );
+    }
     out
 }
 
-fn active_decl_spans(model: &Model) -> Vec<Span> {
+fn identifier_declarations(model: &Model) -> impl Iterator<Item = &Decl> {
     model
         .endogenous
         .iter()
@@ -1048,7 +862,16 @@ fn active_decl_spans(model: &Model) -> Vec<Span> {
         .chain(&model.deterministic_exogenous)
         .chain(&model.parameters)
         .chain(&model.predetermined)
-        .map(|decl| decl.span)
+}
+
+fn active_decl_spans(model: &Model) -> Vec<Span> {
+    identifier_declarations(model)
+        .take_while(|_| !crate::engine::control::cancelled())
+        .map(|decl| {
+            #[cfg(test)]
+            DECLARATION_SPANS.update(|n| n + 1);
+            decl.span
+        })
         .collect()
 }
 
@@ -1109,6 +932,12 @@ fn declared_statement_head(
         .is_some_and(|kind| !matches!(kind, "mod_file_local" | "external_function"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static DECLARATION_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILE_GAP_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Non-ASCII characters the lexer skips. Dynare's `<*>.` rule refuses them
 /// with `character unrecognized by lexer` in active Dynare syntax, including
 /// declarations, equations, and shock lines. Comments, quoted text, `$…$`
@@ -1117,27 +946,25 @@ fn declared_statement_head(
 fn push_unrecognized_file_gaps(
     src: &str,
     tokens: &[Token],
-    excluded: &[Span],
+    excluded: SpanCoverage,
     out: &mut Vec<Diagnostic>,
 ) {
-    let verbatim = verbatim_body_spans(src, tokens);
+    #[cfg(test)]
+    FILE_GAP_CHECKS.update(|n| n + 1);
+    let verbatim = SpanCoverage::new(verbatim_body_spans(src, tokens));
     let mut prev = 0u32;
     for tok in tokens {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
-        if !span_contains(prev, &verbatim) {
-            push_unrecognized_gap(src, prev, tok.span.start, excluded, out);
+        if !verbatim.contains(prev) {
+            push_unrecognized_gap(src, prev, tok.span.start, &excluded, out);
         }
         prev = tok.span.end;
     }
-    if !span_contains(prev, &verbatim) {
-        push_unrecognized_gap(src, prev, src.len() as u32, excluded, out);
+    if !verbatim.contains(prev) {
+        push_unrecognized_gap(src, prev, src.len() as u32, &excluded, out);
     }
-}
-
-fn span_contains(pos: u32, spans: &[Span]) -> bool {
-    spans.iter().any(|span| pos >= span.start && pos < span.end)
 }
 
 fn verbatim_body_spans(src: &str, tokens: &[Token]) -> Vec<Span> {
@@ -1189,7 +1016,7 @@ fn push_unrecognized_gap(
     src: &str,
     from: u32,
     to: u32,
-    excluded: &[Span],
+    excluded: &SpanCoverage,
     out: &mut Vec<Diagnostic>,
 ) {
     let end = to as usize;
@@ -1226,7 +1053,7 @@ fn push_unrecognized_gap(
         if i + len > end {
             break;
         }
-        if ch.is_ascii() || span_contains(i as u32, excluded) {
+        if ch.is_ascii() || excluded.contains(i as u32) {
             i += len;
             continue;
         }
@@ -1240,7 +1067,7 @@ fn push_unrecognized_gap(
                 break;
             };
             let n = c.len_utf8();
-            if i + n > end || c.is_ascii() || span_contains(i as u32, excluded) {
+            if i + n > end || c.is_ascii() || excluded.contains(i as u32) {
                 break;
             }
             i += n;
@@ -1268,35 +1095,33 @@ fn flush_invalid_runs(
     src: &str,
     tokens: &[Token],
     kept: &[usize],
-    active_decls: &[Span],
+    overlaps_decl: &impl Fn(Span) -> bool,
     out: &mut Vec<Diagnostic>,
 ) {
     if kept.is_empty() {
         return;
     }
-    let mut run: Vec<usize> = vec![kept[0]];
-    for &i in &kept[1..] {
+    let mut start = 0;
+    for i in 1..kept.len() {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return;
         }
-        let prev = &tokens[*run.last().unwrap()];
-        let cur = &tokens[i];
+        let prev = &tokens[kept[i - 1]];
+        let cur = &tokens[kept[i]];
         let between = &src[prev.span.end as usize..cur.span.start as usize];
         if between.chars().any(char::is_whitespace) {
-            push_invalid_run(src, tokens, &run, active_decls, out);
-            run = vec![i];
-        } else {
-            run.push(i);
+            push_invalid_run(src, tokens, &kept[start..i], overlaps_decl, out);
+            start = i;
         }
     }
-    push_invalid_run(src, tokens, &run, active_decls, out);
+    push_invalid_run(src, tokens, &kept[start..], overlaps_decl, out);
 }
 
 fn push_invalid_run(
     src: &str,
     tokens: &[Token],
     run: &[usize],
-    active_decls: &[Span],
+    overlaps_decl: &impl Fn(Span) -> bool,
     out: &mut Vec<Diagnostic>,
 ) {
     if run.is_empty() {
@@ -1305,22 +1130,15 @@ fn push_invalid_run(
     let start = tokens[run[0]].span.start;
     let end = tokens[*run.last().unwrap()].span.end;
     let token = &src[start as usize..end as usize];
-    if token.contains("@{") {
+    if is_dynare_ident(token) || token.contains("@{") {
         return;
     }
     if !token.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
         return;
     }
-    if is_dynare_ident(token) {
-        return;
-    }
     // Ident-like runs must cover an active Decl. A discarded `@#for` body or
     // similar leftover with no Decl stays quiet. A lone string/junk token in an
     // active list has no Decl and still refuses.
-    let run_span = Span { start, end };
-    let overlaps_decl = active_decls
-        .iter()
-        .any(|decl| spans_overlap(run_span, *decl));
     let ident_like = run.iter().any(|&i| {
         matches!(
             tokens[i].kind,
@@ -1334,7 +1152,7 @@ fn push_invalid_run(
                 | TokenKind::Caret
         )
     });
-    if ident_like && !overlaps_decl {
+    if ident_like && !overlaps_decl(Span { start, end }) {
         return;
     }
     out.push(e001(
@@ -1348,20 +1166,20 @@ fn push_invalid_run(
     ));
 }
 
-fn spans_overlap(a: Span, b: Span) -> bool {
-    a.start < b.end && b.start < a.end
-}
-
 pub(crate) fn reserved_reason(name: &str) -> Option<&'static str> {
-    let lowered = name.to_ascii_lowercase();
-    if BUILTINS.iter().any(|b| *b == lowered) {
+    // Declarations and Rename also reserve the constants and the two
+    // special expression forms that have their own parser productions.
+    if crate::engine::language::parser::is_builtin_function(name)
+        || ["inf", "nan", "steady_state", "expectation"]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+    {
         return Some("Dynare built-in function or operator");
     }
-    if EXPRESSION_OPERATOR_RESERVED.iter().any(|b| *b == lowered) {
-        return Some("Dynare reserved model-expression operator");
-    }
-    if DYNARE_COMMANDS.iter().any(|b| *b == lowered)
-        || RESERVED_BLOCK_KEYWORDS.iter().any(|b| *b == lowered)
+    if DYNARE_COMMANDS
+        .iter()
+        .chain(RESERVED_BLOCK_KEYWORDS)
+        .any(|key| name.eq_ignore_ascii_case(key))
     {
         return Some("Dynare command or block keyword");
     }
@@ -1372,19 +1190,14 @@ fn reserved_ident_diags(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
     let src = &model.source;
     let mut seen = Vec::new();
     let mut out = Vec::new();
-    let decls: Vec<&Decl> = model
-        .endogenous
-        .iter()
-        .chain(&model.exogenous)
-        .chain(&model.deterministic_exogenous)
-        .chain(&model.parameters)
-        .chain(&model.predetermined)
-        .collect();
-    for decl in decls {
+    for decl in identifier_declarations(model) {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
         let name = model.name(decl.name);
+        let Some(reason) = reserved_reason(name) else {
+            continue;
+        };
         // A block opener whose lexer rule is `<INITIAL>` only is a legal
         // declaration name: a declaration list reads it as an identifier, and
         // 7.1 accepts `var y shocks;`. `epilogue` and `init2shocks` also have a
@@ -1396,15 +1209,12 @@ fn reserved_ident_diags(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
         {
             continue;
         }
-        let Some(reason) = reserved_reason(name) else {
-            continue;
-        };
         let key = name.to_ascii_lowercase();
         if seen.iter().any(|s: &String| s == &key) {
             continue;
         }
         let pos = index.position(src, decl.span.start);
-        let line = src.split('\n').nth(pos.line as usize).unwrap_or("");
+        let line = line_text(src, index, pos.line);
         let leading = line.len() - line.trim_start().len();
         if pos.character == leading as u32 {
             continue;
@@ -1431,7 +1241,13 @@ fn reserved_ident_diags(model: &Model, index: &LineIndex) -> Vec<Diagnostic> {
 /// directive around the slice is not proof, so the scan does not guess.
 struct ExecutionTokens<'a> {
     model: &'a Model,
-    directive_depths: std::cell::OnceCell<Option<Vec<(usize, i32)>>>,
+    index: std::cell::OnceCell<Option<ExecutionIndex>>,
+}
+
+struct ExecutionIndex {
+    directive_depths: Vec<(usize, i32)>,
+    /// Starts of new ordered runs after macro copies or an interior EOF.
+    rewinds: Vec<usize>,
 }
 
 /// Resolved `@#if` and `@#for` directives leave the expanded stream. A retained
@@ -1440,19 +1256,27 @@ impl<'a> ExecutionTokens<'a> {
     fn new(model: &'a Model) -> Self {
         Self {
             model,
-            directive_depths: std::cell::OnceCell::new(),
+            index: std::cell::OnceCell::new(),
         }
     }
 
-    fn collect_directive_depths(&self) -> Option<Vec<(usize, i32)>> {
+    fn collect_index(&self) -> Option<ExecutionIndex> {
+        let mut rewinds = Vec::new();
+        let mut previous: Option<&Token> = None;
         let mut depth = 0i32;
         let mut directive_depths = Vec::new();
         for (index, token) in self.model.expanded_tokens.iter().enumerate() {
             #[cfg(test)]
-            DIRECTIVE_TOKEN_VISITS.with(|visits| visits.set(visits.get() + 1));
+            EXECUTION_TOKEN_VISITS.with(|visits| visits.set(visits.get() + 1));
             if crate::engine::control::cancelled() {
                 return None;
             }
+            if previous
+                .is_some_and(|old| old.kind == TokenKind::Eof || old.span.start > token.span.start)
+            {
+                rewinds.push(index);
+            }
+            previous = Some(token);
             if token.kind != TokenKind::MacroDir {
                 continue;
             }
@@ -1462,7 +1286,55 @@ impl<'a> ExecutionTokens<'a> {
                 depth = next;
             }
         }
-        Some(directive_depths)
+        Some(ExecutionIndex {
+            directive_depths,
+            rewinds,
+        })
+    }
+
+    fn index(&self) -> Option<&ExecutionIndex> {
+        self.index.get_or_init(|| self.collect_index()).as_ref()
+    }
+
+    /// A missing-assignment issue uses every expanded token whose start
+    /// falls inside its written span. A loop can visit that span multiple
+    /// times. Keep the original execution order and borrow a lone match.
+    fn tokens_starting_in(&self, span: Span) -> std::borrow::Cow<'a, [Token]> {
+        use std::borrow::Cow;
+        let mut result: Cow<'a, [Token]> = Cow::Borrowed(&[]);
+        if span.is_empty() {
+            return result;
+        }
+        let Some(index) = self.index() else {
+            return result;
+        };
+        let tokens = self.model.expanded_tokens.as_slice();
+        let mut start = 0;
+        for end in index
+            .rewinds
+            .iter()
+            .copied()
+            .chain(std::iter::once(tokens.len()))
+        {
+            if crate::engine::control::cancelled() {
+                return Cow::Borrowed(&[]);
+            }
+            let mut run = &tokens[start..end];
+            start = end;
+            if run.last().is_some_and(|token| token.kind == TokenKind::Eof) {
+                run = &run[..run.len() - 1];
+            }
+            let left = run.partition_point(|token| token.span.start < span.start);
+            let right = run.partition_point(|token| token.span.start < span.end);
+            if left < right {
+                if result.is_empty() {
+                    result = Cow::Borrowed(&run[left..right]);
+                } else {
+                    result.to_mut().extend_from_slice(&run[left..right]);
+                }
+            }
+        }
+        result
     }
 
     fn get(&self, range: &std::ops::Range<usize>) -> Option<&'a [Token]> {
@@ -1476,10 +1348,7 @@ impl<'a> ExecutionTokens<'a> {
         {
             return None;
         }
-        let depths = self
-            .directive_depths
-            .get_or_init(|| self.collect_directive_depths())
-            .as_deref()?;
+        let depths = &self.index()?.directive_depths;
         let preceding = depths.partition_point(|(index, _)| *index < range.start);
         let enclosed = preceding
             .checked_sub(1)
@@ -1832,19 +1701,6 @@ fn complete_equation(tokens: &[Token]) -> bool {
     walk.parse_bp(0) && walk.i == tokens.len()
 }
 
-fn tokens_starting_in(model: &Model, span: Span) -> Vec<Token> {
-    model
-        .expanded_tokens
-        .iter()
-        .filter(|token| {
-            token.kind != TokenKind::Eof
-                && token.span.start >= span.start
-                && token.span.start < span.end
-        })
-        .cloned()
-        .collect()
-}
-
 /// Semicolon for a merged equation, at a proved active-token boundary that
 /// also ends a complete equation.
 ///
@@ -1867,7 +1723,7 @@ fn equation_separator_edit(
         return None;
     }
     let split_pos = index.position(src, ident.span.start);
-    let line = src.split('\n').nth(split_pos.line as usize).unwrap_or("");
+    let line = line_text(src, index, split_pos.line);
     let prefix = {
         let mut end = 0;
         for (n, c) in line.chars().enumerate() {
@@ -1881,7 +1737,7 @@ fn equation_separator_edit(
         }
         &line[..end]
     };
-    let eq_start_line = index.position(src, eq_span.start).line;
+    let eq_start_line = index.line(eq_span.start);
     if !(split_pos.line > eq_start_line && prefix.trim().is_empty()) {
         return Some(TextEdit {
             start_line: split_pos.line,
@@ -1910,7 +1766,7 @@ fn equation_separator_edit(
 fn merged_equation_diags(
     execution: &ExecutionTokens<'_>,
     index: &LineIndex,
-    already: &[Diagnostic],
+    reported: &SpanCoverage,
 ) -> Vec<Diagnostic> {
     let model = execution.model;
     let src = &model.source;
@@ -1922,11 +1778,7 @@ fn merged_equation_diags(
         if eq.text.trim_start().starts_with('#') {
             continue;
         }
-        if already.iter().any(|d| {
-            d.message.contains("missing its terminating semicolon")
-                && d.span.start <= eq.span.end
-                && eq.span.start <= d.span.end
-        }) {
+        if reported.touches(eq.span) {
             continue;
         }
         let Some(toks) = execution.get(&eq.active_tokens) else {
@@ -1979,34 +1831,54 @@ fn merged_equation_diags(
 fn merged_assignment_diags(
     execution: &ExecutionTokens<'_>,
     index: &LineIndex,
-    already: &[Diagnostic],
+    reported: &SpanCoverage,
 ) -> Vec<Diagnostic> {
     let model = execution.model;
     let src = &model.source;
-    let trailing = trailing_code_line(&model.expanded_tokens, src, index);
-    let cmd_spans =
-        crate::engine::language::command_skip::command_stmt_spans(&model.expanded_tokens, src);
+    let current = std::cell::OnceCell::new();
+    let boundaries = || {
+        model
+            .history
+            .assignment_context
+            .as_ref()
+            .unwrap_or_else(|| {
+                current.get_or_init(|| {
+                    crate::engine::language::command_skip::AssignmentContext::new(
+                        &model.expanded_tokens,
+                        src,
+                    )
+                })
+            })
+    };
     let mut out = Vec::new();
 
-    let skip_span = |span: Span| {
-        already.iter().any(|d| {
-            d.message.contains("missing its terminating semicolon")
-                && d.span.start <= span.end
-                && span.start <= d.span.end
-        }) || cmd_spans
-            .iter()
-            .any(|r| span.start >= r.start && span.end <= r.end)
-    };
-
     let mut consider = |span: Span, active: std::ops::Range<usize>, name: &str, context: &str| {
-        if skip_span(span) {
+        // A merged assignment needs two identifier/equals pairs. Ordinary
+        // literal assignments cannot have them, and they need no raw text.
+        if active.len() < 4 {
             return;
         }
         let Some(toks) = execution.get(&active) else {
             return;
         };
+        let Some(second) = toks
+            .windows(2)
+            .enumerate()
+            .take_while(|_| !crate::engine::control::cancelled())
+            .filter(|(_, pair)| pair[0].kind == TokenKind::Ident && pair[1].kind == TokenKind::Eq)
+            .nth(1)
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+        if reported.touches(span) || boundaries().commands.covers(span) {
+            return;
+        }
         if context == "top-level" {
-            if trailing.is_some_and(|t| index.position(src, span.start).line > t) {
+            if boundaries()
+                .terminal
+                .is_some_and(|offset| index.line(span.start) > index.line(offset))
+            {
                 return;
             }
             let joined = toks
@@ -2018,21 +1890,6 @@ fn merged_assignment_diags(
                 return;
             }
         }
-        let mut lhs_hits: Vec<usize> = Vec::new();
-        for (i, tok) in toks.iter().enumerate() {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            if tok.kind == TokenKind::Ident
-                && toks.get(i + 1).is_some_and(|n| n.kind == TokenKind::Eq)
-            {
-                lhs_hits.push(i);
-            }
-        }
-        if lhs_hits.len() < 2 {
-            return;
-        }
-        let second = lhs_hits[1];
         let second_name = toks[second].text(src);
         let proved = proved_separator_edge(src, toks, second, toks[second].span.start)
             && complete_equation(&toks[..second]);
@@ -2187,6 +2044,279 @@ fn unbalanced_paren_diags(execution: &ExecutionTokens<'_>) -> Vec<Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::language::lexer::tokenize;
+
+    #[test]
+    fn bad_names_need_at_most_one_index_of_active_declarations() {
+        // Clean declarations need no overlap table. Each invalid spelling
+        // used to walk the declarations again, even past a dormant branch.
+        for count in [1, 17, 131] {
+            for bad in [true, false] {
+                let sep = if bad { "-" } else { "_" };
+                let entries = (0..count)
+                    .map(|n| format!("price{sep}{n}"))
+                    .collect::<Vec<_>>();
+                let src = format!(
+                    "parameters init\n@#if 0\nunsafe-name\n@#endif\n{};",
+                    entries.join(" ")
+                );
+                let model = crate::parse(&src);
+                DECLARATION_SPANS.set(0);
+                let hits: Vec<_> = check_parse(&model)
+                    .into_iter()
+                    .filter(|d| d.message.contains("Invalid Dynare identifier"))
+                    .map(|d| &src[d.span.start as usize..d.span.end as usize])
+                    .collect();
+                if bad {
+                    assert_eq!(hits, entries, "{src}");
+                    assert!(
+                        DECLARATION_SPANS.get() <= model.parameters.len(),
+                        "{} declarations read for {} candidates",
+                        DECLARATION_SPANS.get(),
+                        count
+                    );
+                } else {
+                    assert!(hits.is_empty(), "{src}: {hits:?}");
+                    assert_eq!(DECLARATION_SPANS.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_gap_checks_follow_the_current_written_bytes_even_after_equal_width_edits() {
+        // An ASCII document needs no walk for discarded Unicode scalars. A
+        // same-size edit can still introduce one at the very end of a line.
+        for prefix in ["", "// first\n", "// second\r\n", "// third\r"] {
+            for suffix in ["π", "界", "🚀", "αβ🚀"] {
+                let spaces = " ".repeat(suffix.len());
+                let text = format!("{prefix}var y; model; y = 1{spaces}; end;");
+                let model = crate::parse(&text);
+                FILE_GAP_CHECKS.set(0);
+                assert!(check_parse(&model).is_empty());
+                assert_eq!(FILE_GAP_CHECKS.get(), 0, "{text:?}");
+                let mut edited = model.clone();
+                edited.source = model
+                    .source
+                    .replace(&format!("1{spaces}"), &format!("1{suffix}"));
+                let rows = check_parse(&edited);
+                let at = edited.source.find(suffix).unwrap();
+                assert!(
+                    rows.iter().any(|r| r.code == "E001"
+                        && r.message.contains("character unrecognized")
+                        && r.span == Span::new(at, at + suffix.len())),
+                    "{rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_diagnostics_lex_the_written_input_once_and_reject_stale_text() {
+        use crate::engine::language::lexer::TOKENIZED_BYTES;
+        // Parse, shape and calibration used to tokenize the entire file again
+        // for each check. Reuse must still require exact original bytes.
+        for prefix in ["", "// λ\n", "@#define a=1\n", "@#if 0\ny = 0;\n@#endif\n"] {
+            let source =
+                format!("{prefix}parameters p; p=.9; var y; model; y=p*y(-1); end; stoch_simul;");
+            let model = crate::parse(&source);
+            TOKENIZED_BYTES.set(0);
+            let rows = crate::analyze(&model);
+            assert!(
+                rows.iter().any(|row| row.code == "W120"),
+                "{source}: {rows:?}"
+            );
+            assert!(
+                TOKENIZED_BYTES.get() < 2 * source.len(),
+                "{} bytes lexed for {} source bytes",
+                TOKENIZED_BYTES.get(),
+                source.len()
+            );
+            let mut edited = model.clone();
+            edited.source = source.replace("stoch_simul", "estimation ");
+            let hits = crate::check_w120(&edited);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                &edited.source[hits[0].span.start as usize..hits[0].span.end as usize],
+                "estimation"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_diagnostic_headers_keep_written_declaration_scope() {
+        // A written opener that names a declared variable, or sits
+        // immediately before end, must leave the original block active.
+        use crate::engine::control;
+        for depth in [1, 7, 127] {
+            for inner in [
+                "shocks; y=0;",
+                "sHoCks(flag); y=1;",
+                "var y;",
+                "initval;",
+                "y = model; z=2;",
+            ] {
+                let source = format!(
+                    "var shocks;\n{}model; {inner} end;",
+                    "model(;".repeat(depth)
+                );
+                let tokens = tokenize(&source);
+                let model = crate::parse("var shocks;");
+                let scan = || complete_block_ranges(&tokens, &source, &model);
+                let spans = control::within_checks(4 * tokens.len() + 2, scan)
+                    .expect("rescanned an unfinished header");
+                assert_eq!(
+                    spans,
+                    [Span::new(source.find("model;").unwrap(), source.len())],
+                    "{source}"
+                );
+                assert!(
+                    control::within_checks(3, scan).is_err(),
+                    "ignores cancellation"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_options_and_merged_assignments_share_the_parsed_ranges() {
+        // Parser typo checks and missing semicolons used to find blocks
+        // separately. Only a possible missing separator needs command
+        // coverage. Parser recovery and Check must use it at most once.
+        use crate::engine::language::{command_skip::COMMAND_SCANS, parser::BLOCK_SCANS};
+        for count in [1, 5, 64] {
+            for separator in [";", "", "\n", "\r\n"] {
+                let commands = "stoch_simul(order=1, irf=2);\n".repeat(count);
+                let source = format!(
+                    "var y; parameters p q;\np=.5{separator} q=.2;\nmodel; y=p+q; end;\n{commands}"
+                );
+                let mut ws = crate::Workspace::new();
+                ws.update_document("root.mod", &source);
+                BLOCK_SCANS.set(0);
+                COMMAND_SCANS.set(0);
+                let model = ws.get_model("root.mod").unwrap();
+                let checked = check_parse(model);
+                let errors: Vec<_> = checked.iter().filter(|row| row.code == "E001").collect();
+                assert_eq!(
+                    errors.len(),
+                    usize::from(separator != ";"),
+                    "{source:?} {errors:?}"
+                );
+                if let Some(error) = errors.first()
+                    && separator.is_empty()
+                {
+                    assert!(error.message.contains("multiple assignments"), "{error:?}");
+                    assert!(error.fix.is_some(), "{error:?}");
+                }
+                assert_eq!(
+                    (BLOCK_SCANS.get(), COMMAND_SCANS.get()),
+                    (
+                        usize::from(separator.ends_with('\n')),
+                        usize::from(separator != ";")
+                    ),
+                    "{source}"
+                );
+                // Editable clones no longer have immutable parse history.
+                assert_eq!(check_parse(&model.clone()), checked);
+            }
+        }
+    }
+
+    #[test]
+    fn written_fix_selection_preserves_copies_at_rewound_offsets() {
+        // Replacing a filter with one contiguous slice loses iterations,
+        // especially when an editable parse has reordered tokens or EOFs.
+        for copies in [1, 2, 13] {
+            let text = format!("parameters p;\n@#for j in 1:{copies}\np=@{{j}};\n@#endfor\n");
+            let mut model = crate::parse(&text);
+            let mut edges: Vec<_> = model
+                .expanded_tokens
+                .iter()
+                .flat_map(|token| [token.span.start, token.span.end])
+                .collect();
+            edges.sort_unstable();
+            edges.dedup();
+            for shuffle in [false, true] {
+                if shuffle {
+                    model.expanded_tokens.reverse();
+                }
+                let execution = ExecutionTokens::new(&model);
+                let key = |token: &Token| (token.kind, token.span, token.text(&text).to_owned());
+                for &start in &edges {
+                    for &end in &edges {
+                        let projected = execution.tokens_starting_in(Span { start, end });
+                        let expected: Vec<_> = model
+                            .expanded_tokens
+                            .iter()
+                            .filter(|t| {
+                                t.kind != TokenKind::Eof && (start..end).contains(&t.span.start)
+                            })
+                            .map(key)
+                            .collect();
+                        assert_eq!(
+                            projected.iter().map(key).collect::<Vec<_>>(),
+                            expected,
+                            "{copies} {shuffle} {start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixes_for_many_missing_separators_visit_the_execution_stream_once() {
+        // Rewalking all tokens for each E001 edit made recovery quadratic.
+        // A line comment, Unicode and a CR must not move the insertion.
+        for newline in ["\n", "\r\n", "\r"] {
+            for count in [1, 9, 64] {
+                let names = (0..count)
+                    .map(|n| format!("p{n} q{n} "))
+                    .collect::<String>();
+                let pairs = (0..count)
+                    .map(|n| format!("p{n}=.5  % π{newline}q{n}=1;{newline}"))
+                    .collect::<String>();
+                let source = format!("parameters {names};{newline}{pairs}");
+                use crate::engine::language::parser::CHECKED_SEPARATORS;
+                CHECKED_SEPARATORS.set(0);
+                let model = crate::parse(&source);
+                EXECUTION_TOKEN_VISITS.set(0);
+                let checked = check_parse(&model);
+                assert_eq!(checked.len(), count, "{newline:?} {checked:?}");
+                for (n, issue) in checked.iter().enumerate() {
+                    let line = (2 * n + 1) as u32;
+                    let column = format!("p{n}=.5").len() as u32;
+                    assert!(
+                        issue
+                            .message
+                            .contains(&format!("'p{n}' is missing its terminating semicolon")),
+                        "{issue:?}"
+                    );
+                    let fix = issue.fix.as_ref().unwrap();
+                    assert_eq!(
+                        (
+                            fix.start_line,
+                            fix.start_char,
+                            fix.end_line,
+                            fix.end_char,
+                            fix.new_text.as_str()
+                        ),
+                        (line, column, line, column, ";")
+                    );
+                }
+                assert!(
+                    CHECKED_SEPARATORS.get() <= 2 * count,
+                    "{} earlier rows visited across {count} fixes",
+                    CHECKED_SEPARATORS.get()
+                );
+                let visits = EXECUTION_TOKEN_VISITS.get();
+                assert!(
+                    visits <= model.expanded_tokens.len(),
+                    "{visits} visits across {count} fixes"
+                );
+            }
+        }
+    }
 
     #[test]
     fn equation_checks_share_one_directive_scan() {
@@ -2194,9 +2324,9 @@ mod tests {
         // context during the missing-semicolon and parenthesis checks.
         let source = format!("var y; model; {} end;", "y=y(-1);".repeat(64));
         let model = crate::engine::language::parser::parse(&source);
-        DIRECTIVE_TOKEN_VISITS.with(|visits| visits.set(0));
+        EXECUTION_TOKEN_VISITS.with(|visits| visits.set(0));
         assert!(check_parse(&model).is_empty());
-        let visits = DIRECTIVE_TOKEN_VISITS.with(std::cell::Cell::get);
+        let visits = EXECUTION_TOKEN_VISITS.with(std::cell::Cell::get);
         assert!(
             visits <= model.expanded_tokens.len(),
             "{visits} directive-context token visits for {} tokens",

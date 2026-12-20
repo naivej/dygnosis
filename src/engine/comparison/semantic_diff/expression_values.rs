@@ -70,7 +70,10 @@ pub(crate) fn expression(
         }
         let scalar_bytes = match &model.exprs.get(id).kind {
             ExprKind::Ident { name, .. } => model.name(*name).len(),
-            ExprKind::Number => model.numeric_literal_texts.get(&id).map_or(0, String::len),
+            ExprKind::Number => model
+                .numeric_literal_texts
+                .get(&id)
+                .map_or(0, |text| text.len()),
             ExprKind::Call { callee, .. } => model.name(*callee).len().saturating_add(
                 model
                     .named_model_operator_exprs
@@ -115,7 +118,7 @@ pub(crate) fn expression(
             ExprKind::Number => {
                 node.insert("kind".into(), FieldValue::Text("number".into()));
                 if let Some(text) = model.numeric_literal_texts.get(&id) {
-                    node.insert("text".into(), FieldValue::Text(text.clone()));
+                    node.insert("text".into(), FieldValue::Text(text.to_string()));
                 } else {
                     if let Some(value) = model
                         .numeric_literals

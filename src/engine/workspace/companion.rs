@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::engine::language::command_skip::{command_stmt_spans, is_parse_skip_command};
+use crate::engine::language::command_skip::{command_statements, is_parse_skip_command};
 use crate::engine::language::expr::{ExprId, ExprKind};
-use crate::engine::language::lexer::{Token, TokenKind, tokenize};
-use crate::engine::language::macro_expand::expand_macros;
+use crate::engine::language::lexer::{Token, TokenKind};
+use crate::engine::language::macro_expand::companion_tokens;
 use crate::engine::language::model::Model;
 use crate::engine::language::span::Span;
 use crate::engine::workspace::include_resolver::{
@@ -26,7 +26,7 @@ pub(crate) enum CompanionIdentity {
     Host,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompanionKind {
     SteadyStateFile,
     PriorRestrictions,
@@ -83,132 +83,160 @@ pub(crate) fn first_line_span(src: &str) -> Span {
     Span::new(0, src.find('\n').unwrap_or(src.len()))
 }
 
-/// Command that loads the convention file, or the first line if that command is absent.
-///
-/// `FILENAME_steadystate.m` is used from `steady`. `FILENAME_prior_restrictions.m`
-/// is called from `estimation`; 7.1 `method_of_moments` only `isfile`s it.
-/// `run_FILENAME.m` is a MATLAB driver, not a `.mod` command — first line.
-fn convention_named_in(
-    kind: CompanionKind,
-    source: &str,
-    tokens: &[Token],
-    cmd_spans: &[Span],
-) -> Span {
-    let names: &[&str] = match kind {
-        CompanionKind::SteadyStateFile => &["steady"],
-        CompanionKind::PriorRestrictions => &["estimation", "method_of_moments"],
-        CompanionKind::RunScript
-        | CompanionKind::Datafile
-        | CompanionKind::ModeFile
-        | CompanionKind::IrfMatchingFile
-        | CompanionKind::HelperM => return first_line_span(source),
-    };
-    first_command_ident(source, tokens, cmd_spans, names).unwrap_or_else(|| first_line_span(source))
+// These sites depend only on the immutable parsed source. A successful or
+// missing file lookup always belongs to the current workspace and request.
+#[derive(Debug, Default)]
+pub(crate) struct CompanionSites {
+    mentions: Vec<Mention>,
+    steady: Option<Span>,
+    prior: Option<Span>,
 }
 
-fn first_command_ident(
+#[derive(Debug)]
+struct Mention {
+    kind: CompanionKind,
+    named_in: Span,
+    name: String,
+    lookup: Lookup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Lookup {
+    Option { literal_path: bool },
+    Quoted,
+    Call,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SITE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn sites(
     source: &str,
-    tokens: &[Token],
-    cmd_spans: &[Span],
-    names: &[&str],
-) -> Option<Span> {
-    for span in cmd_spans {
-        let Some(tok) = tokens.iter().find(|t| {
-            t.kind == TokenKind::Ident && t.span.start >= span.start && t.span.end <= span.end
-        }) else {
-            continue;
+    model: &Model,
+    completed: Option<&[Token]>,
+) -> std::sync::Arc<CompanionSites> {
+    model.companion_sites.get_or_compute(|| {
+        let fresh;
+        let tokens = if let Some(tokens) = completed {
+            tokens
+        } else {
+            fresh = companion_tokens(source, model.macro_source.as_deref());
+            &fresh
         };
-        let ident = tok.text(source);
-        if names.iter().any(|n| ident.eq_ignore_ascii_case(n)) {
-            return Some(tok.span);
+        collect_sites(source, model, tokens)
+    })
+}
+
+fn collect_sites(source: &str, model: &Model, tokens: &[Token]) -> CompanionSites {
+    #[cfg(test)]
+    SITE_SCANS.set(SITE_SCANS.get() + 1);
+    let commands = command_statements(tokens, source);
+    let mut sites = CompanionSites::default();
+    let mut option_values = HashSet::new();
+    for range in &commands {
+        if crate::engine::control::cancelled() {
+            return Default::default();
         }
+        harvest_command_options(
+            source,
+            &tokens[range.clone()],
+            range.start,
+            &mut sites,
+            &mut option_values,
+        );
     }
-    None
+    harvest_leftover_quotes(source, tokens, &option_values, &mut sites.mentions);
+    harvest_ident_helpers(source, model, tokens, &commands, &mut sites.mentions);
+    sites
 }
 
 pub(crate) fn harvest(
     source: &str,
-    model: &Model,
+    sites: &CompanionSites,
     convention: &[(CompanionKind, String)],
     identity: CompanionIdentity,
     mut resolve: impl FnMut(&str, &[&str]) -> Option<PathBuf>,
 ) -> Vec<CompanionRecord> {
-    let raw = tokenize(source);
-    let tokens = expand_macros(source, raw);
-    let cmd_spans = command_stmt_spans(&tokens, source);
-
     let mut pending = Vec::new();
-    let mut option_value_spans = HashSet::new();
-
-    for span in &cmd_spans {
-        harvest_command_options(
-            source,
-            &tokens,
-            *span,
-            &mut resolve,
-            &mut pending,
-            &mut option_value_spans,
-        );
+    let mut attempted = HashSet::new();
+    for site in &sites.mentions {
+        if crate::engine::control::cancelled() {
+            return Vec::new();
+        }
+        // The root and search paths are fixed for this harvest. Equal
+        // requests have equal rank, so merge would keep the first anchor.
+        // A quoted path and a qualified helper can resolve differently.
+        if !attempted.insert((site.name.as_str(), site.kind, site.lookup)) {
+            continue;
+        }
+        let (path, rank) = match site.lookup {
+            Lookup::Option { literal_path } => {
+                let path = if site.kind == CompanionKind::HelperM {
+                    resolve_helper(&site.name, literal_path, &mut resolve)
+                } else {
+                    resolve(&site.name, extra_suffixes(site.kind))
+                };
+                (path, RANK_OPTION)
+            }
+            Lookup::Quoted => (resolve(&site.name, &[]), RANK_LEFTOVER),
+            Lookup::Call => {
+                let Some(path) = resolve_helper(&site.name, false, &mut resolve) else {
+                    continue;
+                };
+                (Some(path), RANK_LEFTOVER)
+            }
+        };
+        pending.push(Pending {
+            kind: site.kind,
+            named_in: site.named_in,
+            name: site.name.clone(),
+            path,
+            rank,
+        });
     }
-
-    harvest_leftover_quotes(
-        source,
-        &tokens,
-        &option_value_spans,
-        &mut resolve,
-        &mut pending,
-    );
-    harvest_ident_helpers(
-        source,
-        model,
-        &tokens,
-        &cmd_spans,
-        &mut resolve,
-        &mut pending,
-    );
-
     for (kind, name) in convention {
         if let Some(path) = resolve(name, extra_suffixes(*kind)) {
+            let anchor = match kind {
+                CompanionKind::SteadyStateFile => sites.steady,
+                CompanionKind::PriorRestrictions => sites.prior,
+                _ => None,
+            };
             pending.push(Pending {
                 kind: *kind,
-                named_in: convention_named_in(*kind, source, &tokens, &cmd_spans),
+                named_in: anchor.unwrap_or_else(|| first_line_span(source)),
                 name: name.clone(),
                 path: Some(path),
                 rank: RANK_CONVENTION,
             });
         }
     }
-
     merge(pending, identity)
 }
-
 fn harvest_command_options(
     source: &str,
     tokens: &[Token],
-    span: Span,
-    resolve: &mut impl FnMut(&str, &[&str]) -> Option<PathBuf>,
-    pending: &mut Vec<Pending>,
-    option_value_spans: &mut HashSet<(u32, u32)>,
+    first: usize,
+    sites: &mut CompanionSites,
+    option_values: &mut HashSet<usize>,
 ) {
-    let inner: Vec<usize> = tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.span.start >= span.start && t.span.end <= span.end)
-        .map(|(i, _)| i)
-        .collect();
-    if inner.is_empty() {
-        return;
+    // The caller supplies one complete command, beginning with the head.
+    let command = tokens[0].text(source);
+    if command.eq_ignore_ascii_case("steady") {
+        sites.steady.get_or_insert(tokens[0].span);
+    } else if command.eq_ignore_ascii_case("estimation")
+        || command.eq_ignore_ascii_case("method_of_moments")
+    {
+        sites.prior.get_or_insert(tokens[0].span);
     }
-    let cmd_i = inner[0];
-    if tokens[cmd_i].kind != TokenKind::Ident {
-        return;
-    }
-    let command = tokens[cmd_i].text(source).to_string();
     let mut depth = 0i32;
     let mut i = 0usize;
-    while i < inner.len() {
-        let ti = inner[i];
-        match tokens[ti].kind {
+    while i < tokens.len() {
+        if crate::engine::control::cancelled() {
+            return;
+        }
+        match tokens[i].kind {
             TokenKind::LParen => {
                 depth += 1;
                 i += 1;
@@ -220,18 +248,18 @@ fn harvest_command_options(
                 continue;
             }
             TokenKind::Ident if depth == 1 => {
-                let next_kind = inner.get(i + 1).map(|&j| tokens[j].kind);
+                let next_kind = tokens.get(i + 1).map(|next| next.kind);
                 if next_kind != Some(TokenKind::Eq) {
                     i += 1;
                     continue;
                 }
-                let option = tokens[ti].text(source);
-                let Some(&val_i) = inner.get(i + 2) else {
+                let option = tokens[i].text(source);
+                let val_i = i + 2;
+                let Some(val) = tokens.get(val_i) else {
                     i += 1;
                     continue;
                 };
-                let val = &tokens[val_i];
-                if let Some(kind) = option_kind(&command, option) {
+                if let Some(kind) = option_kind(command, option) {
                     let value = if command.eq_ignore_ascii_case("external_function")
                         && val.kind == TokenKind::Ident
                     {
@@ -242,25 +270,16 @@ fn harvest_command_options(
                         option_value(source, val, kind)
                     };
                     if let Some((name, named_in)) = value {
-                        option_value_spans.insert((named_in.start, named_in.end));
-                        let path = if kind == CompanionKind::HelperM {
-                            resolve_helper(
-                                &name,
-                                val.kind == TokenKind::String
-                                    && name.rsplit_once('.').is_some_and(|(_, extension)| {
-                                        extension.eq_ignore_ascii_case("m")
-                                    }),
-                                resolve,
-                            )
-                        } else {
-                            resolve(&name, extra_suffixes(kind))
-                        };
-                        pending.push(Pending {
+                        option_values.insert(first + val_i);
+                        let literal_path = val.kind == TokenKind::String
+                            && name
+                                .rsplit_once('.')
+                                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("m"));
+                        sites.mentions.push(Mention {
                             kind,
                             named_in,
                             name,
-                            path,
-                            rank: RANK_OPTION,
+                            lookup: Lookup::Option { literal_path },
                         });
                     }
                 }
@@ -382,15 +401,17 @@ fn option_value(source: &str, val: &Token, kind: CompanionKind) -> Option<(Strin
 fn harvest_leftover_quotes(
     source: &str,
     tokens: &[Token],
-    option_value_spans: &HashSet<(u32, u32)>,
-    resolve: &mut impl FnMut(&str, &[&str]) -> Option<PathBuf>,
-    pending: &mut Vec<Pending>,
+    option_values: &HashSet<usize>,
+    mentions: &mut Vec<Mention>,
 ) {
-    for tok in tokens {
+    for (index, tok) in tokens.iter().enumerate() {
+        if crate::engine::control::cancelled() {
+            return;
+        }
         if tok.kind != TokenKind::String {
             continue;
         }
-        if option_value_spans.contains(&(tok.span.start, tok.span.end)) {
+        if option_values.contains(&index) {
             continue;
         }
         let name = strip_quotes(tok.text(source)).to_string();
@@ -400,17 +421,14 @@ fn harvest_leftover_quotes(
         if name.is_empty() {
             continue;
         }
-        let path = resolve(&name, &[]);
-        pending.push(Pending {
+        mentions.push(Mention {
             kind,
             named_in: tok.span,
             name,
-            path,
-            rank: RANK_LEFTOVER,
+            lookup: Lookup::Quoted,
         });
     }
 }
-
 fn leftover_kind(name: &str) -> Option<CompanionKind> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".m") {
@@ -430,9 +448,8 @@ fn harvest_ident_helpers(
     source: &str,
     model: &Model,
     tokens: &[Token],
-    cmd_spans: &[Span],
-    resolve: &mut impl FnMut(&str, &[&str]) -> Option<PathBuf>,
-    pending: &mut Vec<Pending>,
+    commands: &[std::ops::Range<usize>],
+    mentions: &mut Vec<Mention>,
 ) {
     // Declaration metadata has Ident(...) syntax but is not a native call.
     // Use parser token receipts, not spelling or written spans: macro copies
@@ -452,22 +469,6 @@ fn harvest_ident_helpers(
             .then_some(original.start)
         })
         .collect();
-    let mut call_name_spans = HashMap::new();
-    for i in 0..tokens.len().saturating_sub(1) {
-        if tokens[i].kind != TokenKind::Ident
-            || i > 0 && tokens[i - 1].kind == TokenKind::Dot
-            || declarations.contains(&i)
-        {
-            continue;
-        }
-        let (name, named_in, end) = qualified_name(source, tokens, i);
-        if tokens
-            .get(end + 1)
-            .is_some_and(|t| t.kind == TokenKind::LParen)
-        {
-            call_name_spans.insert((named_in.start, name), named_in);
-        }
-    }
     let mut calls = Vec::new();
     for a in model
         .param_assignments
@@ -488,27 +489,36 @@ fn harvest_ident_helpers(
             collect_calls(model, id, &mut calls);
         }
     }
+    // Equal call names have the same lookup and merge rank. Keep their
+    // first anchor in discovery order, with parsed calls before token-only
+    // calls. Options and quoted paths retain their own lookup rules.
+    let mut seen = HashSet::new();
+    let mut parsed = HashMap::new();
     for (name, named_in) in calls {
-        let named_in = call_name_spans
-            .get(&(named_in.start, name.clone()))
-            .copied()
-            .unwrap_or(named_in);
-        if let Some(path) = resolve_helper(&name, false, resolve) {
-            pending.push(Pending {
-                kind: CompanionKind::HelperM,
-                named_in,
-                name,
-                path: Some(path),
-                rank: RANK_LEFTOVER,
-            });
+        if seen.contains(name) {
+            continue;
         }
+        seen.insert(name.to_owned());
+        parsed.insert((named_in.start, name), mentions.len());
+        mentions.push(Mention {
+            kind: CompanionKind::HelperM,
+            named_in,
+            name: name.to_owned(),
+            lookup: Lookup::Call,
+        });
     }
 
     for i in 0..tokens.len().saturating_sub(1) {
+        if crate::engine::control::cancelled() {
+            return;
+        }
         if tokens[i].kind != TokenKind::Ident
             || i > 0 && tokens[i - 1].kind == TokenKind::Dot
             || declarations.contains(&i)
         {
+            continue;
+        }
+        if !matches!(tokens[i + 1].kind, TokenKind::LParen | TokenKind::Dot) {
             continue;
         }
         let (name, named_in, end) = qualified_name(source, tokens, i);
@@ -518,13 +528,22 @@ fn harvest_ident_helpers(
         {
             continue;
         }
+        if let Some(&slot) = parsed.get(&(named_in.start, name.as_str())) {
+            mentions[slot].named_in = named_in;
+        }
+        if seen.contains(&name) {
+            continue;
+        }
         let ident = &tokens[i];
         if let Some(block) = model.model_block
             && span_contains(block, ident.span)
         {
             continue;
         }
-        if cmd_spans.iter().any(|s| span_contains(*s, ident.span)) {
+        if commands
+            .get(commands.partition_point(|range| range.end <= i))
+            .is_some_and(|range| range.contains(&i))
+        {
             continue;
         }
         if is_parse_skip_command(&name) {
@@ -536,23 +555,20 @@ fn harvest_ident_helpers(
         if name.is_empty() {
             continue;
         }
-        if let Some(path) = resolve_helper(&name, false, resolve) {
-            pending.push(Pending {
-                kind: CompanionKind::HelperM,
-                named_in,
-                name,
-                path: Some(path),
-                rank: RANK_LEFTOVER,
-            });
-        }
+        seen.insert(name.clone());
+        mentions.push(Mention {
+            kind: CompanionKind::HelperM,
+            named_in,
+            name,
+            lookup: Lookup::Call,
+        });
     }
 }
-
-fn collect_calls(model: &Model, id: ExprId, out: &mut Vec<(String, Span)>) {
+fn collect_calls<'a>(model: &'a Model, id: ExprId, out: &mut Vec<(&'a str, Span)>) {
     let expr = model.exprs.get(id);
     match &expr.kind {
         ExprKind::Call { callee, args } => {
-            let name = model.name(*callee).to_string();
+            let name = model.name(*callee);
             out.push((name, expr.span));
             for arg in args {
                 collect_calls(model, *arg, out);
@@ -678,6 +694,144 @@ mod metadata_tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn plain_model_analysis_and_companion_search_share_one_written_lexer() {
+        // No input macro can change these bytes. A duplicate lex here used
+        // to charge the editor for several whole scans on every edit.
+        use crate::engine::language::lexer::TOKENIZED_BYTES;
+        for count in [1, 7, 127] {
+            for separator in ["\n", "\r\n"] {
+                let source = format!(
+                    "// λ{separator}parameters p;{separator}p={};{separator}",
+                    vec!["helper(.5)"; count].join("+")
+                );
+                TOKENIZED_BYTES.set(0);
+                let model = parse(&source);
+                // The assignment parser can separately check the RHS.
+                let after_parse = TOKENIZED_BYTES.get();
+                assert!(after_parse < source.len() * 2);
+                let written = model.written_tokens();
+                let sites = super::sites(&source, &model, None);
+                assert!(sites.mentions.iter().any(|site| site.name == "helper"));
+                assert_eq!(
+                    written
+                        .iter()
+                        .filter(|t| t.text(&source) == "helper")
+                        .count(),
+                    count
+                );
+                assert_eq!(TOKENIZED_BYTES.get(), after_parse, "{count} calls");
+            }
+        }
+    }
+
+    #[test]
+    fn command_options_resolve_only_their_own_execution() {
+        // Loop copies can share a written span. Re-scanning that span for
+        // each copy repeated every other file probe and mixed their options.
+        for count in [1, 3, 41] {
+            for newline in ["\n", "\r\n"] {
+                let source = format!(
+                    "@#for i in 1:{count}\nestimation(datafile=data@{{i}}, mode_file='fit@{{i}}.mat');\n@#endfor\n"
+                ).replace('\n', newline);
+                let model = parse(&source);
+                let mut probes = Vec::new();
+                let rows = harvest(
+                    &source,
+                    &super::sites(&source, &model, None),
+                    &[],
+                    CompanionIdentity::Supplied,
+                    |name, _| {
+                        probes.push(name.to_owned());
+                        None
+                    },
+                );
+                let expected = (1..=count)
+                    .flat_map(|i| [format!("data{i}"), format!("fit{i}.mat")])
+                    .collect::<Vec<_>>();
+                assert_eq!(probes, expected, "{source:?}");
+                for row in &rows {
+                    let written = &source[row.named_in.start as usize..row.named_in.end as usize];
+                    assert!(
+                        matches!(written, "data@{i}" | "'fit@{i}.mat'"),
+                        "{row:?}: {written:?}"
+                    );
+                }
+                assert_eq!(rows.len(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_options_recheck_each_distinct_lookup_once() {
+        // Companion paths are selected at the root, so identical lookups
+        // in a loop have the same rank and anchor choice until a new harvest.
+        for count in [1, 3, 41] {
+            let source = format!(
+                "estimation(datafile=sample);\n@#for i in 1:{count}\nestimation(datafile=sample);\n@#endfor\n"
+            );
+            let model = parse(&source);
+            let sites = super::sites(&source, &model, None);
+            for present in [false, true, false] {
+                let mut attempts = Vec::new();
+                let rows = harvest(
+                    &source,
+                    &sites,
+                    &[],
+                    CompanionIdentity::Supplied,
+                    |name, suffixes| {
+                        attempts.push(name.to_owned());
+                        assert!(suffixes.contains(&".mat"));
+                        present.then(|| std::path::PathBuf::from("sample.mat"))
+                    },
+                );
+                assert_eq!(attempts, ["sample"], "{count} copies");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].path.is_some(), present);
+                assert_eq!(
+                    rows[0].named_in.start as usize,
+                    source.find("sample").unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_calls_resolve_once_per_file_and_keep_the_first_anchor() {
+        // The same helper can appear in both the AST and written tokens.
+        // Probe it once per harvest, including misses, and refresh next time.
+        for count in [1, 2, 17, 100] {
+            let source = format!("parameters p; p={};", vec!["helper(.5)"; count].join("+"));
+            let model = parse(&source);
+            for present in [false, true, false] {
+                let mut probes = Vec::new();
+                let records = harvest(
+                    &source,
+                    &super::sites(&source, &model, None),
+                    &[],
+                    CompanionIdentity::Supplied,
+                    |name, extra| {
+                        probes.push((name.to_owned(), extra.join("")));
+                        present.then(|| std::path::PathBuf::from("helper.m"))
+                    },
+                );
+                assert_eq!(
+                    probes,
+                    [("helper".into(), ".m".into())],
+                    "calls={count}, present={present}"
+                );
+                assert_eq!(records.len(), usize::from(present));
+                if let Some(record) = records.first() {
+                    assert_eq!(record.name, "helper");
+                    assert_eq!(
+                        record.named_in.start as usize,
+                        source.find("helper").unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn declaration_metadata_does_not_probe_a_helper_file() {
         // Guards display metadata adding false related files and missing-file
         // inputs that every later semantic request must validate.
@@ -769,7 +923,7 @@ mod metadata_tests {
         let mut probes = Vec::new();
         let records = harvest(
             source,
-            &model,
+            &super::sites(source, &model, None),
             &[],
             CompanionIdentity::Supplied,
             |name, _| {

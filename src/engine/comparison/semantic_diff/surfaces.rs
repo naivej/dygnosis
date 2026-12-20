@@ -1,29 +1,43 @@
 //! Accepted local, static, state and helper surfaces plus statement context.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::engine::analysis::model_locals::ModelLocals;
-use crate::engine::comparison::{
-    ModelDiff, final_symbol_declarations, last_assignment, normalize_equation,
-};
+use crate::engine::comparison::{ModelDiff, SymbolTable, normalize_equation};
 use crate::engine::language::expr::ExprKind;
 use crate::engine::language::model::{Assignment, Model, StatementKind};
 
 use super::occurrences::*;
 use super::*;
 
-pub(crate) fn populate(
-    before: &Model,
-    after: &Model,
+pub(super) fn populate(
+    left: &EquationSide<'_>,
+    right: &EquationSide<'_>,
+    pairs: &ParentPairs<'_>,
+    tables: &[SymbolTable<'_>; 2],
     diff: &mut ModelDiff,
     claims: &mut TokenClaims,
 ) {
-    primary_context(before, after, diff, claims);
+    let (before, after) = (left.model, right.model);
+    let final_writes = |model: &Model| {
+        let mut seen = HashSet::new();
+        model
+            .param_assignments
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, w)| seen.insert(w.name).then_some(i))
+            .collect::<HashSet<_>>()
+    };
+    let last_before = final_writes(before);
+    let last_after = final_writes(after);
+    primary_context(pairs, tables, &last_before, &last_after, diff, claims);
     let owned = |side: Side| {
-        let model = match side {
-            Side::Before => before,
-            Side::After => after,
+        let checked = match side {
+            Side::Before => &pairs.before,
+            Side::After => &pairs.after,
         };
+        let model = checked.model;
         diff.shock_setup_changes
             .iter()
             .filter_map(|change| match side {
@@ -41,16 +55,28 @@ pub(crate) fn populate(
                     .flatten()
                     .filter(|receipt| {
                         parent_at_order(model, receipt.parse_order)
-                            .is_some_and(|id| accepted_statement(model, &model.statements[id]))
+                            .is_some_and(|id| checked.accepts(&model.statements[id]))
                     })
                     .map(|receipt| receipt.parse_order),
             )
             .collect::<BTreeSet<_>>()
     };
-    let old = facts(before, &owned(Side::Before), &mut claims.expression_work);
-    let new = facts(after, &owned(Side::After), &mut claims.expression_work);
-    compare_facts(before, after, old, new, diff, claims);
-    super::equations::populate_local_references(before, after, diff);
+    let old = facts(
+        before,
+        left.locals,
+        &last_before,
+        &owned(Side::Before),
+        &mut claims.expression_work,
+    );
+    let new = facts(
+        after,
+        right.locals,
+        &last_after,
+        &owned(Side::After),
+        &mut claims.expression_work,
+    );
+    compare_facts(pairs, old, new, diff, claims);
+    super::equations::populate_local_references(left, right, diff);
     surface_coverage(diff);
 }
 
@@ -97,11 +123,12 @@ fn side_at(model: &Model, order: usize, label: &str, scope: ComparisonScope) -> 
 
 fn facts(
     model: &Model,
+    locals: &ModelLocals,
+    final_writes: &HashSet<usize>,
     owned_assignments: &BTreeSet<usize>,
     work: &mut super::expression_values::RetainedExpressionWork,
 ) -> Vec<CapturedFact> {
     let mut facts = Vec::new();
-    let locals = ModelLocals::collect(model);
     for declaration in &locals.declarations {
         let written = &model.written_declarations[declaration.declaration_index];
         let name = model.name(declaration.name);
@@ -315,11 +342,8 @@ fn facts(
     }
     // Final calibration has an existing primary row. Earlier accepted writes
     // are separate operations, including a change with equal final calibration.
-    for assignment in &model.param_assignments {
-        if assignment.native
-            || last_assignment(model, model.name(assignment.name))
-                .is_some_and(|last| std::ptr::eq(last, assignment))
-        {
+    for (i, assignment) in model.param_assignments.iter().enumerate() {
+        if assignment.native || final_writes.contains(&i) {
             continue;
         }
         facts.push(assignment_fact(
@@ -480,8 +504,19 @@ fn history_facts(
         facts.push(fact);
     }
 }
-fn primary_context(before: &Model, after: &Model, diff: &mut ModelDiff, claims: &mut TokenClaims) {
-    for (model, side) in [(before, Side::Before), (after, Side::After)] {
+fn primary_context(
+    pairs: &ParentPairs<'_>,
+    tables: &[SymbolTable<'_>; 2],
+    last_before: &HashSet<usize>,
+    last_after: &HashSet<usize>,
+    diff: &mut ModelDiff,
+    claims: &mut TokenClaims,
+) {
+    for (checked, table, side, final_writes) in [
+        (&pairs.before, &tables[0], Side::Before, last_before),
+        (&pairs.after, &tables[1], Side::After, last_after),
+    ] {
+        let model = table.model;
         // The shock reader owns these complete instructions on both sides,
         // including unchanged rows. Written spans cannot identify macro copies.
         for receipt in model
@@ -491,46 +526,43 @@ fn primary_context(before: &Model, after: &Model, diff: &mut ModelDiff, claims: 
             .flatten()
         {
             if let Some(id) = parent_at_order(model, receipt.parse_order)
-                && accepted_statement(model, &model.statements[id])
+                && checked.accepts(&model.statements[id])
             {
                 for range in &receipt.claims {
                     claims.claim(side, id, range.clone());
                 }
             }
         }
-        for (name, _) in final_symbol_declarations(model) {
-            // Per-object declarations retain target tokens separately. Metadata
-            // is represented by the primary symbol fields; declarations never
-            // create an aggregate Commands row for these same object edits.
-            for written in &model.written_declarations {
-                if model.name(written.declaration.name) == name {
-                    claims.claim(side, written.statement_id, written.token_range.clone());
-                }
+        // Per-object declarations retain target tokens separately. Metadata
+        // is represented by the primary symbol fields.
+        for written in &model.written_declarations {
+            if table.contains(written.declaration.name) {
+                claims.claim(side, written.statement_id, written.token_range.clone());
             }
         }
-        for assignment in &model.param_assignments {
-            if last_assignment(model, model.name(assignment.name))
-                .is_some_and(|last| std::ptr::eq(last, assignment))
-                && let Some(parent) = parent_at_order(model, assignment.active_tokens.start)
-            {
+        for &i in final_writes {
+            let assignment = &model.param_assignments[i];
+            if let Some(parent) = parent_at_order(model, assignment.active_tokens.start) {
                 claims.claim(side, parent, assignment.active_tokens.clone());
             }
         }
-        for written in &model.written_equations {
-            let equation = &written.equation;
-            let live = match written.dimension {
-                None => model
+        let live: HashSet<_> = model
+            .equations
+            .iter()
+            .map(|eq| (None, eq.parse_order))
+            .chain(model.heterogeneous_models.iter().flat_map(|block| {
+                block
                     .equations
                     .iter()
-                    .any(|live| live.parse_order == equation.parse_order),
-                Some(dimension) => model
-                    .heterogeneous_models
-                    .iter()
-                    .filter(|block| block.dimension == dimension)
-                    .flat_map(|block| &block.equations)
-                    .any(|live| live.parse_order == equation.parse_order),
-            };
-            if live && !equation.is_local && !equation.static_tag {
+                    .map(|eq| (Some(block.dimension), eq.parse_order))
+            }))
+            .collect();
+        for written in &model.written_equations {
+            let equation = &written.equation;
+            if !equation.is_local
+                && !equation.static_tag
+                && live.contains(&(written.dimension, equation.parse_order))
+            {
                 claims.claim(side, written.statement_id, written.token_range.clone());
             }
         }
@@ -595,13 +627,77 @@ fn primary_context(before: &Model, after: &Model, diff: &mut ModelDiff, claims: 
     }
 }
 
-pub(crate) fn populate_commands(
-    before: &Model,
-    after: &Model,
-    diff: &mut ModelDiff,
-    claims: &TokenClaims,
-) {
-    let pairs = ParentPairs::new(before, after);
+#[cfg(test)]
+thread_local! {
+    static ORDER_RANKINGS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+#[test]
+fn paired_order_ignores_insertions_and_native_barriers_but_reports_swaps() {
+    // Rebuilding both ranks for every calibration edit used to sort
+    // already ordered parent pairs, including every unrelated declaration.
+    for n in [1, 5, 47] {
+        let prefix = (0..n)
+            .map(|i| format!("parameters p{i}; p{i}=1;\n"))
+            .collect::<String>();
+        let make = |tail: &str| {
+            crate::engine::language::parser::parse_with_lines(
+                &format!("{prefix}var y; model; y=p0; end;\n{tail}"),
+                &[],
+            )
+        };
+        let before = make("steady; check;");
+        for (tail, swapped) in [
+            ("steady; check;", false),
+            ("disp('native');\nsteady; check;", false),
+            ("steady; model_diagnostics; check;", false),
+            ("check; steady;", true),
+        ] {
+            let after = make(tail);
+            // Editable copies have no parser-order index.
+            let reference = crate::compare_models(&before.clone(), &after.clone());
+            ORDER_RANKINGS.set(0);
+            let diff = crate::compare_models(&before, &after);
+            assert_eq!(diff.semantic.rows, reference.semantic.rows);
+            let mut moved: Vec<_> = diff
+                .semantic
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.family == SemanticFamily::Commands
+                        && r.fields
+                            .iter()
+                            .any(|f| f.name == "execution_order" && f.changed)
+                })
+                .map(|r| r.name.as_str())
+                .collect();
+            moved.sort_unstable();
+            if swapped {
+                assert_eq!(moved, ["check", "steady"]);
+            } else {
+                assert!(moved.is_empty(), "{tail}");
+                assert_eq!(ORDER_RANKINGS.get(), 0, "{tail}");
+            }
+        }
+    }
+}
+
+type OrderChanges = std::collections::BTreeMap<usize, usize>;
+
+fn order_changes(pairs: &ParentPairs<'_>) -> (OrderChanges, OrderChanges) {
+    let (before, after) = (pairs.before.model, pairs.after.model);
+    // In a parser-ordered model the IDs increase in execution order
+    // even when unpaired statements or native lines intervene. The
+    // correspondence is already sorted by Before ID.
+    if before.ordered_statement_steps().is_some()
+        && after.ordered_statement_steps().is_some()
+        && pairs.before_to_after.values().is_sorted()
+    {
+        return Default::default();
+    }
+    #[cfg(test)]
+    ORDER_RANKINGS.update(|n| n + 1);
     let mut old_order: Vec<_> = pairs
         .before_to_after
         .iter()
@@ -624,9 +720,19 @@ pub(crate) fn populate_commands(
             new_changes.insert(b, after_rank);
         }
     }
-    let old = command_facts(before, Side::Before, claims, &old_changes);
-    let new = command_facts(after, Side::After, claims, &new_changes);
-    compare_facts(before, after, old, new, diff, &mut TokenClaims::default());
+    (old_changes, new_changes)
+}
+
+pub(crate) fn populate_commands(
+    pairs: &ParentPairs<'_>,
+    diff: &mut ModelDiff,
+    claims: &TokenClaims,
+) {
+    let (before, after) = (pairs.before.model, pairs.after.model);
+    let (old_changes, new_changes) = order_changes(pairs);
+    let old = command_facts(&pairs.before, Side::Before, claims, &old_changes);
+    let new = command_facts(&pairs.after, Side::After, claims, &new_changes);
+    compare_facts(pairs, old, new, diff, &mut TokenClaims::default());
     let mut coverage = FamilyCoverage {
         family: SemanticFamily::Commands,
         availability: Availability::Complete,
@@ -642,11 +748,11 @@ pub(crate) fn populate_commands(
     if before
         .statements
         .iter()
-        .any(|statement| !accepted_statement(before, statement))
+        .any(|statement| !pairs.before.accepts(statement))
         || after
             .statements
             .iter()
-            .any(|statement| !accepted_statement(after, statement))
+            .any(|statement| !pairs.after.accepts(statement))
     {
         coverage.availability = Availability::Partial;
         coverage.limits.push(ComparisonLimit::new("statement_acceptance_unavailable","Native text and recovery records do not establish an accepted Dynare command; available accepted child facts are compared separately.","semantic_surfaces"));
@@ -655,17 +761,18 @@ pub(crate) fn populate_commands(
 }
 
 fn command_facts(
-    model: &Model,
+    checked: &CheckedModel<'_>,
     side: Side,
     claims: &TokenClaims,
-    order_changes: &std::collections::BTreeMap<usize, usize>,
+    order_changes: &OrderChanges,
 ) -> Vec<CapturedFact> {
+    let model = checked.model;
     let mut facts = Vec::new();
     for statement in &model.statements {
         if !matches!(
             statement.kind,
             StatementKind::Command | StatementKind::Block
-        ) || !accepted_statement(model, statement)
+        ) || !checked.accepts(statement)
         {
             continue;
         }
@@ -731,20 +838,42 @@ fn residual(
     claims: &TokenClaims,
 ) -> String {
     let range = &statement.token_range;
-    let tokens: Vec<_> = range
-        .clone()
-        .filter(|&index| !claims.contains(side, statement.id, index))
-        // Written equations retain their body up to, but not including, `;`.
-        // A terminator after an owned body belongs to that same fact.
-        .filter(|&index| {
-            !(matches!(statement.name.as_str(), "model" | "model_replace")
-                && model.expanded_tokens[index].kind
-                    == crate::engine::language::lexer::TokenKind::Semi
-                && index >= statement.opener_range.end
-                && claims.contains(side, statement.id, index - 1))
-        })
-        .map(|index| model.expanded_tokens[index].clone())
-        .collect();
+    let mut tokens = Vec::new();
+    let mut cursor = range.start;
+    let mut body_implies_heading = false;
+    let model_block = matches!(statement.name.as_str(), "model" | "model_replace");
+    // Claims are already merged and sorted. Copy just the gaps instead of
+    // searching the tree for every identifier and separator in an equation.
+    for owned in claims.ranges(side, statement.id) {
+        if crate::engine::control::cancelled() {
+            return String::new();
+        }
+        if owned.start >= range.end {
+            break;
+        }
+        if owned.end < cursor {
+            continue;
+        }
+        if statement.kind == StatementKind::Block && owned.end > statement.opener_range.end {
+            body_implies_heading = true;
+        }
+        if cursor < owned.start {
+            tokens.extend_from_slice(&model.expanded_tokens[cursor..owned.start]);
+        }
+        cursor = owned.end.min(range.end);
+        // A terminator immediately following an owned equation belongs
+        // to the same fact. Unclaimed opener options stay in the gaps.
+        if model_block
+            && cursor >= statement.opener_range.end
+            && cursor < range.end
+            && model.expanded_tokens[cursor].kind == crate::engine::language::lexer::TokenKind::Semi
+        {
+            cursor += 1;
+        }
+    }
+    if cursor < range.end {
+        tokens.extend_from_slice(&model.expanded_tokens[cursor..range.end]);
+    }
     // Named fields can own all domain tokens while leaving separators behind.
     // Punctuation alone does not establish an additional accepted fact. Keep
     // every residual identifier, value, operator and unowned block-body token.
@@ -754,9 +883,6 @@ fn residual(
         .filter(|token| token.text(&model.source).eq_ignore_ascii_case("end"));
     // A bare block heading is context of its retained body. Empty blocks and
     // unowned opener options/body tokens still need their own comparison row.
-    let body_implies_heading = statement.kind == StatementKind::Block
-        && (statement.opener_range.end..range.end)
-            .any(|index| claims.contains(side, statement.id, index));
     if tokens.iter().all(|token| {
         matches!(
             token.kind,

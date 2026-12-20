@@ -561,7 +561,7 @@ fn resolve_source_configured_inner(
             let reused = cached.is_some();
             let mut workspace = cached.unwrap_or_else(|| {
                 Workspace::overlay_documents_with_work_limit(
-                    &BTreeMap::from([(TEXT_ROOT.into(), text)]),
+                    &BTreeMap::from([(TEXT_ROOT.to_owned(), text)]),
                     Some(Arc::clone(&control.cancelled)),
                     control.macro_work_limit,
                 )

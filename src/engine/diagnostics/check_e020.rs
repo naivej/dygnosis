@@ -8,34 +8,95 @@ use crate::engine::language::intern::Name;
 use crate::engine::language::model::{Decl, Equation, Model};
 use crate::engine::language::span::Span;
 
-pub fn check_e020(model: &Model) -> Vec<Diagnostic> {
-    parse_refusals(model)
-        .into_iter()
-        .map(|(diagnostic, _)| diagnostic)
-        .collect()
+#[cfg(test)]
+thread_local! {
+    static EQUATION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAPTURED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUGGESTION_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUGGESTION_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPELLING_TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Parse-only diagnostic owners retain execution order beside each refusal.
-pub(crate) fn parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
+pub fn check_e020(model: &Model) -> Vec<Diagnostic> {
+    let (mut rows, _) = declaration_errors(model);
+    let names = std::cell::LazyCell::new(|| UndeclaredNames::collect(model));
+    let mut lookup = SingleDifference::default();
+    visit_unknowns(model, &mut None, |eq, r, _| {
+        rows.push(undeclared_diag(
+            eq,
+            r.span,
+            model.name(r.name),
+            r.name,
+            &names,
+            &mut lookup,
+        ));
+    });
+    rows
+}
+
+/// Parse needs the first refusal in execution order. Share display rows
+/// when they can fit, without rendering every typo just to discard them.
+pub(crate) fn parse_refusals(model: &Model) -> (Vec<(Diagnostic, usize)>, bool) {
+    if model.history.checked_reads.get().is_some() {
+        return (Vec::new(), true);
+    }
+    let (rows, orders) = declaration_errors(model);
+    let mut receipts: Vec<_> = rows.into_iter().zip(orders).collect();
+    let limit =
+        (super::MAX_POSITION_BYTES / size_of::<Diagnostic>()).saturating_sub(receipts.len());
+    let mut pending = Vec::new();
+    let mut first = None;
+    let mut all_rows = true;
+    // A clean immutable snapshot can also answer W020. The two walks
+    // differ for removed equations, rejected roots and local targets.
+    let mut reads = (model.callbacks.is_enabled()
+        && receipts.is_empty()
+        && model.intern.len() <= super::MAX_POSITION_BYTES
+        && model.equation_surgery.is_empty()
+        && model.constructor_refused_statements.is_empty())
+    .then(|| vec![false; model.intern.len()]);
+    visit_unknowns(model, &mut reads, |eq, r, order| {
+        if first.is_none_or(|(_, _, prior)| order < prior) {
+            first = Some((eq, r, order));
+        }
+        if pending.len() < limit {
+            pending.push((eq, r, order));
+        } else {
+            all_rows = false;
+        }
+    });
+    if let Some(names) = reads
+        && first.is_none()
+        && !crate::engine::control::cancelled()
+    {
+        let _ = model.history.checked_reads.set(names.into_boxed_slice());
+    }
+    if !all_rows {
+        pending.clear();
+        pending.extend(first);
+    }
+    let names = std::cell::LazyCell::new(|| UndeclaredNames::collect(model));
+    let mut lookup = SingleDifference::default();
+    for (eq, r, order) in pending {
+        if crate::engine::control::cancelled() {
+            return (Vec::new(), false);
+        }
+        receipts.push((
+            undeclared_diag(eq, r.span, model.name(r.name), r.name, &names, &mut lookup),
+            order,
+        ));
+    }
+    (receipts, all_rows)
+}
+
+fn declaration_errors(model: &Model) -> (Vec<Diagnostic>, Vec<usize>) {
+    #[cfg(test)]
+    EQUATION_PASSES.set(EQUATION_PASSES.get() + 1);
     let mut orders = Vec::new();
     let mut out = check_e023(model, &mut orders);
     out.extend(check_e024(model, &mut orders));
     out.extend(check_e025(model, &mut orders));
-    out.extend(check_undeclared_equations(model, &mut orders));
-    out.into_iter().zip(orders).collect()
-}
-
-fn equation_callback_order(model: &Model, equation: &Equation, flush_unknowns: bool) -> usize {
-    if flush_unknowns
-        && let Some(row) = model
-            .written_equations
-            .iter()
-            .find(|row| row.equation.parse_order == equation.parse_order)
-        && let Some(statement) = model.statements.get(row.statement_id)
-    {
-        return statement.token_range.end;
-    }
-    equation.active_tokens.end
+    (out, orders)
 }
 
 /// Aggregate-written equations plus every per-dimension heterogeneous body, in
@@ -184,7 +245,7 @@ fn check_e024(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
 }
 
 fn check_e025(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
-    let declared = declared_symbol_names(model);
+    let declared = std::cell::LazyCell::new(|| declared_symbol_names(model));
     let mut eqs = all_model_equations(model);
     eqs.sort_by_key(|eq| eq.parse_order);
 
@@ -215,7 +276,7 @@ fn check_e025(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
                 .and_then(|target| model.model_local_target_contexts.get(&target))
                 .is_some_and(|&context| model.symbol_kind_in_context(name, context).is_none());
         if (wrong_type || self_use) && seen_shadowing.insert(name) {
-            orders.push(equation_callback_order(model, eq, false));
+            orders.push(eq.active_tokens.end);
             diagnostics.push(shadowing_diag(model, name, span));
         }
     }
@@ -231,6 +292,9 @@ fn check_e025(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
             return Default::default();
         }
         let first_definition = local_def_starts(model, tree);
+        if first_definition.is_empty() {
+            continue;
+        }
         let mut visible_locals = HashSet::new();
         let mut seen_early = HashSet::new();
         for eq in tree {
@@ -269,7 +333,7 @@ fn check_e025(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
                 }
                 seen_early.insert(r.name);
                 let name = model.name(r.name);
-                orders.push(equation_callback_order(model, eq, false));
+                orders.push(eq.active_tokens.end);
                 diagnostics.push(Diagnostic {
                     span: r.span,
                     severity: Severity::Error,
@@ -301,7 +365,7 @@ fn check_e025(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
         if !declared.contains(&name) || !seen_shadowing.insert(name) {
             continue;
         }
-        orders.push(equation_callback_order(model, eq, false));
+        orders.push(eq.active_tokens.end);
         diagnostics.push(shadowing_diag(model, name, span));
     }
     diagnostics
@@ -325,22 +389,34 @@ fn shadowing_diag(model: &Model, name: Name, span: Span) -> Diagnostic {
     }
 }
 
-fn check_undeclared_equations(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {
-    let refused_roots: HashSet<_> = model
-        .written_equations
-        .iter()
-        .filter(|row| {
-            model
-                .constructor_refused_statements
-                .contains(&row.statement_id)
-        })
-        .flat_map(|row| {
-            [row.equation.lhs_expr, row.equation.rhs_expr]
-                .into_iter()
-                .flatten()
-        })
-        .collect();
-    let local_declared = all_declared_name_strings(model);
+fn visit_unknowns<'a>(
+    model: &'a Model,
+    reads: &mut Option<Vec<bool>>,
+    mut visit: impl FnMut(&'a Equation, IdentRef, usize),
+) {
+    let mut refused_roots = HashSet::new();
+    // Written rows and reads normally advance in the same execution order.
+    // Editable models may have been reordered, so prove it in this walk.
+    let mut sorted = true;
+    let mut prior = 0;
+    for row in &model.written_equations {
+        if crate::engine::control::cancelled() {
+            return;
+        }
+        sorted &= prior <= row.equation.parse_order;
+        prior = row.equation.parse_order;
+        if model
+            .constructor_refused_statements
+            .contains(&row.statement_id)
+        {
+            refused_roots.extend(
+                [row.equation.lhs_expr, row.equation.rhs_expr]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let mut written = model.written_equations.as_slice();
     // Equations a surgery statement removed still refuse an undeclared name: 7.1 resolves
     // symbols while it parses the model block, before the removal statement runs.
     let removed_equations = || {
@@ -358,58 +434,22 @@ fn check_undeclared_equations(model: &Model, orders: &mut Vec<usize>) -> Vec<Dia
         trees.iter().map(|tree| local_names(model, tree)).collect();
     for eq in removed_equations() {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return;
         }
         if let Some((name, _)) = model_local_name(model, eq) {
             pounds[0].insert(name);
         }
     }
     let earliest = earliest_local_defs(model, &trees);
-    let shocks: HashSet<Name> = model.shocks_vars.iter().copied().collect();
-    let assigned: HashSet<Name> = model
-        .param_assignments
-        .iter()
-        .chain(&model.helper_assignments)
-        .map(|a| a.name)
-        .collect();
-    let exo_names: HashSet<String> = model
-        .final_decls(&["varexo", "varexo_det"])
-        .iter()
-        .map(|d| model.name(d.name).to_string())
-        .collect();
-    let endo_names: HashSet<String> = model
-        .final_decls(&["var"])
-        .iter()
-        .map(|d| model.name(d.name).to_string())
-        .collect();
-    let param_names: HashSet<String> = model
-        .final_parameters()
-        .iter()
-        .map(|d| model.name(d.name).to_string())
-        .collect();
-    let exo_underscore = exo_names.iter().any(|e| e.ends_with('_'));
-
-    let mut eqs: Vec<(&Equation, bool)> = model
-        .equations
-        .iter()
-        .map(|eq| (eq, false))
-        .chain(
-            model
-                .heterogeneous_models
-                .iter()
-                .flat_map(|block| block.equations.iter())
-                .map(|eq| (eq, false)),
-        )
-        .chain(removed_equations().map(|eq| (eq, true)))
-        .collect();
-    eqs.sort_by_key(|(eq, _)| eq.parse_order);
+    let mut eqs = all_model_equations(model);
+    eqs.extend(removed_equations());
+    eqs.sort_by_key(|eq| eq.parse_order);
 
     let mut seen = HashSet::new();
-    let mut diagnostics = Vec::new();
     let visibility = EquationVisibility::collect(model);
-    for (eq, removed) in eqs {
+    for eq in eqs {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return;
         }
         // Unknown model names are reported when this reader completes. An
         // eager constructor refusal prevents that flush, including earlier rows
@@ -421,19 +461,23 @@ fn check_undeclared_equations(model: &Model, orders: &mut Vec<usize>) -> Vec<Dia
         {
             continue;
         }
+        if eq.is_local {
+            *reads = None;
+        }
         for r in expression_reads(model, eq) {
             if crate::engine::control::cancelled() {
-                return Default::default();
+                return;
+            }
+            if let Some(names) = reads {
+                names[r.name.index()] = true;
+            }
+            // The captured use also proves visibility for a removed row.
+            // A later removal alone cannot establish an earlier declaration.
+            if visibility.contains(model, eq, r.name) {
+                continue;
             }
             let ref_name = model.name(r.name);
-            if is_skipped_ref(ref_name) {
-                continue;
-            }
-            // The declaration was live when this removed equation was written.
-            if removed && model.dropped_by_surgery_after(r.name, eq.span.start) {
-                continue;
-            }
-            if visibility.contains(eq, r.name)
+            if is_skipped_ref(ref_name)
                 || local_hides_unknown(model, eq, r.name, eq.parse_order, &pounds, &earliest)
             {
                 continue;
@@ -449,35 +493,82 @@ fn check_undeclared_equations(model: &Model, orders: &mut Vec<usize>) -> Vec<Dia
             if !seen.insert(r.name) {
                 continue;
             }
-            orders.push(equation_callback_order(model, eq, true));
-            diagnostics.push(undeclared_diag(
-                eq,
-                r.span,
-                ref_name,
-                r.name,
-                UndeclaredNames {
-                    local: &local_declared,
-                    shocks: &shocks,
-                    assigned: &assigned,
-                    exo: &exo_names,
-                    endo: &endo_names,
-                    params: &param_names,
-                    exo_underscore,
-                },
-            ));
+            let row = if sorted {
+                while written
+                    .first()
+                    .is_some_and(|r| r.equation.parse_order < eq.parse_order)
+                {
+                    if written.len().is_multiple_of(256) && crate::engine::control::cancelled() {
+                        return;
+                    }
+                    written = &written[1..];
+                }
+                written
+                    .first()
+                    .filter(|r| r.equation.parse_order == eq.parse_order)
+            } else {
+                written
+                    .iter()
+                    .find(|r| r.equation.parse_order == eq.parse_order)
+            };
+            let order = row
+                .and_then(|r| model.statements.get(r.statement_id))
+                .map_or(eq.active_tokens.end, |statement| statement.token_range.end);
+            visit(eq, r, order);
         }
     }
-    diagnostics
 }
 
 struct UndeclaredNames<'a> {
-    local: &'a HashSet<String>,
-    shocks: &'a HashSet<Name>,
-    assigned: &'a HashSet<Name>,
-    exo: &'a HashSet<String>,
-    endo: &'a HashSet<String>,
-    params: &'a HashSet<String>,
+    local: Vec<Spelling<'a>>,
+    shocks: HashSet<Name>,
+    assigned: HashSet<Name>,
+    exo: std::collections::BTreeSet<&'a str>,
+    endo: HashSet<&'a str>,
+    params: HashSet<&'a str>,
     exo_underscore: bool,
+}
+
+impl<'a> UndeclaredNames<'a> {
+    fn collect(model: &'a Model) -> Self {
+        #[cfg(test)]
+        SUGGESTION_INPUTS.set(SUGGESTION_INPUTS.get() + 1);
+        let shocks: HashSet<Name> = model.shocks_vars.iter().copied().collect();
+        let assigned: HashSet<Name> = model
+            .param_assignments
+            .iter()
+            .chain(&model.helper_assignments)
+            .map(|a| a.name)
+            .collect();
+        let exo_names: std::collections::BTreeSet<_> = model
+            .final_decls(&["varexo", "varexo_det"])
+            .iter()
+            .map(|d| model.name(d.name))
+            .collect();
+        let endo_names = model
+            .final_decls(&["var"])
+            .iter()
+            .map(|d| model.name(d.name))
+            .collect();
+        let param_names = model
+            .final_parameters()
+            .iter()
+            .map(|d| model.name(d.name))
+            .collect();
+        let exo_underscore = exo_names.iter().any(|e| e.ends_with('_'));
+        Self {
+            local: declared_symbol_names(model)
+                .into_iter()
+                .map(|n| Spelling::new(model.name(n)))
+                .collect(),
+            shocks,
+            assigned,
+            exo: exo_names,
+            endo: endo_names,
+            params: param_names,
+            exo_underscore,
+        }
+    }
 }
 
 /// Pound targets are binding names. Their written references stay available
@@ -492,13 +583,16 @@ fn expression_reads(model: &Model, eq: &Equation) -> Vec<IdentRef> {
     }
 }
 
-fn undeclared_diag(
+fn undeclared_diag<'a>(
     eq: &Equation,
     span: Span,
     ref_name: &str,
     ref_id: Name,
-    names: UndeclaredNames<'_>,
+    names: &'a UndeclaredNames<'_>,
+    lookup: &mut SingleDifference<'a>,
 ) -> Diagnostic {
+    #[cfg(test)]
+    SUGGESTION_QUERIES.set(SUGGESTION_QUERIES.get() + 1);
     let mut msg = format!("Undeclared identifier '{ref_name}' in equation");
     if !eq.name.is_empty() {
         msg.push_str(" '");
@@ -507,44 +601,37 @@ fn undeclared_diag(
     }
     msg.push('.');
 
-    let similar = find_similar_names(ref_name, names.local);
-    if !similar.is_empty() {
-        msg.push_str(" Did you mean: ");
-        msg.push_str(&similar.join(", "));
-        msg.push('?');
-    }
-
     let ref_matches_exo_pattern = ref_name.ends_with('_') && names.exo_underscore;
     let definite_decl = names.shocks.contains(&ref_id)
         || names.assigned.contains(&ref_id)
         || ref_matches_exo_pattern;
 
-    let mut is_typo_replace = false;
-    if !similar.is_empty() && !definite_decl {
-        let best = &similar[0];
-        if prefix_hamming_diffs(ref_name, best) <= 2 {
-            is_typo_replace = true;
-            msg = format!("Undeclared identifier '{ref_name}' in equation");
-            if !eq.name.is_empty() {
-                msg.push_str(" '");
-                msg.push_str(&eq.name);
-                msg.push('\'');
-            }
-            msg.push_str(&format!(
-                ". This is likely a typo for '{best}'. Fix: replace '{ref_name}' with '{best}'."
-            ));
-        }
-    }
+    // Only the first choice is displayed for an unambiguous typo. A
+    // definite declaration needs all three suggestions in its explanation.
+    let (similar, close_match) =
+        if !definite_decl && let Some(best) = lookup.best(ref_name, &names.local) {
+            (vec![best], true)
+        } else {
+            find_similar_names(ref_name, &names.local)
+        };
 
-    if !is_typo_replace {
+    if close_match && !definite_decl {
+        let best = similar[0];
+        msg.push_str(&format!(
+            " This is likely a typo for '{best}'. Fix: replace '{ref_name}' with '{best}'."
+        ));
+    } else {
+        if !similar.is_empty() {
+            msg.push_str(" Did you mean: ");
+            msg.push_str(&similar.join(", "));
+            msg.push('?');
+        }
         if names.shocks.contains(&ref_id) {
             msg.push_str(&format!(
                 " Since '{ref_name}' is referenced in the shocks block, it is an exogenous variable. Fix: add '{ref_name}' to the 'varexo' declaration."
             ));
         } else if ref_matches_exo_pattern {
-            let mut exo_sorted: Vec<&String> = names.exo.iter().collect();
-            exo_sorted.sort();
-            let sample: Vec<&str> = exo_sorted.iter().take(2).map(|s| s.as_str()).collect();
+            let sample: Vec<&str> = names.exo.iter().take(2).copied().collect();
             msg.push_str(&format!(
                 " Since '{ref_name}' follows the naming pattern of exogenous shock variables (like {}), it is likely an exogenous variable. Fix: add '{ref_name}' to the 'varexo' declaration.",
                 sample.join(", ")
@@ -603,7 +690,7 @@ fn undeclared_diag(
 #[derive(Default)]
 struct EquationVisibility {
     declarations: HashMap<Name, usize>,
-    captured_uses: HashMap<Name, Vec<usize>>,
+    captured_uses: std::cell::OnceCell<HashMap<Name, Vec<usize>>>,
     written_starts: HashMap<Name, u32>,
 }
 
@@ -623,29 +710,6 @@ impl EquationVisibility {
                 .entry(decl.name)
                 .and_modify(|earliest| *earliest = (*earliest).min(order))
                 .or_insert(order);
-        }
-        // Endogenous tags can declare a symbol without a separate Decl. Keep
-        // each known read's execution order, because macro spans can repeat.
-        for usage in &model.model_expression_uses {
-            if crate::engine::control::cancelled() {
-                return visibility;
-            }
-            if model
-                .symbol_kind_in_context(usage.name, usage.context)
-                .is_some()
-            {
-                visibility
-                    .captured_uses
-                    .entry(usage.name)
-                    .or_default()
-                    .push(usage.parse_order);
-            }
-        }
-        for orders in visibility.captured_uses.values_mut() {
-            if crate::engine::control::cancelled() {
-                return visibility;
-            }
-            orders.sort_unstable();
         }
         // Trend and epilogue visibility follows written source positions,
         // independently of the declaration and captured-use execution rules.
@@ -672,7 +736,33 @@ impl EquationVisibility {
         visibility
     }
 
-    fn contains(&self, equation: &Equation, name: Name) -> bool {
+    fn captured(model: &Model) -> HashMap<Name, Vec<usize>> {
+        let mut uses: HashMap<Name, Vec<usize>> = HashMap::new();
+        #[cfg(test)]
+        CAPTURED_SCANS.update(|n| n + 1);
+        // Endogenous tags can declare a symbol without a separate Decl. Keep
+        // each known read's execution order, because macro spans can repeat.
+        for usage in &model.model_expression_uses {
+            if crate::engine::control::cancelled() {
+                return uses;
+            }
+            if model
+                .symbol_kind_in_context(usage.name, usage.context)
+                .is_some()
+            {
+                uses.entry(usage.name).or_default().push(usage.parse_order);
+            }
+        }
+        for orders in uses.values_mut() {
+            if crate::engine::control::cancelled() {
+                return uses;
+            }
+            orders.sort_unstable();
+        }
+        uses
+    }
+
+    fn contains(&self, model: &Model, equation: &Equation, name: Name) -> bool {
         if self
             .declarations
             .get(&name)
@@ -684,24 +774,27 @@ impl EquationVisibility {
         {
             return true;
         }
-        self.captured_uses.get(&name).is_some_and(|orders| {
-            let first = orders.partition_point(|order| *order < equation.active_tokens.start);
-            orders
-                .get(first)
-                .is_some_and(|order| *order < equation.active_tokens.end)
-        })
+        self.captured_uses
+            .get_or_init(|| Self::captured(model))
+            .get(&name)
+            .is_some_and(|orders| {
+                let first = orders.partition_point(|order| *order < equation.active_tokens.start);
+                orders
+                    .get(first)
+                    .is_some_and(|order| *order < equation.active_tokens.end)
+            })
     }
 }
 
-fn visibility_decls(model: &Model) -> Vec<&Decl> {
-    let mut decls = Vec::new();
-    decls.extend(&model.endogenous);
-    decls.extend(&model.exogenous);
-    decls.extend(&model.deterministic_exogenous);
-    decls.extend(&model.parameters);
-    decls.extend(&model.model_local_variables);
-    decls.extend(&model.predetermined);
-    decls
+fn visibility_decls(model: &Model) -> impl Iterator<Item = &Decl> {
+    model
+        .endogenous
+        .iter()
+        .chain(&model.exogenous)
+        .chain(&model.deterministic_exogenous)
+        .chain(&model.parameters)
+        .chain(&model.model_local_variables)
+        .chain(&model.predetermined)
 }
 
 fn nested_or_equal(outer: Span, inner: Span) -> bool {
@@ -718,16 +811,6 @@ fn declared_symbol_names(model: &Model) -> HashSet<Name> {
         .collect()
 }
 
-fn all_declared_name_strings(model: &Model) -> HashSet<String> {
-    model
-        .endogenous
-        .iter()
-        .chain(&model.exogenous)
-        .chain(&model.parameters)
-        .map(|d| model.name(d.name).to_string())
-        .collect()
-}
-
 /// `true` when `name` is not an unknown symbol in `eq`'s tree.
 ///
 /// Same-tree `#` definitions hide it (an early use is E025, not E020). A
@@ -741,6 +824,9 @@ fn local_hides_unknown(
     pounds: &[HashSet<Name>],
     earliest: &HashMap<Name, usize>,
 ) -> bool {
+    if earliest.is_empty() && model.equation_surgery.is_empty() {
+        return false;
+    }
     let tree = equation_tree_index(model, eq);
     if pounds.get(tree).is_some_and(|pound| pound.contains(&name)) {
         return true;
@@ -790,44 +876,131 @@ fn model_local_name(model: &Model, eq: &Equation) -> Option<(Name, Span)> {
     model.exprs.walk_idents(id).next().map(|r| (r.name, r.span))
 }
 
-fn find_similar_names(name: &str, declared: &HashSet<String>) -> Vec<String> {
-    let name_lower = name.to_lowercase();
-    let name_len = name.chars().count();
-    let mut declared_sorted: Vec<&String> = declared.iter().collect();
-    declared_sorted.sort();
-    let mut candidates: Vec<(usize, String)> = Vec::new();
-    for d in declared_sorted {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let d_lower = d.to_lowercase();
-        if d_lower == name_lower {
-            continue;
-        }
-        let d_len = d.chars().count();
-        let len_delta = name_len.abs_diff(d_len);
-        if len_delta <= 2 {
-            let diffs = prefix_hamming_diffs(name, d);
-            if diffs <= 2 {
-                candidates.push((diffs, d.clone()));
-            }
-        } else if name_lower.starts_with(&d_lower) || d_lower.starts_with(&name_lower) {
-            candidates.push((len_delta, d.clone()));
-        }
-    }
-    candidates.sort();
-    candidates.into_iter().take(3).map(|(_, d)| d).collect()
+struct Spelling<'a> {
+    name: &'a str,
+    lower: String,
+    len: usize,
 }
 
-fn prefix_hamming_diffs(name: &str, other: &str) -> usize {
-    let name_lower: Vec<char> = name.to_lowercase().chars().collect();
-    let other_lower: Vec<char> = other.to_lowercase().chars().collect();
-    let mismatches = name_lower
-        .iter()
-        .zip(other_lower.iter())
-        .filter(|(a, b)| a != b)
-        .count();
-    mismatches + name.chars().count().abs_diff(other.chars().count())
+impl<'a> Spelling<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            lower: name.to_lowercase(),
+            len: name.chars().count(),
+        }
+    }
+
+    fn distance(&self, other: &Spelling<'_>) -> Option<usize> {
+        if self.lower == other.lower {
+            return None;
+        }
+        let delta = self.len.abs_diff(other.len);
+        if delta > 2 {
+            return (self.lower.starts_with(&other.lower) || other.lower.starts_with(&self.lower))
+                .then_some(delta);
+        }
+        let differences = self
+            .lower
+            .chars()
+            .zip(other.lower.chars())
+            .filter(|(a, b)| a != b)
+            .take(3 - delta)
+            .count();
+        (delta + differences <= 2).then_some(delta + differences)
+    }
+}
+
+/// Many unknowns after a declaration edit can differ by one character.
+/// Borrow the existing lowercase spellings for this check only. The general
+/// ranking still handles longer queries, Unicode and scores above one.
+#[derive(Default)]
+struct SingleDifference<'a> {
+    queries: usize,
+    words: HashMap<&'a [u8], &'a str>,
+    alphabet: Vec<u8>,
+}
+
+impl<'a> SingleDifference<'a> {
+    fn best(&mut self, name: &str, declared: &'a [Spelling<'_>]) -> Option<&'a str> {
+        if declared.len() < 256 || name.is_empty() || name.len() > 32 || !name.is_ascii() {
+            return None;
+        }
+        self.queries += 1;
+        // Amortize construction only after several requests. A single
+        // mistake in a large model needs no extra table.
+        if self.queries == 4 {
+            let mut used = [false; 128];
+            for (i, word) in declared.iter().enumerate() {
+                if (i % 256 == 0 && crate::engine::control::cancelled()) || !word.name.is_ascii() {
+                    return None;
+                }
+                if word.len > 33 {
+                    continue;
+                }
+                for byte in word.lower.bytes() {
+                    used[byte as usize] = true;
+                }
+                let best = self.words.entry(word.lower.as_bytes()).or_insert(word.name);
+                *best = word.name.min(*best);
+            }
+            self.alphabet = (0..128).filter(|&b| used[b as usize]).collect();
+        }
+        if self.alphabet.is_empty() {
+            return None;
+        }
+        // With this distance metric a score of one requires exactly one
+        // substitution or a one-byte difference at the end. Equal folded
+        // spellings are excluded. The written name breaks all ties.
+        let mut bytes = name.as_bytes().to_ascii_lowercase();
+        let mut best = self.words.get(&bytes[..bytes.len() - 1]).copied();
+        bytes.push(0);
+        for i in 0..bytes.len() {
+            let old = bytes[i];
+            let len = name.len().max(i + 1);
+            for &byte in &self.alphabet {
+                if i < name.len() && byte == old {
+                    continue;
+                }
+                bytes[i] = byte;
+                if let Some(&other) = self.words.get(&bytes[..len]) {
+                    best = Some(best.map_or(other, |prior| prior.min(other)));
+                }
+            }
+            bytes[i] = old;
+        }
+        best
+    }
+}
+
+fn find_similar_names<'a>(name: &str, declared: &[Spelling<'a>]) -> (Vec<&'a str>, bool) {
+    let query = Spelling::new(name);
+    // Maintain the first three by distance and written spelling. A query
+    // need not sort the declarations or allocate a string per candidate.
+    let mut best = [(usize::MAX, ""); 3];
+    for (i, d) in declared.iter().enumerate() {
+        if i % 256 == 0 && crate::engine::control::cancelled() {
+            return Default::default();
+        }
+        #[cfg(test)]
+        SPELLING_TRIES.set(SPELLING_TRIES.get() + 1);
+        let Some(score) = query.distance(d) else {
+            continue;
+        };
+        let item = (score, d.name);
+        let at = best.partition_point(|&prior| prior < item);
+        if at < best.len() {
+            best[at..].rotate_right(1);
+            best[at] = item;
+        }
+    }
+    let close = best[0].0 <= 2;
+    let names = best
+        .into_iter()
+        .take_while(|(cost, _)| *cost != usize::MAX)
+        .map(|(_, name)| name)
+        .collect();
+    (names, close)
 }
 
 fn is_skipped_ref(name: &str) -> bool {
@@ -879,7 +1052,276 @@ fn is_skipped_ref(name: &str) -> bool {
 #[cfg(test)]
 mod visibility_index_tests {
     use super::*;
+
+    #[test]
+    fn typo_suggestions_match_exhaustive_ranking_regardless_of_declaration_order() {
+        // Equal scores must retain the lexical tie-break. Long prefix matches
+        // can fill the list, but not displace a closer spelling.
+        let names = [
+            "rhoa_", "rhob_", "Rhoc_", "rhod_", "rho_", "rho_long", "rate_", "aa", "A",
+        ];
+        for offset in 0..names.len() {
+            let mut declared = names;
+            declared.rotate_left(offset);
+            for query in [
+                "rhox_",
+                "rhoz_",
+                "rh_",
+                "RHO_",
+                "rate_more_",
+                "a_",
+                "missing_",
+            ] {
+                let mut rank = Vec::new();
+                let needle = query.to_lowercase();
+                for d in declared.into_iter().chain(["anchor", "shock_"]) {
+                    let lower = d.to_lowercase();
+                    let extra = needle.len().abs_diff(lower.len());
+                    let distance = extra
+                        + needle
+                            .bytes()
+                            .zip(lower.bytes())
+                            .filter(|(x, y)| x != y)
+                            .count();
+                    if needle != lower
+                        && (distance <= 2
+                            || needle.starts_with(&lower)
+                            || lower.starts_with(&needle))
+                    {
+                        rank.push((distance, d));
+                    }
+                }
+                rank.sort();
+                let expected = rank
+                    .into_iter()
+                    .take(3)
+                    .map(|(_, d)| d)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let text = format!(
+                    "var anchor; varexo shock_; parameters {}; model; anchor={query}; end;",
+                    declared.join(" ")
+                );
+                let rows = check_e020(&parse(&text));
+                let error = rows
+                    .iter()
+                    .find(|d| d.code == "E020")
+                    .unwrap_or_else(|| panic!("{text}: {rows:?}"));
+                let actual = error
+                    .message
+                    .split_once("Did you mean: ")
+                    .and_then(|(_, s)| s.split_once('?'))
+                    .map(|(s, _)| s)
+                    .unwrap_or("");
+                assert_eq!(actual, expected, "{text}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn declared_equation_reads_do_not_build_a_second_use_index() {
+        // An ordinary declaration proves visibility for every later
+        // equation. An earlier use before a tagged declaration stays unknown.
+        for n in [1, 17, 257] {
+            for tag in [false, true] {
+                let head = if tag {
+                    "var x; model; x=z; end; model; [endogenous='z'] z=1; end; model;"
+                } else {
+                    "var x z; model; z=1;"
+                };
+                let text = format!("{head} x=z{}; end;", "+z(-1)".repeat(n));
+                let model = parse(&text);
+                CAPTURED_SCANS.set(0);
+                let rows = check_e020(&model);
+                assert_eq!(rows.len(), usize::from(tag), "{text}: {rows:?}");
+                if let Some(row) = rows.first() {
+                    assert_eq!(row.code, "E020");
+                    assert_eq!(row.span.start as usize, text.find("=z").unwrap() + 1);
+                }
+                assert_eq!(CAPTURED_SCANS.get(), usize::from(tag), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_values_keep_checked_names_but_edits_to_reads_recheck_them() {
+        // W020 counts written reads even when construction drops a term.
+        // Replacing a name must invalidate the clean result and any use set.
+        use crate::engine::diagnostics::check_w010::{WRITTEN_WALKS, check_w020};
+        use crate::engine::workspace::Workspace;
+        for (a, b) in [("x", "y"), ("output", "income")] {
+            let mut ws = Workspace::new();
+            for (i, (value, ref_name)) in [
+                (1, b),
+                (2, b),
+                (3, b),
+                (3, "missing"),
+                (3, a),
+                (7, a),
+                (7, b),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let source = format!(
+                    "var {a} {b}; parameters p; p={value}; model; {a}=p*{a}(-1)+0*{ref_name}; {a}=1; end;"
+                );
+                let fresh = parse(&source);
+                let expected = crate::analyze(&fresh);
+                let unused = check_w020(&fresh);
+                assert_eq!(unused.is_empty(), ref_name == b, "{source}: {unused:?}");
+                ws.update_document("root.mod", &source);
+                let model = ws.get_model("root.mod").unwrap();
+                EQUATION_PASSES.set(0);
+                WRITTEN_WALKS.set(0);
+                let actual = crate::analyze(model);
+                assert_eq!(actual, expected, "{source}");
+                assert_eq!(
+                    actual.iter().any(|d| d.code == "E020"),
+                    ref_name == "missing",
+                    "{source}"
+                );
+                assert_eq!(check_w020(model), unused, "{source}");
+                assert_eq!(
+                    EQUATION_PASSES.get(),
+                    usize::from(!matches!(i, 1 | 2 | 5)),
+                    "{source}"
+                );
+                if ref_name != "missing" {
+                    assert_eq!(WRITTEN_WALKS.get(), 0, "{source}");
+                }
+                let mut owned = model.clone();
+                owned.equations.clear();
+                assert!(check_w020(&owned).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_and_parse_coverage_share_equation_checks_in_either_order() {
+        // A warm coverage read must preserve every refusal and its first
+        // execution, without collecting spelling suggestions on a clean model.
+        use crate::engine::analysis::named_callbacks;
+        for body in [
+            "x=rho*x(-1);",
+            "x=rah+x(-1);",
+            "x=rah; x=oops;",
+            "x=tmp; # tmp=1;",
+        ] {
+            let source = format!("var x; parameters rho; model; {body} end;");
+            let fresh = parse(&source);
+            let expected = check_e020(&fresh);
+            let refusal = named_callbacks::collect(&fresh).refusal.clone();
+            for coverage_first in [false, true] {
+                let model = crate::engine::analysis::snapshot(parse(&source));
+                EQUATION_PASSES.set(0);
+                SUGGESTION_INPUTS.set(0);
+                if coverage_first {
+                    named_callbacks::collect(&model);
+                }
+                let actual: Vec<_> = crate::analyze(&model)
+                    .into_iter()
+                    .filter(|r| matches!(r.code.as_str(), "E020" | "E023" | "E024" | "E025"))
+                    .collect();
+                assert_eq!(actual, expected, "{source}");
+                let observed = named_callbacks::collect(&model);
+                let first = |r: &crate::engine::diagnostics::parse_preflight::ParseRefusal| {
+                    (r.order, r.span, r.cause.clone())
+                };
+                assert_eq!(
+                    observed.refusal.as_ref().map(first),
+                    refusal.as_ref().map(first),
+                    "{source}"
+                );
+                assert_eq!(
+                    EQUATION_PASSES.get(),
+                    1,
+                    "{source}: coverage first {coverage_first}"
+                );
+                assert_eq!(
+                    SUGGESTION_INPUTS.get(),
+                    usize::from(expected.iter().any(|d| d.code == "E020")),
+                    "{source}"
+                );
+            }
+        }
+    }
     use crate::engine::language::parser::parse;
+
+    #[test]
+    fn repeated_one_letter_typos_do_not_compare_every_pair_of_names() {
+        // Changing one letter, adding a suffix or dropping a suffix all
+        // score one. Preserve the original case-sensitive tie-break.
+        for count in [256, 1024] {
+            let mut declared: Vec<_> = (0..count).map(|n| format!("v{n:04}")).collect();
+            declared.extend(["V0001", "a1234", "a12345", "q00", "q0002", "Z007"].map(String::from));
+            let mut queries: Vec<_> = (0..count).map(|n| format!("w{n:04}")).collect();
+            queries
+                .extend(["a123", "a1234x", "q000", "Z0078", "v0001x", "other"].map(String::from));
+            let mut text = format!("var {}; model;\n", declared.join(" "));
+            for (i, name) in queries.iter().enumerate() {
+                text.push_str(&format!("v{:04}={name};\n", i % count));
+            }
+            text.push_str("end;");
+            let model = parse(&text);
+            SPELLING_TRIES.set(0);
+            let rows = check_e020(&model);
+            let tries = SPELLING_TRIES.get();
+            assert_eq!(rows.len(), queries.len(), "{count}");
+            let spellings: Vec<_> = declared.iter().map(|v| Spelling::new(v)).collect();
+            for (name, row) in queries.iter().zip(rows) {
+                let (expected, close) = find_similar_names(name, &spellings);
+                if close {
+                    let best = expected[0];
+                    assert!(
+                        row.message.contains(&format!("typo for '{best}'")),
+                        "{row:?} {expected:?}"
+                    );
+                } else {
+                    assert!(!row.message.contains("likely a typo"), "{row:?}");
+                }
+            }
+            assert!(
+                tries < declared.len() * 10,
+                "{tries} full comparisons for {count} names"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_refusal_prepares_only_the_first_message_until_diagnostics_are_requested() {
+        // Coverage must neither format a model's worth of suggestions nor
+        // install a truncated diagnostic result when full rows cannot fit.
+        use crate::engine::analysis::named_callbacks;
+        for count in [512, 769] {
+            for split in [false, true] {
+                let mut source = String::from("var actual; model;\n");
+                for i in 0..count {
+                    if split && i == count / 2 {
+                        source.push_str("end;\nmodel;\n");
+                    }
+                    source.push_str(&format!("actual=typo{i};\n"));
+                }
+                source.push_str("end;");
+                let model = crate::engine::analysis::snapshot(parse(&source));
+                SUGGESTION_QUERIES.set(0);
+                let coverage = named_callbacks::collect(&model);
+                assert_eq!(SUGGESTION_QUERIES.get(), 1, "{count} {split}");
+                assert!(coverage.equation_diagnostics.is_none());
+                let refusal = coverage.refusal.as_ref().unwrap();
+                let rows: Vec<_> = crate::analyze(&model)
+                    .into_iter()
+                    .filter(|row| row.code == "E020")
+                    .collect();
+                assert_eq!(rows.len(), count, "{count} {split}");
+                assert_eq!(refusal.cause, rows[0].message);
+                assert_eq!(refusal.span, rows[0].span);
+                for (i, row) in rows.iter().enumerate() {
+                    assert!(row.message.contains(&format!("'typo{i}'")), "{row:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn late_declarations_do_not_hide_earlier_macro_copy_unknowns() {

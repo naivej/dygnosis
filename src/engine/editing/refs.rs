@@ -73,46 +73,66 @@ pub fn rename_in_text(src: &str, old: &str, new: &str) -> String {
     out
 }
 
-/// Identifier immediately before the parenthesis that contains `byte_offset`.
-pub fn option_owner_at(src: &str, byte_offset: u32) -> Option<String> {
-    let tokens = tokenize(src);
-    let mut owners: Vec<String> = Vec::new();
-    let mut last_ident: Option<String> = None;
-    for tok in &tokens {
-        if tok.kind == TokenKind::Eof {
-            break;
-        }
-        if tok.span.start >= byte_offset {
-            break;
-        }
-        match tok.kind {
-            TokenKind::Semi => {
-                owners.clear();
-                last_ident = None;
-            }
-            TokenKind::Ident => {
-                last_ident = Some(tok.text(src).to_string());
-            }
-            TokenKind::LParen => {
-                owners.push(last_ident.take().unwrap_or_default());
-            }
-            TokenKind::RParen => {
-                owners.pop();
-                last_ident = None;
-            }
-            _ => {
-                last_ident = None;
-            }
-        }
+/// The same raw lexer result and cursor can answer all lexical requests for
+/// one source position. Never mix written tokens with expanded positions.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceCursor<'a> {
+    pub text: &'a str,
+    pub byte: u32,
+    pub tokens: &'a [Token],
+}
+
+impl<'a> SourceCursor<'a> {
+    pub(crate) fn ident(self) -> Option<(String, Span)> {
+        let span = ident_span_at(self.tokens, self.byte)?;
+        Some((
+            self.text
+                .get(span.start as usize..span.end as usize)?
+                .into(),
+            span,
+        ))
     }
-    let cmd = owners.last()?;
-    if cmd.is_empty() {
+
+    /// The nearest unmatched '(' wins. A semicolon clears even unclosed
+    /// outer groups, so no preceding statement needs to be visited.
+    pub(crate) fn enclosing_open(self) -> Option<usize> {
+        let end = self
+            .tokens
+            .partition_point(|tok| tok.span.start < self.byte);
+        let mut depth = 0usize;
+        for (i, token) in self.tokens[..end].iter().enumerate().rev() {
+            match token.kind {
+                TokenKind::Semi => return None,
+                TokenKind::RParen => depth += 1,
+                TokenKind::LParen if depth == 0 => return Some(i),
+                TokenKind::LParen => depth -= 1,
+                _ => {}
+            }
+        }
         None
-    } else {
-        Some(cmd.clone())
+    }
+
+    pub(crate) fn option_owner(self) -> Option<&'a str> {
+        let token = self.tokens.get(self.enclosing_open()?.checked_sub(1)?)?;
+        (token.kind == TokenKind::Ident).then(|| token.text(self.text))
+    }
+
+    pub(crate) fn option_command(self) -> Option<String> {
+        let owner = self.option_owner()?;
+        crate::engine::catalog::is_known_command(owner).then(|| owner.to_ascii_lowercase())
     }
 }
 
+/// Identifier immediately before the parenthesis that contains `byte_offset`.
+pub fn option_owner_at(src: &str, byte_offset: u32) -> Option<String> {
+    SourceCursor {
+        text: src,
+        byte: byte_offset,
+        tokens: &tokenize(src),
+    }
+    .option_owner()
+    .map(str::to_owned)
+}
 /// True when `name` appears in the parenthesis group that contains `byte_offset`.
 /// The innermost group wins. A `;` closes any open groups before it.
 pub fn enclosing_paren_has_ident(src: &str, byte_offset: u32, name: &str) -> bool {
@@ -148,14 +168,13 @@ pub fn enclosing_paren_has_ident(src: &str, byte_offset: u32, name: &str) -> boo
 
 /// Command name if `byte_offset` sits inside a known command's parenthesised option list.
 pub fn option_command_at(src: &str, byte_offset: u32) -> Option<String> {
-    let cmd = option_owner_at(src, byte_offset)?;
-    if crate::engine::catalog::is_known_command(&cmd) {
-        Some(cmd.to_ascii_lowercase())
-    } else {
-        None
+    SourceCursor {
+        text: src,
+        byte: byte_offset,
+        tokens: &tokenize(src),
     }
+    .option_command()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +201,54 @@ mod tests {
     }
 
     #[test]
+    fn option_owners_match_the_forward_stack_for_unfinished_and_nested_groups() {
+        // Reverse lookup must preserve the innermost owner at every cursor,
+        // including unmatched closers, statement resets and quoted delimiters.
+        for head in ["", "outer(", "x();outer(inner(", "bad))(", "outer(a;"] {
+            for body in [
+                "",
+                "light",
+                "foo(')')",
+                "child(α",
+                "x, (",
+                "/* ( */ child(",
+                "x;new(",
+            ] {
+                for tail in ["", ")", "));", "(", ";tail("] {
+                    let text = format!("{head}{body}{tail}");
+                    let tokens = tokenize(&text);
+                    let mut groups = Vec::new();
+                    let mut previous = None;
+                    let mut next = tokens.iter().peekable();
+                    for byte in 0..=text.len() as u32 {
+                        while let Some(token) = next.next_if(|token| token.span.start < byte) {
+                            match token.kind {
+                                TokenKind::LParen => groups.push(previous),
+                                TokenKind::RParen => {
+                                    groups.pop();
+                                }
+                                TokenKind::Semi => groups.clear(),
+                                _ => {}
+                            }
+                            previous = (token.kind == TokenKind::Ident).then(|| token.text(&text));
+                        }
+                        let cursor = SourceCursor {
+                            text: &text,
+                            tokens: &tokens,
+                            byte,
+                        };
+                        assert_eq!(
+                            cursor.option_owner(),
+                            groups.last().copied().flatten(),
+                            "{text:?} at {byte}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn enclosing_paren_sees_heterogeneity_on_either_side_of_overwrite() {
         let before = "shocks(heterogeneity=d, overwrite);";
         let on_overwrite = before.find("overwrite").unwrap() as u32;
@@ -204,6 +271,40 @@ mod tests {
             on_overwrite,
             "heterogeneity"
         ));
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn rename_checks_the_whole_spelling_without_copying_long_candidates() {
+        // Classification used to allocate a lowercase copy for each proposed
+        // name. Prefixes can be reserved without reserving the whole name.
+        use crate::retained_memory::{Owner, Scope};
+        let owner = Owner::new();
+        let before = owner.peak_bytes();
+        for word in [
+            "exp",
+            "Log10",
+            "fLoOr",
+            "NaN",
+            "Expectation",
+            "steady_state",
+            "PAC_Target_Nonstationary",
+            "VAR_Expectation",
+            "Identification",
+            "varobs",
+        ] {
+            for name in [
+                word.to_owned(),
+                word.to_ascii_uppercase(),
+                word.to_ascii_lowercase(),
+            ] {
+                let longer = format!("{name}_{}", "x".repeat(2048));
+                let _scope = Scope::enter(owner.clone());
+                assert!(!is_legal_ident(&name), "{name}");
+                assert!(is_legal_ident(&longer), "{longer}");
+            }
+        }
+        assert_eq!(owner.peak_bytes(), before);
     }
 
     #[test]

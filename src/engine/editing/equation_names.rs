@@ -75,11 +75,7 @@ pub(crate) fn equation_name_plan_captured(
 }
 
 fn captured_context_is_current(ws: &mut Workspace, root: &str, context: &WritingContext) -> bool {
-    let root_key = if ws.is_overlay_only() {
-        root.to_owned()
-    } else {
-        crate::engine::workspace::include_resolver::normalize_uri(root)
-    };
+    let root_key = ws.document_key(root);
     !context.statement_ids.is_empty()
         && !context.rows.ids().is_empty()
         && context.root == root_key
@@ -724,27 +720,41 @@ fn group_close(source: &str, open: usize, delimiter: u8) -> Option<usize> {
     None
 }
 
-fn group_closes(tokens: &[Token]) -> HashMap<usize, usize> {
-    // Each delimiter kind has its own nesting depth, as in group_close. Keep
-    // that behavior for unfinished or crossed groups during editor recovery.
+/// Keep only groups touching the cursor. Parentheses and brackets have
+/// independent stacks so crossed or unfinished edits keep their old meaning.
+fn completion_groups(tokens: &[Token], cursor: usize) -> Vec<(usize, Option<usize>)> {
     let mut parentheses = Vec::new();
     let mut brackets = Vec::new();
-    let mut closes = HashMap::new();
-    for token in tokens {
+    let mut groups = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let at = token.span.start as usize;
+        if at >= cursor && parentheses.is_empty() && brackets.is_empty() {
+            break;
+        }
         let stack = match token.kind {
             TokenKind::LParen | TokenKind::RParen => &mut parentheses,
             TokenKind::LBrack | TokenKind::RBrack => &mut brackets,
             _ => continue,
         };
         if matches!(token.kind, TokenKind::LParen | TokenKind::LBrack) {
-            stack.push(token.span.start as usize);
-        } else if let Some(open) = stack.pop() {
-            closes.insert(open, token.span.start as usize);
+            stack.push(i);
+        } else if let Some(open) = stack.pop()
+            && at + 1 >= cursor
+            && (tokens[open].span.start as usize) < cursor
+        {
+            groups.push((open, Some(at)));
         }
     }
-    closes
+    groups.extend(
+        parentheses
+            .into_iter()
+            .chain(brackets)
+            .filter(|&i| (tokens[i].span.start as usize) < cursor)
+            .map(|i| (i, None)),
+    );
+    groups.sort_unstable_by_key(|&(index, _)| std::cmp::Reverse(index));
+    groups
 }
-
 /// Read keys as lexer tokens so comments and unrelated quoted values cannot
 /// become metadata. A nonempty written macro string is never flattened.
 fn literal_value(source: &str, open: usize, close: usize, key: &str, value: &str) -> ExistingName {
@@ -837,11 +847,13 @@ pub(crate) fn metadata_completion(
     cursor: u32,
 ) -> Option<MetadataCompletion> {
     ws.input_revision(root)?;
-    let file = crate::engine::workspace::include_resolver::normalize_uri(file);
-    let source = ws.get_source(&file)?.to_string();
-    let sites = completion_sites(&source, cursor as usize);
+    let file = ws.document_key(file);
+    let doc = ws.source_document(root, &file)?;
+    let source = doc.source();
+    let tokens = doc.written_tokens();
+    let sites = completion_sites_in(source, cursor as usize, &tokens);
     let expression_end = sites.iter().any(|site| site.group.is_none())
-        && copied_model_leaf_end(ws, root, &file, &source, cursor);
+        && copied_model_leaf_end(ws, root, &file, source, cursor, &tokens);
     for site in sites {
         if expression_end && site.group.is_none() {
             continue;
@@ -851,10 +863,10 @@ pub(crate) fn metadata_completion(
         let proof = site.completion(&file, COMPLETION_PROOF);
         let mut candidate = ws.snapshot_with_root_settings(root);
         apply_edits(&mut candidate, std::slice::from_ref(&proof.edit))?;
-        let Some(mut model) = candidate.get_effective_model(root).cloned() else {
+        let Some(mut model) = candidate.effective_model_snapshot(root) else {
             continue;
         };
-        let Some(mut report) = candidate.expand_report(root).cloned() else {
+        let Some(mut report) = candidate.expand_report_snapshot(root) else {
             continue;
         };
         let proof_value = Span::new(
@@ -883,8 +895,8 @@ pub(crate) fn metadata_completion(
         {
             let repaired = format!("{};", candidate.get_source(&file)?);
             candidate.update_document(&file, repaired);
-            model = candidate.get_effective_model(root)?.clone();
-            report = candidate.expand_report(root)?.clone();
+            model = candidate.effective_model_snapshot(root)?;
+            report = candidate.expand_report_snapshot(root)?;
         }
         if !report.model_map.complete
             || crate::engine::diagnostics::check_writing::model_structure_incomplete(&model)
@@ -927,9 +939,9 @@ pub(crate) fn metadata_completion(
                     continue;
                 }
                 let original_groups =
-                    leading_groups(&source, origin.written_span.start as usize, original_end);
+                    leading_groups(source, origin.written_span.start as usize, original_end);
                 if original_groups.iter().any(|&(open, close)| {
-                    match literal_value(&source, open, close, "name", COMPLETION_PROOF) {
+                    match literal_value(source, open, close, "name", COMPLETION_PROOF) {
                         ExistingName::Kept => true,
                         ExistingName::Empty { .. } => site.group != Some(open),
                         ExistingName::None => false,
@@ -1013,10 +1025,12 @@ fn copied_model_leaf_end(
     file: &str,
     source: &str,
     cursor: u32,
+    tokens: &[Token],
 ) -> bool {
-    let Some(raw) = metadata_tokens(source)
-        .into_iter()
-        .find(|token| token.kind == TokenKind::Ident && token.span.end == cursor)
+    let index = tokens.partition_point(|token| token.span.end < cursor);
+    let Some(raw) = tokens
+        .get(index)
+        .filter(|token| token.kind == TokenKind::Ident && token.span.end == cursor)
     else {
         return false;
     };
@@ -1199,32 +1213,33 @@ fn declaration_value_span(source: &str, symbol: Span) -> Option<Span> {
     })
 }
 
+#[cfg(test)]
 fn completion_sites(source: &str, cursor: usize) -> Vec<CompletionSite> {
-    if cursor > source.len()
-        || !source.is_char_boundary(cursor)
-        || cursor_in_comment(source, cursor)
-    {
+    completion_sites_in(source, cursor, &metadata_tokens(source))
+}
+
+fn completion_sites_in(source: &str, cursor: usize, tokens: &[Token]) -> Vec<CompletionSite> {
+    if cursor > source.len() || !source.is_char_boundary(cursor) {
         return Vec::new();
     }
-    let tokens = metadata_tokens(source);
-    let closes = group_closes(&tokens);
+    let groups = completion_groups(tokens, cursor);
+    let at = tokens.partition_point(|token| token.span.end <= cursor as u32);
+    let inside_token = tokens
+        .get(at)
+        .is_some_and(|token| token.span.start < cursor as u32);
+    if (inside_token && groups.is_empty()) || cursor_in_comment(source, cursor) {
+        return Vec::new();
+    }
     let mut sites = Vec::new();
     let mut inside_group = false;
-    for token in tokens
-        .iter()
-        .rev()
-        .filter(|token| token.span.start < cursor as u32)
-    {
+    for (index, close) in groups {
+        let token = &tokens[index];
         let (kind, key, delimiter) = match token.kind {
             TokenKind::LBrack => (MetadataKind::Equation, "name", b']'),
             TokenKind::LParen => (MetadataKind::Declaration, "long_name", b')'),
             _ => continue,
         };
         let open = token.span.start as usize;
-        let close = closes.get(&open).copied();
-        if close.is_some_and(|close| cursor > close + 1) {
-            continue;
-        }
         inside_group |= close.is_none_or(|close| cursor <= close);
         if let Some(site) = group_completion_site(source, cursor, open, close, kind, key, delimiter)
         {
@@ -1233,11 +1248,7 @@ fn completion_sites(source: &str, cursor: usize) -> Vec<CompletionSite> {
     }
     // Ordinary insertion requires a token boundary. Strings, TeX, macro
     // expressions, and identifiers being typed do not become metadata sites.
-    if inside_group
-        || tokens
-            .iter()
-            .any(|token| token.span.start < cursor as u32 && (cursor as u32) < token.span.end)
-    {
+    if inside_group || inside_token {
         return sites;
     }
     sites.push(CompletionSite {
@@ -1582,18 +1593,27 @@ mod tests {
             "@#define text = \"[(])\"\nvar y; model; y=y(-1); [name='x']y=0; end;",
         ] {
             let tokens = tokenize(source);
-            let closes = group_closes(&tokens);
-            for token in tokens {
-                let delimiter = match token.kind {
-                    TokenKind::LParen => b')',
-                    TokenKind::LBrack => b']',
-                    _ => continue,
-                };
-                let open = token.span.start as usize;
+            for cursor in 0..=source.len() {
+                let expected: Vec<_> = tokens
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(index, token)| {
+                        let delimiter = match token.kind {
+                            TokenKind::LParen => b')',
+                            TokenKind::LBrack => b']',
+                            _ => return None,
+                        };
+                        let open = token.span.start as usize;
+                        let close = group_close(source, open, delimiter);
+                        (open < cursor && close.is_none_or(|close| cursor <= close + 1))
+                            .then_some((index, close))
+                    })
+                    .collect();
                 assert_eq!(
-                    closes.get(&open).copied(),
-                    group_close(source, open, delimiter),
-                    "{source} at {open}"
+                    completion_groups(&tokens, cursor),
+                    expected,
+                    "{source} at {cursor}"
                 );
             }
         }

@@ -1,12 +1,12 @@
 //! W130–W131 steady-state order, W140 linear-model operators, W150 deprecations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::diagnostics::{Diagnostic, Severity};
 use crate::engine::language::expr::{BinOp, ExprId, ExprKind};
 use crate::engine::language::intern::Name;
 use crate::engine::language::model::{DeprecatedOption, Equation, Model, PolicyCommand};
-use crate::engine::language::span::{LineIndex, Span};
+use crate::engine::language::span::Span;
 
 const SPECIAL_CALLS: &[&str] = &["abs", "max", "min", "sign"];
 
@@ -42,8 +42,11 @@ pub fn check_w130(model: &Model) -> Vec<Diagnostic> {
     let mut diagnostics = check_ss_target_types(model);
     diagnostics.extend(check_ss_order(model));
     diagnostics.extend(check_static_dynamic_tags(model));
-    diagnostics.extend(check_w200(model));
-    diagnostics.extend(check_linear_ops(model));
+    diagnostics.extend(super::equation_check(
+        model,
+        &model.history.checked_operators,
+        || check_operators(model),
+    ));
     diagnostics.extend(check_w150(model));
     diagnostics.extend(check_e238(model));
     diagnostics.extend(check_w201(model));
@@ -270,54 +273,163 @@ fn check_static_dynamic_tags(model: &Model) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn check_w200(model: &Model) -> Vec<Diagnostic> {
-    if !model.is_stochastic_context() {
-        return Vec::new();
-    }
-    // Official `isUnaryOpUsed` / `isBinaryOpUsed` walk the whole DataTree,
-    // including `#` model-local RHS nodes.
-    for eq in &model.equations {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        for id in [eq.lhs_expr, eq.rhs_expr].into_iter().flatten() {
-            if crate::engine::control::cancelled() {
-                return Default::default();
+#[cfg(test)]
+thread_local! { pub(crate) static LINEAR_WALKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+thread_local! { static OPERATOR_VISITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+#[test]
+fn operator_checks_visit_each_occurrence_once_and_keep_precedence() {
+    // Checking each binary operand from its root made long linear sums
+    // quadratic. Preserve the first nonsmooth target and the distinction
+    // between parameters, endogenous names, shocks and derived locals.
+    for n in [1, 13, 141] {
+        let sum = vec!["p"; n].join("+");
+        for (term, expected) in [
+            ("p*y(-1)", vec![]),
+            ("y*y", vec!["W140"]),
+            ("y^1", vec![]),
+            ("y^2", vec!["W140"]),
+            ("abs(p)", vec!["W200"]),
+            ("y*y+abs(e)", vec!["W200", "E211"]),
+            ("max(y,e)", vec!["W200", "E210"]),
+            ("(p>=y)+abs(e)", vec!["W200", "E210"]),
+            ("steady_state(abs(y))", vec![]),
+            ("abs(u)", vec!["W200", "W140"]),
+            ("abs(diff(y))", vec!["W200"]),
+            ("diff(abs(y))", vec!["W200", "E210"]),
+        ] {
+            let text = format!(
+                "var y; varexo e; parameters p; model(linear); #u=y; y={sum}+{term}; end; stoch_simul;"
+            );
+            let model = crate::parse(&text);
+            OPERATOR_VISITS.set(0);
+            let rows = check_w130(&model);
+            let codes: Vec<_> = rows
+                .iter()
+                .map(|row| row.code.as_str())
+                .filter(|code| matches!(*code, "W140" | "W200" | "E210" | "E211"))
+                .collect();
+            assert_eq!(codes, expected, "{text}: {rows:?}");
+            if n > 100 {
+                let visits = OPERATOR_VISITS.get();
+                assert!(
+                    visits > 0 && visits <= model.exprs.len(),
+                    "{visits} visits to {} expressions, {term}",
+                    model.exprs.len()
+                );
             }
-            if let Some(span) = first_nonsmooth(model, id) {
-                return vec![Diagnostic::new(span, Severity::Warning, "W200", W200_MSG)];
-            }
         }
     }
-    Vec::new()
 }
 
-fn check_linear_ops(model: &Model) -> Vec<Diagnostic> {
-    if !model.is_linear {
-        return Vec::new();
+#[cfg(test)]
+#[test]
+fn operator_diagnostics_keep_the_winning_range_and_suppress_only_matching_lines() {
+    // Terms can supply a W200 before the operator responsible for the
+    // linearity failure. Keep that distinct range, the side and category
+    // priorities, and one report for each operator per physical line.
+    for (expression, target, code, label) in [
+        ("y=y*y+abs(u)", "abs(u)", "W140", "abs"),
+        ("y=abs(u)+sign(e)+abs(y)", "sign(e)", "E211", ""),
+        ("y=y*y+max(e,y)", "max(e,y)", "E210", ""),
+        ("y*y=abs(y)", "y*y", "W140", "*"),
+        ("y=log(y)/u", "log(y)/u", "W140", "/"),
+        ("y=u>=p", "u>=p", "W140", "comparison"),
+    ] {
+        for gap in [" ", "\n", "\r\n"] {
+            for mode in ["", "stoch_simul;"] {
+                let text = format!(
+                    "var y; varexo e; parameters p; model(linear); #u=y; y=abs(p); {expression};{gap}{expression}; y=y^2; end; {mode}"
+                );
+                let model = crate::parse(&text);
+                let rows = check_w130(&model);
+                let mut expected = Vec::new();
+                if !mode.is_empty() {
+                    expected.push(("W200", text.find("abs(p)").unwrap(), "abs(p)", ""));
+                }
+                let count = if gap == " " { 1 } else { 2 };
+                for (start, _) in text.match_indices(expression).take(count) {
+                    expected.push((
+                        code,
+                        start + expression.find(target).unwrap(),
+                        target,
+                        label,
+                    ));
+                }
+                expected.push(("W140", text.find("y^2").unwrap(), "y^2", "^"));
+                let actual: Vec<_> = rows
+                    .iter()
+                    .filter(|d| matches!(d.code.as_str(), "W200" | "W140" | "E210" | "E211"))
+                    .collect();
+                assert_eq!(actual.len(), expected.len(), "{text}: {actual:?}");
+                for (d, (wanted, start, target, label)) in actual.into_iter().zip(expected) {
+                    assert_eq!(d.code, wanted, "{text}");
+                    assert_eq!(
+                        d.span.start as usize..d.span.end as usize,
+                        start..start + target.len(),
+                        "{text}"
+                    );
+                    if !label.is_empty() {
+                        assert!(
+                            d.message.contains(&format!("operator '{label}'")),
+                            "{}",
+                            d.message
+                        );
+                    }
+                }
+            }
+        }
     }
-    let endo: HashSet<Name> = model.endogenous.iter().map(|d| d.name).collect();
-    let exo: HashSet<Name> = model
-        .exogenous
-        .iter()
-        .chain(&model.deterministic_exogenous)
-        .map(|d| d.name)
-        .collect();
-    let mut vars: HashSet<Name> = endo.union(&exo).copied().collect();
-    if vars.is_empty() {
-        return Vec::new();
-    }
+}
 
+fn check_operators(model: &Model) -> Vec<Diagnostic> {
+    #[cfg(test)]
+    LINEAR_WALKS.update(|n| n + 1);
+    let stochastic = model.is_stochastic_context();
+    let mut variables = HashMap::new();
+    if model.is_linear {
+        for d in &model.endogenous {
+            variables.insert(d.name, ENDO);
+        }
+        for d in model.exogenous.iter().chain(&model.deterministic_exogenous) {
+            *variables.entry(d.name).or_default() |= EXO;
+        }
+    }
+    let linear = !variables.is_empty();
+    if !linear && !stochastic {
+        return Vec::new();
+    }
+    let mut check = OperatorCheck {
+        model,
+        variables,
+        parents: Vec::new(),
+        first_nonsmooth: None,
+    };
     let pf = model.is_pf_solver_context();
-    let index = LineIndex::new(&model.source);
+    let index = std::cell::OnceCell::new();
     let mut seen: HashSet<(u32, String)> = HashSet::new();
     let mut diagnostics = Vec::new();
     for eq in &model.equations {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return Vec::new();
         }
-        if let Some((kind, operator, span)) = linear_hit(model, eq, &endo, &exo, &vars) {
-            let line = index.position(&model.source, eq.span.start).line;
+        let left = eq.lhs_expr.map(|id| check.inspect(id)).unwrap_or_default();
+        let right = eq.rhs_expr.map(|id| check.inspect(id)).unwrap_or_default();
+        if !linear && check.first_nonsmooth.is_some() {
+            break;
+        }
+        // A left-side hit owns the equation before any right-side hit.
+        if let Some(hit) = left.hit.or(right.hit) {
+            let kind = hit.kind;
+            let operator = hit.label(model);
+            let span = model.exprs.get(hit.node).span;
+            let line = index
+                .get_or_init(|| model.line_index())
+                .position(&model.source, eq.span.start)
+                .line;
             if !seen.insert((line, operator.clone())) {
                 continue;
             }
@@ -334,7 +446,7 @@ fn check_linear_ops(model: &Model) -> Vec<Diagnostic> {
                     "E211",
                     E211_MSG,
                 )),
-                LinearHit::ExoNonsmooth | LinearHit::Extra => diagnostics.push(Diagnostic::new(
+                LinearHit::ExoNonsmooth | LinearHit::LocalCall | LinearHit::Extra => diagnostics.push(Diagnostic::new(
                     span,
                     Severity::Warning,
                     "W140",
@@ -345,114 +457,225 @@ fn check_linear_ops(model: &Model) -> Vec<Diagnostic> {
             }
         }
         if eq.is_local
-            && let (Some(name), Some(rhs)) = (ss_lhs_ident(model, eq), eq.rhs_expr)
-            && has_variable(model, rhs, &vars)
+            && right.variables != 0
+            && let Some(name) = ss_lhs_ident(model, eq)
         {
-            vars.insert(name);
+            *check.variables.entry(name).or_default() |= LOCAL;
         }
+    }
+    if stochastic && let Some(span) = check.first_nonsmooth {
+        diagnostics.insert(
+            0,
+            Diagnostic::new(span, Severity::Warning, "W200", W200_MSG),
+        );
     }
     diagnostics
 }
 
+// The operator decision for one side of an equation. Nonsmooth uses
+// of declared variables win over special calls on derived locals, which
+// win over other nonlinear operators. Ties use expression preorder.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LinearHit {
     EndoNonsmooth,
     ExoNonsmooth,
+    LocalCall,
     Extra,
 }
 
-fn linear_hit(
-    model: &Model,
-    eq: &Equation,
-    endo: &HashSet<Name>,
-    exo: &HashSet<Name>,
-    vars: &HashSet<Name>,
-) -> Option<(LinearHit, String, Span)> {
-    for id in [eq.lhs_expr, eq.rhs_expr].into_iter().flatten() {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        if let Some((target, operator, span)) = first_nonsmooth_on_type(model, id, endo, exo) {
-            let kind = if target == NonsmoothOn::Endo {
-                LinearHit::EndoNonsmooth
-            } else {
-                LinearHit::ExoNonsmooth
-            };
-            return Some((kind, operator, span));
-        }
-        if let Some((operator, span)) = equation_operator_at(model, id, vars) {
-            return Some((LinearHit::Extra, operator, span));
+impl LinearHit {
+    fn priority(self) -> u8 {
+        match self {
+            Self::EndoNonsmooth | Self::ExoNonsmooth => 2,
+            Self::LocalCall => 1,
+            Self::Extra => 0,
         }
     }
-    None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NonsmoothOn {
-    Endo,
-    Exo,
+#[derive(Clone, Copy)]
+struct Hit {
+    kind: LinearHit,
+    node: ExprId,
 }
 
-fn first_nonsmooth(model: &Model, id: ExprId) -> Option<Span> {
-    first_nonsmooth_on_type(model, id, &HashSet::new(), &HashSet::new()).map(|(_, _, span)| span)
-}
+impl Hit {
+    fn first(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left, right) {
+            (Some(a), Some(b)) if b.kind.priority() > a.kind.priority() => Some(b),
+            _ => left.or(right),
+        }
+    }
 
-fn first_nonsmooth_on_type(
-    model: &Model,
-    id: ExprId,
-    endo: &HashSet<Name>,
-    exo: &HashSet<Name>,
-) -> Option<(NonsmoothOn, String, Span)> {
-    let expr = model.exprs.get(id);
-    match &expr.kind {
-        ExprKind::Call { callee, args } => {
-            let c = model.name(*callee);
-            if is_special(c) {
-                let operator = c.to_ascii_lowercase();
-                if endo.is_empty() && exo.is_empty() {
-                    return Some((NonsmoothOn::Endo, operator, expr.span));
-                }
-                if args.iter().any(|a| has_variable(model, *a, endo)) {
-                    return Some((NonsmoothOn::Endo, operator, expr.span));
-                }
-                if args.iter().any(|a| has_variable(model, *a, exo)) {
-                    return Some((NonsmoothOn::Exo, operator, expr.span));
+    fn label(self, model: &Model) -> String {
+        match &model.exprs.get(self.node).kind {
+            ExprKind::Call { callee, .. } => {
+                let name = model.name(*callee);
+                if is_math_builtin(name) {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.to_owned()
                 }
             }
-            for a in args {
+            ExprKind::Binary { op, .. } => match op {
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Pow => "^",
+                _ if self.kind == LinearHit::Extra => "comparison",
+                _ => nonsmooth_cmp_op(*op),
+            }
+            .to_owned(),
+            _ => unreachable!("operator hit without a call or binary node"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Terms {
+    variables: u8,
+    hit: Option<Hit>,
+}
+
+const ENDO: u8 = 1;
+const EXO: u8 = 2;
+const LOCAL: u8 = 4;
+
+impl Terms {
+    fn merge(self, right: Self) -> Self {
+        Self {
+            variables: self.variables | right.variables,
+            hit: Hit::first(self.hit, right.hit),
+        }
+    }
+
+    fn prepend(&mut self, node: ExprId, special: bool, call: bool) {
+        let kind = if special && self.variables & ENDO != 0 {
+            LinearHit::EndoNonsmooth
+        } else if special && self.variables & EXO != 0 {
+            LinearHit::ExoNonsmooth
+        } else if special && call {
+            LinearHit::LocalCall
+        } else {
+            LinearHit::Extra
+        };
+        self.hit = Hit::first(Some(Hit { node, kind }), self.hit);
+    }
+}
+
+struct Parent {
+    node: ExprId,
+    completed: usize,
+    terms: Terms,
+}
+
+struct OperatorCheck<'a> {
+    model: &'a Model,
+    variables: HashMap<Name, u8>,
+    // Frames hold only unfinished parents, even for calls with many arguments.
+    parents: Vec<Parent>,
+    first_nonsmooth: Option<Span>,
+}
+
+impl OperatorCheck<'_> {
+    // Descend in source order for W200. On the way back, propagate the
+    // variable roles and best linearity hit without re-reading either child.
+    fn inspect(&mut self, mut node: ExprId) -> Terms {
+        let model = self.model;
+        'descend: loop {
+            if crate::engine::control::cancelled() {
+                return Terms::default();
+            }
+            #[cfg(test)]
+            OPERATOR_VISITS.update(|n| n + 1);
+            let expr = model.exprs.get(node);
+            let mut current = Terms::default();
+            let first = match &expr.kind {
+                ExprKind::Unary { arg, .. } | ExprKind::Expectation { arg, .. } => {
+                    node = *arg;
+                    continue;
+                }
+                ExprKind::Binary { lhs, op, .. } => {
+                    if is_nonsmooth_cmp(*op) {
+                        self.first_nonsmooth.get_or_insert(expr.span);
+                    }
+                    Some(*lhs)
+                }
+                ExprKind::Call { callee, args } => {
+                    if is_special(model.name(*callee)) {
+                        self.first_nonsmooth.get_or_insert(expr.span);
+                    }
+                    args.first().copied()
+                }
+                ExprKind::Ident { name, .. } => {
+                    current.variables = self.variables.get(name).copied().unwrap_or_default();
+                    None
+                }
+                ExprKind::SteadyState { .. }
+                | ExprKind::Number
+                | ExprKind::String
+                | ExprKind::Error
+                | ExprKind::PathNamespace { .. } => None,
+            };
+            if self.variables.is_empty() && self.first_nonsmooth.is_some() {
+                self.parents.clear();
+                return Terms::default();
+            }
+            if let Some(first) = first {
+                self.parents.push(Parent {
+                    node,
+                    completed: 0,
+                    terms: current,
+                });
+                node = first;
+                continue;
+            }
+
+            while let Some(parent) = self.parents.last_mut() {
                 if crate::engine::control::cancelled() {
-                    return Default::default();
+                    return Terms::default();
                 }
-                if let Some(hit) = first_nonsmooth_on_type(model, *a, endo, exo) {
-                    return Some(hit);
+                let left = parent.terms.variables != 0;
+                let right = current.variables != 0;
+                current = std::mem::take(&mut parent.terms).merge(current);
+                parent.completed += 1;
+                match &model.exprs.get(parent.node).kind {
+                    ExprKind::Binary { op, rhs, .. } => {
+                        if parent.completed == 1 {
+                            parent.terms = current;
+                            node = *rhs;
+                            continue 'descend;
+                        }
+                        let nonlinear = match op {
+                            BinOp::Mul => left && right,
+                            BinOp::Div => right,
+                            BinOp::Pow => right || left && !is_linear_safe_exponent(model, *rhs),
+                            _ => (left || right) && is_nonsmooth_cmp(*op),
+                        };
+                        if nonlinear {
+                            current.prepend(parent.node, is_nonsmooth_cmp(*op), false);
+                        }
+                    }
+                    ExprKind::Call { callee, args } => {
+                        if let Some(next) = args.get(parent.completed) {
+                            parent.terms = current;
+                            node = *next;
+                            continue 'descend;
+                        }
+                        let name = model.name(*callee);
+                        if name.eq_ignore_ascii_case("diff") {
+                            // Operators inside diff still count. Its result
+                            // does not expose variable uses to its parent.
+                            current.variables = 0;
+                        } else if current.variables != 0 {
+                            current.prepend(parent.node, is_special(name), true);
+                        }
+                    }
+                    _ => unreachable!("only binary and call nodes have pending siblings"),
                 }
+                self.parents.pop();
             }
-            None
+            return current;
         }
-        ExprKind::Binary { op, lhs, rhs } if is_nonsmooth_cmp(*op) => {
-            let operator = nonsmooth_cmp_op(*op).to_string();
-            if endo.is_empty() && exo.is_empty() {
-                return Some((NonsmoothOn::Endo, operator, expr.span));
-            }
-            if has_variable(model, *lhs, endo) || has_variable(model, *rhs, endo) {
-                return Some((NonsmoothOn::Endo, operator, expr.span));
-            }
-            if has_variable(model, *lhs, exo) || has_variable(model, *rhs, exo) {
-                return Some((NonsmoothOn::Exo, operator, expr.span));
-            }
-            first_nonsmooth_on_type(model, *lhs, endo, exo)
-                .or_else(|| first_nonsmooth_on_type(model, *rhs, endo, exo))
-        }
-        ExprKind::Unary { arg, .. } | ExprKind::Expectation { arg, .. } => {
-            first_nonsmooth_on_type(model, *arg, endo, exo)
-        }
-        ExprKind::Binary { lhs, rhs, .. } => first_nonsmooth_on_type(model, *lhs, endo, exo)
-            .or_else(|| first_nonsmooth_on_type(model, *rhs, endo, exo)),
-        ExprKind::SteadyState { .. }
-        | ExprKind::Ident { .. }
-        | ExprKind::Number
-        | ExprKind::String
-        | ExprKind::Error
-        | ExprKind::PathNamespace { .. } => None,
     }
 }
 
@@ -472,128 +695,6 @@ fn nonsmooth_cmp_op(op: BinOp) -> &'static str {
         BinOp::EqEq => "==",
         BinOp::Ne => "!=",
         _ => "comparison",
-    }
-}
-
-fn equation_operator_at(model: &Model, id: ExprId, vars: &HashSet<Name>) -> Option<(String, Span)> {
-    first_special_call(model, id, vars).or_else(|| first_operator(model, id, vars))
-}
-
-fn first_special_call(model: &Model, id: ExprId, vars: &HashSet<Name>) -> Option<(String, Span)> {
-    let expr = model.exprs.get(id);
-    match &expr.kind {
-        ExprKind::Call { callee, args } => {
-            let c = model.name(*callee);
-            if !c.eq_ignore_ascii_case("diff")
-                && is_special(c)
-                && args.iter().any(|a| has_variable(model, *a, vars))
-            {
-                return Some((c.to_ascii_lowercase(), expr.span));
-            }
-            for a in args {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                if let Some(hit) = first_special_call(model, *a, vars) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        ExprKind::Unary { arg, .. } => first_special_call(model, *arg, vars),
-        ExprKind::Binary { lhs, rhs, .. } => {
-            first_special_call(model, *lhs, vars).or_else(|| first_special_call(model, *rhs, vars))
-        }
-        ExprKind::Expectation { arg, .. } => first_special_call(model, *arg, vars),
-        ExprKind::SteadyState { .. }
-        | ExprKind::Ident { .. }
-        | ExprKind::Number
-        | ExprKind::String
-        | ExprKind::Error
-        | ExprKind::PathNamespace { .. } => None,
-    }
-}
-
-fn first_operator(model: &Model, id: ExprId, vars: &HashSet<Name>) -> Option<(String, Span)> {
-    let expr = model.exprs.get(id);
-    match &expr.kind {
-        ExprKind::Call { callee, args } => {
-            let c = model.name(*callee);
-            if !c.eq_ignore_ascii_case("diff") && args.iter().any(|a| has_variable(model, *a, vars))
-            {
-                let operator = if is_math_builtin(c) {
-                    c.to_ascii_lowercase()
-                } else {
-                    c.to_string()
-                };
-                return Some((operator, expr.span));
-            }
-            for a in args {
-                if crate::engine::control::cancelled() {
-                    return Default::default();
-                }
-                if let Some(hit) = first_operator(model, *a, vars) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        ExprKind::Binary { op, lhs, rhs } => {
-            let left_has = has_variable(model, *lhs, vars);
-            let right_has = has_variable(model, *rhs, vars);
-            let node_op = match op {
-                BinOp::Mul if left_has && right_has => Some("*"),
-                BinOp::Div if right_has => Some("/"),
-                BinOp::Pow if left_has || right_has => {
-                    if left_has && !right_has && is_linear_safe_exponent(model, *rhs) {
-                        None
-                    } else {
-                        Some("^")
-                    }
-                }
-                BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::EqEq | BinOp::Ne
-                    if left_has || right_has =>
-                {
-                    Some("comparison")
-                }
-                _ => None,
-            };
-            if let Some(operator) = node_op {
-                return Some((operator.to_string(), expr.span));
-            }
-            first_operator(model, *lhs, vars).or_else(|| first_operator(model, *rhs, vars))
-        }
-        ExprKind::Unary { arg, .. } | ExprKind::Expectation { arg, .. } => {
-            first_operator(model, *arg, vars)
-        }
-        ExprKind::SteadyState { .. }
-        | ExprKind::Ident { .. }
-        | ExprKind::Number
-        | ExprKind::String
-        | ExprKind::Error
-        | ExprKind::PathNamespace { .. } => None,
-    }
-}
-
-fn has_variable(model: &Model, id: ExprId, vars: &HashSet<Name>) -> bool {
-    let expr = model.exprs.get(id);
-    match &expr.kind {
-        ExprKind::Ident { name, .. } => vars.contains(name),
-        ExprKind::SteadyState { .. } => false,
-        ExprKind::Expectation { arg, .. } => has_variable(model, *arg, vars),
-        ExprKind::Call { callee, args } => {
-            if model.name(*callee).eq_ignore_ascii_case("diff") {
-                return false;
-            }
-            args.iter().any(|a| has_variable(model, *a, vars))
-        }
-        ExprKind::Unary { arg, .. } => has_variable(model, *arg, vars),
-        ExprKind::Binary { lhs, rhs, .. } => {
-            has_variable(model, *lhs, vars) || has_variable(model, *rhs, vars)
-        }
-        ExprKind::Number | ExprKind::String | ExprKind::Error | ExprKind::PathNamespace { .. } => {
-            false
-        }
     }
 }
 
@@ -621,6 +722,37 @@ fn is_math_builtin(name: &str) -> bool {
     MATH_BUILTINS.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
+#[cfg(test)]
+thread_local! { static OPTION_NAME_TABLES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+#[test]
+fn deprecations_need_a_name_table_only_for_option_sites() {
+    // A declared symbol must still shield the matching option spelling.
+    // A deprecated command by itself needs no lookup.
+    for width in [1, 7, 150] {
+        let vars = (0..width)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (extra, command, warnings) in [
+            ("", "simul;", 1),
+            ("", "stoch_simul(order=1);", 0),
+            ("", "stoch_simul(aim_solver);", 1),
+            ("parameters aim_solver;", "stoch_simul(aim_solver);", 0),
+        ] {
+            let model = crate::parse(&format!("var {vars}; {extra} model; x0=1; end; {command}"));
+            OPTION_NAME_TABLES.set(0);
+            let rows = check_w150(&model);
+            assert_eq!(rows.len(), warnings, "{width} {extra} {command}: {rows:?}");
+            assert!(rows.iter().all(|row| row.code == "W150" && row.tags == [2]));
+            if model.deprecated_option_spans.is_empty() {
+                assert_eq!(OPTION_NAME_TABLES.get(), 0, "{command}");
+            }
+        }
+    }
+}
+
 fn check_w150(model: &Model) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for &span in &model.simul_spans {
@@ -639,12 +771,17 @@ fn check_w150(model: &Model) -> Vec<Diagnostic> {
         ));
     }
 
-    let mut declared: HashSet<String> = model
+    if model.deprecated_option_spans.is_empty() {
+        return diagnostics;
+    }
+    #[cfg(test)]
+    OPTION_NAME_TABLES.update(|n| n + 1);
+    let mut declared: HashSet<&str> = model
         .endogenous
         .iter()
         .chain(&model.exogenous)
         .chain(&model.parameters)
-        .map(|d| model.name(d.name).to_string())
+        .map(|d| model.name(d.name))
         .collect();
     for eq in &model.equations {
         if crate::engine::control::cancelled() {
@@ -653,7 +790,7 @@ fn check_w150(model: &Model) -> Vec<Diagnostic> {
         if eq.is_local
             && let Some(name) = ss_lhs_ident(model, eq)
         {
-            declared.insert(model.name(name).to_string());
+            declared.insert(model.name(name));
         }
     }
 

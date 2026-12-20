@@ -246,26 +246,25 @@ pub(super) fn sites_in_range(
         let mut sites: HashMap<Span, Option<(NameRole, bool)>> = HashMap::new();
         let ordinary: HashMap<_, _> = view
             .binding_inventory()
-            .iter()
             .filter_map(|binding| {
-                let role = match binding.kind.as_str() {
+                let role = match binding.kind {
                     "var" => NameRole::Endogenous,
                     "varexo" | "varexo_det" => NameRole::Exogenous,
                     "parameters" => NameRole::Parameter,
                     _ => return None,
                 };
-                Some((binding.name.as_str(), role))
+                Some((binding.name, role))
             })
             .collect();
         for (name, reference) in view.accepted_ordinary_sites() {
             let Some(role) = ordinary.get(name).copied() else {
                 continue;
             };
-            let Some((target, span)) = &reference.written else {
+            let Some((target, span)) = reference.written(view) else {
                 continue;
             };
-            if target == &file
-                && selected(*span)
+            if target == file
+                && selected(span)
                 && view
                     .sources
                     .get(target)
@@ -274,7 +273,7 @@ pub(super) fn sites_in_range(
             {
                 let value = (role, reference.declaration);
                 sites
-                    .entry(*span)
+                    .entry(span)
                     .and_modify(|existing| {
                         if *existing != Some(value) {
                             *existing = None;
@@ -283,8 +282,11 @@ pub(super) fn sites_in_range(
                     .or_insert(Some(value));
             }
         }
-        for binding in view.binding_inventory() {
-            let Some(role) = role(&binding.kind) else {
+        for entry in view.binding_inventory() {
+            let Some(role) = role(entry.kind) else {
+                continue;
+            };
+            let Some(binding) = entry.binding() else {
                 continue;
             };
             if binding.declaration.is_none() {
@@ -340,9 +342,8 @@ pub(super) fn description(binding: &Binding, include_name: bool) -> String {
     }
     if binding.declaration.is_none() {
         text.push_str("\n\nNo accepted declaration is available for this name.");
-    } else if let Some(record) = crate::engine::catalog::syntax::records()
-        .iter()
-        .find(|record| {
+    } else if let Some(record) =
+        crate::engine::catalog::syntax::named(&binding.kind).find(|record| {
             record.name == binding.kind
                 && matches!(record.kind.as_str(), "command" | "block" | "declaration")
         })
@@ -385,23 +386,23 @@ pub(super) fn expression_completions(
         return Vec::new();
     };
     let mut groups = views.iter().map(|view| {
-        view.bindings()
-            .into_iter()
-            .filter(|binding| {
-                binding.declaration.is_some()
-                    && matches!(
-                        binding.kind.as_str(),
-                        "trend_var" | "log_trend_var" | "external_function"
-                    )
+        view.binding_inventory()
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    "trend_var" | "log_trend_var" | "external_function"
+                )
             })
-            .map(|binding| completion(&binding))
+            .filter_map(|entry| entry.binding())
+            .filter(|binding| binding.declaration.is_some())
+            .map(completion)
             .collect::<Vec<_>>()
     });
     let Some(mut items) = groups.next() else {
         return Vec::new();
     };
     for group in groups {
-        items.retain(|item| group.contains(item));
+        retain_shared_completions(&mut items, &group);
     }
     items.sort_by(|left, right| left.label.cmp(&right.label));
     items.dedup();
@@ -410,11 +411,13 @@ pub(super) fn expression_completions(
 
 /// The outer option marks a typed name or equation tag operand, including an
 /// ambiguous or unavailable result.
-pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Option<Option<Hover>> {
-    let uri = &pos.text_document.uri;
-    let text = inner.document(uri)?.text.clone();
-    let index = LineIndex::new(&crate::engine::language::parser::normalize_newlines(&text));
-    let byte = index.offset_utf16(&text, span_pos(pos.position));
+pub(super) fn hover(
+    inner: &mut Inner,
+    uri: &Url,
+    cursor: SourceCursor<'_>,
+    index: &LineIndex,
+) -> Option<Option<Hover>> {
+    let SourceCursor { text, byte, .. } = cursor;
     let file = crate::engine::workspace::include_resolver::normalize_uri(uri.as_str());
     let views = views(inner, uri)?;
     if let Some(span) = views.first()?.written_endogenous_operand_at(&file, byte) {
@@ -430,13 +433,17 @@ pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Opti
         let hover = descriptions.next().flatten().and_then(|first| {
             descriptions
                 .all(|description| description.as_ref() == Some(&first))
-                .then(|| markdown_hover(first.1, Some(span_range(&index, &text, span))))
+                .then(|| markdown_hover(first.1, Some(span_range(index, text, span))))
         });
         return Some(hover);
     }
     let mut selected = Vec::new();
     let mut typed = false;
     for view in &views {
+        if !view.may_have_typed_names() {
+            selected.push(None);
+            continue;
+        }
         match view.select(Selector::Target { file: &file, byte }) {
             Ok(Some(binding)) if role(&binding.kind).is_some() => {
                 typed = true;
@@ -486,10 +493,9 @@ pub(super) fn hover(inner: &mut Inner, pos: &TextDocumentPositionParams) -> Opti
                 text.get(span.start as usize..span.end as usize) != Some(binding.name.as_str()),
             ),
         }),
-        range: Some(span_range(&index, &text, *span)),
+        range: Some(span_range(index, text, *span)),
     }))
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Slot {
     Kind(&'static str),
@@ -500,11 +506,15 @@ enum Slot {
     Generated,
 }
 
-fn slot(context: &syntax_intel::Context, text: &str, byte: u32) -> Option<Slot> {
+fn slot(
+    context: &syntax_intel::Context,
+    cursor: SourceCursor<'_>,
+    options: Option<&(String, Option<String>)>,
+) -> Option<Slot> {
     if context.language == "macro_expression" {
         return None;
     }
-    if let Some((command, Some(option))) = signature_help::option_context(text, byte) {
+    if let Some((command, Some(option))) = options {
         return match option.to_ascii_lowercase().as_str() {
             "heterogeneity" => Some(Slot::Kind("heterogeneity_dimension")),
             "auxiliary_model_name"
@@ -535,23 +545,8 @@ fn slot(context: &syntax_intel::Context, text: &str, byte: u32) -> Option<Slot> 
     }
     // Incomplete argument names need a lexical slot, but the surrounding
     // source must already have a Dynare context from the parser/source map.
-    let tokens = tokenize(text);
-    let mut stack = Vec::new();
-    for (index, token) in tokens
-        .iter()
-        .enumerate()
-        .take_while(|(_, token)| token.span.start < byte)
-    {
-        match token.kind {
-            TokenKind::LParen => stack.push(index),
-            TokenKind::RParen => {
-                stack.pop();
-            }
-            TokenKind::Semi => stack.clear(),
-            _ => {}
-        }
-    }
-    let open = *stack.last()?;
+    let SourceCursor { text, byte, tokens } = cursor;
+    let open = cursor.enclosing_open()?;
     let callee = tokens.get(open.checked_sub(1)?)?;
     if callee.kind != TokenKind::Ident {
         return None;
@@ -581,41 +576,39 @@ fn slot(context: &syntax_intel::Context, text: &str, byte: u32) -> Option<Slot> 
 pub(super) fn completions(
     inner: &mut Inner,
     uri: &Url,
-    byte: u32,
+    cursor: SourceCursor<'_>,
+    options: Option<&(String, Option<String>)>,
     context: &syntax_intel::Context,
 ) -> Option<Vec<CompletionItem>> {
-    let text = inner.document(uri)?.text.clone();
-    let slot = slot(context, &text, byte)?;
+    let slot = slot(context, cursor, options)?;
     let views = views(inner, uri)?;
     let mut groups = views.iter().map(|view| {
-        let bindings = view.bindings();
         let preferred_names: HashSet<_> = if let Slot::Auxiliary { preferred, .. } = slot {
-            bindings
-                .iter()
-                .filter(|binding| binding.kind == preferred && binding.declaration.is_some())
-                .map(|binding| binding.name.clone())
+            view.binding_inventory()
+                .filter(|entry| entry.kind == preferred)
+                .filter_map(|entry| entry.binding())
+                .filter(|binding| binding.declaration.is_some())
+                .map(|binding| binding.name.as_str())
                 .collect()
         } else {
             HashSet::new()
         };
-        let mut candidates: Vec<_> = bindings
-            .into_iter()
-            .filter(|binding| {
-                binding.declaration.is_some()
-                    && match slot {
-                        Slot::Kind(kind) => binding.kind == kind,
-                        Slot::Auxiliary {
-                            preferred,
-                            fallback,
-                        } => {
-                            binding.kind == preferred
-                                || binding.kind == fallback
-                                    && !preferred_names.contains(&binding.name)
-                        }
-                        Slot::Generated => false,
-                    }
+        let mut candidates: Vec<_> = view
+            .binding_inventory()
+            .filter(|entry| match slot {
+                Slot::Kind(kind) => entry.kind == kind,
+                Slot::Auxiliary {
+                    preferred,
+                    fallback,
+                } => {
+                    entry.kind == preferred
+                        || entry.kind == fallback && !preferred_names.contains(entry.name)
+                }
+                Slot::Generated => false,
             })
-            .map(|binding| completion(&binding))
+            .filter_map(|entry| entry.binding())
+            .filter(|binding| binding.declaration.is_some())
+            .map(completion)
             .collect();
         candidates.sort_by(|left, right| {
             left.label
@@ -627,7 +620,7 @@ pub(super) fn completions(
     });
     let mut items = groups.next()?;
     for group in groups {
-        items.retain(|item| group.contains(item));
+        retain_shared_completions(&mut items, &group);
     }
     Some(items)
 }

@@ -46,26 +46,32 @@ pub(crate) struct ParseRefusal {
 }
 
 pub(crate) fn first_refusal(model: &Model) -> Option<ParseRefusal> {
-    crate::engine::analysis::named_callbacks::collect(model).refusal
+    crate::engine::analysis::named_callbacks::collect(model)
+        .refusal
+        .clone()
 }
 
 /// Ordinary Parse owners supply exact action orders beside their diagnostics.
-pub(crate) fn ordinary_refusal(model: &Model) -> Option<ParseRefusal> {
+pub(crate) fn ordinary_refusal(
+    model: &Model,
+    equations: &[(super::Diagnostic, usize)],
+) -> Option<ParseRefusal> {
     let to_order = |order| {
         model
             .expanded_token_origins
-            .iter()
-            .position(|range| range.start <= order && order < range.end)
+            .parser_index(order)
             .unwrap_or(model.expanded_tokens.len())
     };
-    let mut rows: Vec<_> = super::check_e020::parse_refusals(model)
-        .into_iter()
+    let mut rows: Vec<_> = equations
+        .iter()
         .filter(|(diagnostic, _)| diagnostic.severity == super::Severity::Error)
+        .min_by_key(|(_, order)| *order)
         .map(|(diagnostic, order)| ParseRefusal {
-            order,
-            cause: diagnostic.message,
+            order: *order,
+            cause: diagnostic.message.clone(),
             span: diagnostic.span,
         })
+        .into_iter()
         .collect();
     rows.extend(
         super::check_e030::parse_receipts(model)
@@ -116,36 +122,44 @@ pub(crate) fn ordinary_refusal(model: &Model) -> Option<ParseRefusal> {
     rows.into_iter().min_by_key(|row| row.order)
 }
 
+/// A complete parse accepts every event without allocating a second inventory.
+#[derive(Debug, Clone)]
+pub(crate) struct AcceptedEvents(Option<std::collections::HashSet<usize>>);
+
+impl AcceptedEvents {
+    pub(crate) fn contains(&self, index: &usize) -> bool {
+        self.0.as_ref().is_none_or(|events| events.contains(index))
+    }
+}
+
 /// Symbol declarations execute sequentially inside a vector declaration. An
 /// earlier accepted name remains live when a later name refuses with E030.
-pub(crate) fn accepted_symbol_events(
-    model: &Model,
-    stop: Option<usize>,
-) -> std::collections::HashSet<usize> {
+pub(crate) fn accepted_symbol_events(model: &Model, stop: Option<usize>) -> AcceptedEvents {
+    let Some(stop) = stop else {
+        return AcceptedEvents(None);
+    };
     let conflicting = super::check_e030::conflicting_declaration_events(model);
-    let event_stop = stop.and_then(|stop| {
-        conflicting
-            .iter()
-            .filter(|(_, order)| *order == stop)
-            .map(|(event, _)| *event)
-            .min()
-    });
-    model
+    let event_stop = conflicting
+        .iter()
+        .filter(|(_, order)| *order == stop)
+        .map(|(event, _)| *event)
+        .min();
+    let events = model
         .symbol_type_events
         .iter()
         .enumerate()
+        .take_while(|_| !crate::engine::control::cancelled())
         .filter_map(|(index, _)| {
             if event_stop.is_some_and(|refused| index >= refused) {
                 return None;
             }
             let order = super::check_e030::declaration_callback_order(model, index);
-            stop.is_none_or(|stop| {
-                order < stop
-                    || order == stop
-                        && (model.early_type_event_actions.contains(&index)
-                            || event_stop.is_some_and(|refused| index < refused))
-            })
+            (order < stop
+                || order == stop
+                    && (model.early_type_event_actions.contains(&index)
+                        || event_stop.is_some_and(|refused| index < refused)))
             .then_some(index)
         })
-        .collect()
+        .collect();
+    AcceptedEvents(Some(events))
 }

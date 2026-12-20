@@ -25,18 +25,19 @@ pub(crate) fn declaration_callback_order(model: &Model, event_index: usize) -> u
     if let Some(order) = model.type_event_callback_orders.get(&event_index) {
         return *order;
     }
-    if let Some(written) = model
-        .written_declarations
-        .iter()
-        .find(|row| row.declaration.symbol_type_context.index() == event_index + 1)
+    let written = &model.written_declarations;
+    let position =
+        written.partition_point(|row| row.declaration.symbol_type_context.index() <= event_index);
+    if let Some(written) = written.get(position)
+        && written.declaration.symbol_type_context.index() == event_index + 1
         && let Some(statement) = model.statements.get(written.statement_id)
     {
         return statement.token_range.end;
     }
-    model
-        .type_event_occurrences
-        .iter()
-        .find(|(index, _)| *index == event_index)
+    let occurrences = &model.type_event_occurrences;
+    occurrences
+        .get(occurrences.partition_point(|(index, _)| *index < event_index))
+        .filter(|(index, _)| *index == event_index)
         .map_or(0, |(_, range)| range.end)
 }
 
@@ -61,6 +62,9 @@ fn check_duplicate_declarations(
     orders: &mut Vec<usize>,
     events: &mut Vec<usize>,
 ) -> Vec<Diagnostic> {
+    if model.declarations_are_unique() {
+        return Vec::new();
+    }
     // Expanded tokens retain their written spans, so two macro iterations can
     // have the same span. Use the event order captured during parsing instead.
     let mut seen: HashMap<
@@ -73,6 +77,9 @@ fn check_duplicate_declarations(
         ),
     > = HashMap::new();
     let mut diagnostics = Vec::new();
+    // Both lists follow parser execution order. Implicit events can have no
+    // written declaration and dimension rows can share the previous context.
+    let mut written = model.written_declarations.iter().peekable();
     for (event_index, event) in model.symbol_type_events.iter().enumerate() {
         if crate::engine::control::cancelled() {
             return Default::default();
@@ -84,10 +91,12 @@ fn check_duplicate_declarations(
             }
             continue;
         }
-        let heterogeneous = model
-            .written_declarations
-            .iter()
-            .find(|row| row.declaration.symbol_type_context.index() == event_index + 1)
+        while written
+            .next_if(|row| row.declaration.symbol_type_context.index() <= event_index)
+            .is_some()
+        {}
+        let heterogeneous = written
+            .next_if(|row| row.declaration.symbol_type_context.index() == event_index + 1)
             .is_some_and(|row| row.declaration.heterogeneity.is_some());
         let Some(&(prev_kind, previous_heterogeneous, first_span, first_index)) =
             seen.get(&event.name)
@@ -186,4 +195,51 @@ fn check_model_local_dups(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnos
         }
     }
     diagnostics
+}
+
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn unique_declarations_reuse_the_event_index_only_while_immutable() {
+    // Both the parse gate and diagnostics used to rebuild the same map.
+    // Neither may trust that proof once a caller edits a public model.
+    use crate::engine::language::parser::parse_with_lines;
+    use crate::retained_memory::{Owner, Scope};
+    for n in [2, 71, 553] {
+        let names = (0..n)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (last, code) in [("var", "W031"), ("parameters", "E030")] {
+            let head = format!("var {names}; {last}");
+            let model = parse_with_lines(&format!("{head} tail;"), &[]);
+            let owner = Owner::new();
+            {
+                let _scope = Scope::enter(owner.clone());
+                assert!(check_e030(&model).is_empty());
+                assert!(conflicting_declaration_events(&model).is_empty());
+            }
+            let first = model.symbol_type_events[0].name;
+            let mut copy = model.clone();
+            copy.symbol_type_events.last_mut().unwrap().name = first;
+            let duplicate = parse_with_lines(&format!("{head} x0;"), &[]);
+            for source in [&copy, &duplicate] {
+                let rows = check_e030(source);
+                assert!(
+                    rows.iter().map(|d| d.code.as_str()).eq([code]),
+                    "{n} {last}: {rows:?}"
+                );
+                assert_eq!(rows[0].span, source.symbol_type_events.last().unwrap().span);
+                assert_eq!(rows[0].related[0].span, source.symbol_type_events[0].span);
+                assert_eq!(
+                    conflicting_declaration_events(source).is_empty(),
+                    code == "W031"
+                );
+            }
+            assert!(
+                owner.peak_bytes() <= 1024,
+                "{} bytes for {n} distinct names",
+                owner.peak_bytes()
+            );
+        }
+    }
 }

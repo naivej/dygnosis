@@ -474,10 +474,16 @@ pub struct SourceStructure {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MacroAvailabilityRegion {
-    pub file: String,
     pub span: Span,
     pub active: bool,
     pub control_active: Option<bool>,
+    pub context: Arc<MacroExecutionContext>,
+}
+
+/// Many written tokens can belong to the same call and iteration.
+#[derive(Debug)]
+pub(crate) struct MacroExecutionContext {
+    pub file: Arc<str>,
     pub include_call: u64,
     pub parent_include_call: Option<u64>,
     pub loops: Vec<SourceLoopOccurrence>,
@@ -493,7 +499,7 @@ struct FileAvailabilityIndex {
 #[derive(Debug, Default)]
 pub(crate) struct MacroAvailabilityIndex {
     regions: Arc<[MacroAvailabilityRegion]>,
-    files: HashMap<String, FileAvailabilityIndex>,
+    files: HashMap<Arc<str>, FileAvailabilityIndex>,
 }
 
 impl MacroAvailabilityIndex {
@@ -509,70 +515,64 @@ impl MacroAvailabilityIndex {
                 .saturating_add(
                     regions
                         .iter()
-                        .map(|region| region.file.len().saturating_add(8))
+                        .map(|region| region.context.file.len().saturating_add(8))
                         .sum::<usize>(),
                 )
                 .max(1),
         )?;
-        let mut files: HashMap<String, FileAvailabilityIndex> = HashMap::new();
-        for (index, region) in regions.iter().enumerate() {
+        let mut files: HashMap<Arc<str>, FileAvailabilityIndex> = HashMap::new();
+        let mut offset = 0;
+        for run in regions.chunk_by(|a, b| Arc::ptr_eq(&a.context.file, &b.context.file)) {
             files
-                .entry(region.file.clone())
+                .entry(Arc::clone(&run[0].context.file))
                 .or_default()
                 .entries
-                .push(index);
+                .extend(offset..offset + run.len());
+            offset += run.len();
         }
         for file in files.values_mut() {
             file.entries
                 .sort_by_key(|index| (regions[*index].span.start, regions[*index].span.end));
-            let mut maximum = 0;
-            let mut events = Vec::with_capacity(file.entries.len().saturating_mul(2));
+            // Starts are sorted for occurrence lookup. Between two starts,
+            // availability depends only on the furthest end of each kind.
+            // No second event list or sort is needed, even for nested spans.
+            let mut last = 0;
+            let mut advance = |to: u32, active: u32, inactive: u32| {
+                while last < to {
+                    let (state, end) = match (last < active, last < inactive) {
+                        (true, true) => (SourceAvailability::Mixed, active.min(inactive)),
+                        (true, false) => (SourceAvailability::Active, active),
+                        (false, true) => (SourceAvailability::Inactive, inactive),
+                        _ => (SourceAvailability::Unknown, to),
+                    };
+                    let end = end.min(to);
+                    if let Some((span, previous)) = file.summary.last_mut()
+                        && *previous == state
+                    {
+                        span.end = end;
+                    } else {
+                        file.summary.push((Span { start: last, end }, state));
+                    }
+                    last = end;
+                }
+            };
+            let (mut maximum, mut active, mut inactive) = (0, 0, 0);
+            file.max_end.reserve(file.entries.len());
             for &index in &file.entries {
                 let region = &regions[index];
                 maximum = maximum.max(region.span.end);
                 file.max_end.push(maximum);
                 if region.span.end > region.span.start {
-                    events.push((
-                        region.span.start,
-                        if region.active { 1i64 } else { 0 },
-                        if region.active { 0 } else { 1i64 },
-                    ));
-                    events.push((
-                        region.span.end,
-                        if region.active { -1i64 } else { 0 },
-                        if region.active { 0 } else { -1i64 },
-                    ));
-                }
-            }
-            events.sort_by_key(|event| event.0);
-            let (mut active, mut inactive, mut last) = (0i64, 0i64, 0u32);
-            for (at, add_active, add_inactive) in events {
-                if last < at {
-                    let state = match (active > 0, inactive > 0) {
-                        (true, true) => SourceAvailability::Mixed,
-                        (true, false) => SourceAvailability::Active,
-                        (false, true) => SourceAvailability::Inactive,
-                        _ => SourceAvailability::Unknown,
-                    };
-                    if let Some((span, previous)) = file.summary.last_mut()
-                        && *previous == state
-                        && span.end == last
-                    {
-                        span.end = at;
+                    advance(region.span.start, active, inactive);
+                    let through = if region.active {
+                        &mut active
                     } else {
-                        file.summary.push((
-                            Span {
-                                start: last,
-                                end: at,
-                            },
-                            state,
-                        ));
-                    }
+                        &mut inactive
+                    };
+                    *through = (*through).max(region.span.end);
                 }
-                active += add_active;
-                inactive += add_inactive;
-                last = at;
             }
+            advance(active.max(inactive), active, inactive);
         }
         Ok(Arc::new(Self { regions, files }))
     }
@@ -973,6 +973,75 @@ pub(crate) fn written_id(revision: &str, kind: &str, span: Span) -> String {
 mod tests {
     use super::*;
     use crate::engine::language::macro_expand::{discover_directive_sites, scan_macro_tokens};
+
+    #[test]
+    fn availability_preserves_repeated_and_overlapping_executions() {
+        // Collapsing a summary must not collapse individual occurrences,
+        // turn partially uncovered text active or hide a mixed branch.
+        use SourceAvailability::{Active, Inactive, Mixed, Unknown};
+        let spans = [(0, 3), (1, 4), (0, 3), (3, 3), (0, 1), (5, 7), (1, 4)];
+        for mask in 0..1usize << spans.len() {
+            let regions: Arc<[_]> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(start, end))| MacroAvailabilityRegion {
+                    span: Span::new(start, end),
+                    context: Arc::new(MacroExecutionContext {
+                        file: Arc::from("part.inc"),
+                        include_call: i as u64,
+                        parent_include_call: Some(0),
+                        loops: Vec::new(),
+                    }),
+                    active: mask & (1 << i) != 0,
+                    control_active: None,
+                })
+                .collect();
+            let index =
+                MacroAvailabilityIndex::build(Arc::clone(&regions), &mut MacroBudget::new())
+                    .unwrap();
+            for start in 0..7 {
+                for end in start + 1..=7 {
+                    let span = Span::new(start, end);
+                    let mut covered = [false; 2];
+                    let mut gap = false;
+                    for byte in span.start..span.end {
+                        let mut found = false;
+                        for r in regions
+                            .iter()
+                            .filter(|r| r.span.start <= byte && byte < r.span.end)
+                        {
+                            covered[r.active as usize] = true;
+                            found = true;
+                        }
+                        gap |= !found;
+                    }
+                    let expected = match (gap, covered) {
+                        (false, [true, true]) => Mixed,
+                        (false, [false, true]) => Active,
+                        (false, [true, false]) => Inactive,
+                        _ => Unknown,
+                    };
+                    assert_eq!(
+                        index.summary("part.inc", span, true),
+                        expected,
+                        "{mask} {span:?}"
+                    );
+                    assert_eq!(index.summary("part.inc", span, false), Unknown);
+                    let mut calls: Vec<_> = index
+                        .matching("part.inc", span)
+                        .map(|r| r.context.include_call)
+                        .collect();
+                    calls.sort_unstable();
+                    let expected: Vec<_> = regions
+                        .iter()
+                        .filter(|r| r.span.start <= span.start && span.end <= r.span.end)
+                        .map(|r| r.context.include_call)
+                        .collect();
+                    assert_eq!(calls, expected);
+                }
+            }
+        }
+    }
 
     fn sites(source: &str) -> Vec<DirectiveSite> {
         discover_directive_sites(

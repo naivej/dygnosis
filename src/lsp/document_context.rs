@@ -107,12 +107,15 @@ impl Inner {
 
     /// Keep ownership discovery separate from an editor's selected view.
     pub(super) fn context_roots(&self, document: &Url) -> Vec<Url> {
-        let key = normalize_uri(document.as_str());
-        if let Some(root) = self.document_contexts.get(&key) {
+        self.context_roots_at(document, &normalize_uri(document.as_str()))
+    }
+
+    pub(super) fn context_roots_at(&self, document: &Url, key: &str) -> Vec<Url> {
+        if let Some(root) = self.document_contexts.get(key) {
             return vec![root.clone()];
         }
         let owners: Vec<_> = self
-            .known_owner_roots(document)
+            .known_owners_for_key(key)
             .into_iter()
             .filter(|root| normalize_uri(root.as_str()) != key)
             .collect();

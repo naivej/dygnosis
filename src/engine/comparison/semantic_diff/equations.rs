@@ -1,9 +1,12 @@
 //! Written token detail, timing and direct references over existing equation
 //! pairing. Display offsets never supply a navigation location.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use crate::engine::analysis::equations::{self as counted, EquationRow, IdentClass};
+use crate::engine::analysis::equations::{
+    self as counted, EquationRow, HeterogeneousEquationBlockRows, IdentClass,
+};
 use crate::engine::analysis::model_locals::ModelLocals;
 use crate::engine::comparison::{ModelDiff, normalize_equation};
 use crate::engine::language::expr::ExprKind;
@@ -14,13 +17,22 @@ use super::*;
 
 /// Populate the optional equation detail before final output limits run.
 pub fn populate(before: &Model, after: &Model, diff: &mut ModelDiff) {
-    let old = catalog(before);
-    let new = catalog(after);
-    let old_locals = BindingFacts::new(before, &ModelLocals::collect(before));
-    let new_locals = BindingFacts::new(after, &ModelLocals::collect(after));
-    populate_condition_rows(&old, &new, diff);
-    populate_rows(before, after, &old, &new, &old_locals, &new_locals, diff);
-    populate_references(before, after, &old, &new, &old_locals, &new_locals, diff);
+    populate_captured(
+        &ComparisonModel::new(before, None).side(),
+        &ComparisonModel::new(after, None).side(),
+        diff,
+    );
+}
+
+pub(super) fn populate_captured(
+    left: &EquationSide<'_>,
+    right: &EquationSide<'_>,
+    diff: &mut ModelDiff,
+) {
+    let (old, new) = (&left.catalog, &right.catalog);
+    populate_condition_rows(old, new, diff);
+    populate_rows(left, right, diff);
+    populate_references(old, new, diff);
     let unmatched_conditions = old
         .values()
         .chain(new.values())
@@ -123,7 +135,9 @@ pub fn populate(before: &Model, after: &Model, diff: &mut ModelDiff) {
 }
 
 struct CapturedEquation<'a> {
-    row: EquationRow,
+    row: &'a EquationRow,
+    /// Shared by structural and complementarity comparisons.
+    body: std::cell::OnceCell<String>,
     equation: &'a Equation,
     dimension: Option<crate::engine::language::intern::Name>,
     dimension_name: Option<String>,
@@ -131,56 +145,143 @@ struct CapturedEquation<'a> {
     statement_id: Option<usize>,
 }
 
+impl CapturedEquation<'_> {
+    fn body(&self) -> &str {
+        self.body.get_or_init(|| normalize_equation(&self.row.text))
+    }
+}
+
 type EquationKey = (Option<String>, usize);
 type Catalog<'a> = BTreeMap<EquationKey, CapturedEquation<'a>>;
 
-fn catalog(model: &Model) -> Catalog<'_> {
-    let mut out = BTreeMap::new();
-    for (row, equation) in counted::equations(model).into_iter().zip(
-        model
-            .equations
-            .iter()
-            .filter(|equation| !equation.is_local && !equation.static_tag),
-    ) {
-        out.insert((None, row.index), captured(model, row, equation, None));
-    }
-    let blocks = counted::heterogeneous_equations(model);
-    for block in blocks {
-        let source = &model.heterogeneous_models[block.block_index];
-        for (row, equation) in block.equations.into_iter().zip(
-            source
-                .equations
-                .iter()
-                .filter(|equation| !equation.is_local && !equation.static_tag),
-        ) {
-            out.insert(
-                (Some(block.dimension.clone()), row.index),
-                captured(model, row, equation, Some(source.dimension)),
-            );
+/// The two sides may have been inspected independently. Borrow the full
+/// counted rows of this exact input when available. Otherwise build them
+/// for this comparison only, sharing the accepted local bindings.
+pub(crate) struct ComparisonModel<'a> {
+    pub(crate) model: &'a Model,
+    locals: ModelLocals,
+    aggregate: Cow<'a, [EquationRow]>,
+    blocks: Cow<'a, [HeterogeneousEquationBlockRows]>,
+}
+
+impl<'a> ComparisonModel<'a> {
+    pub(crate) fn new(
+        model: &'a Model,
+        inspected: Option<(&'a [EquationRow], &'a [HeterogeneousEquationBlockRows])>,
+    ) -> Self {
+        let locals = ModelLocals::collect(model);
+        let (aggregate, blocks) = if let Some((rows, blocks)) = inspected {
+            (Cow::Borrowed(rows), Cow::Borrowed(blocks))
+        } else {
+            let (rows, blocks) = counted::equation_collections_with_locals(model, &locals);
+            (Cow::Owned(rows), Cow::Owned(blocks))
+        };
+        Self {
+            model,
+            locals,
+            aggregate,
+            blocks,
         }
     }
-    out
-}
 
-fn captured<'a>(
-    model: &'a Model,
-    row: EquationRow,
-    equation: &'a Equation,
-    dimension: Option<crate::engine::language::intern::Name>,
-) -> CapturedEquation<'a> {
-    let written_id = model.written_equations.iter().position(|written| {
-        written.dimension == dimension && written.equation.parse_order == equation.parse_order
-    });
-    CapturedEquation {
-        row,
-        equation,
-        dimension,
-        dimension_name: dimension.map(|dimension| model.name(dimension).into()),
-        written_id,
-        statement_id: written_id.map(|index| model.written_equations[index].statement_id),
+    pub(crate) fn side(&self) -> EquationSide<'_> {
+        EquationSide::new(self.model, &self.locals, &self.aggregate, &self.blocks)
     }
 }
 
+/// One set of counted rows and accepted local bindings serves pairing,
+/// provenance, timing and references. Nothing here outlives the comparison.
+pub(crate) struct EquationSide<'a> {
+    pub(super) model: &'a Model,
+    pub(super) locals: &'a ModelLocals,
+    pub(crate) count: usize,
+    catalog: Catalog<'a>,
+}
+
+impl<'a> EquationSide<'a> {
+    fn new(
+        model: &'a Model,
+        locals: &'a ModelLocals,
+        aggregate: &'a [EquationRow],
+        blocks: &'a [HeterogeneousEquationBlockRows],
+    ) -> Self {
+        let count = counted::collapsed_counted_rows(aggregate);
+        let mut catalog = BTreeMap::new();
+        let mut written = HashMap::with_capacity(model.written_equations.len());
+        // As for the original linear lookup, the first written occurrence
+        // with the same dimension and execution order supplies the receipt.
+        for (id, row) in model.written_equations.iter().enumerate() {
+            written
+                .entry((row.dimension, row.equation.parse_order))
+                .or_insert(id);
+        }
+        let mut capture = |row: &'a EquationRow, equation: &'a Equation, dimension| {
+            let written_id = written.get(&(dimension, equation.parse_order)).copied();
+            let dimension_name = dimension.map(|dimension| model.name(dimension).to_owned());
+            catalog.insert(
+                (dimension_name.clone(), row.index),
+                CapturedEquation {
+                    body: std::cell::OnceCell::new(),
+                    row,
+                    equation,
+                    dimension,
+                    dimension_name,
+                    written_id,
+                    statement_id: written_id
+                        .map(|index| model.written_equations[index].statement_id),
+                },
+            );
+        };
+        for (row, equation) in aggregate
+            .iter()
+            .zip(model.equations.iter().filter(|e| counted::is_counted(e)))
+        {
+            capture(row, equation, None);
+        }
+        for block in blocks {
+            let source = &model.heterogeneous_models[block.block_index];
+            for (row, equation) in block
+                .equations
+                .iter()
+                .zip(source.equations.iter().filter(|e| counted::is_counted(e)))
+            {
+                capture(row, equation, Some(source.dimension));
+            }
+        }
+        Self {
+            model,
+            locals,
+            count,
+            catalog,
+        }
+    }
+
+    /// Exact ordered matches cancel even when names, roles or bodies repeat.
+    /// Heterogeneous dimensions need separate counts and rows, even when empty.
+    /// Conditions and direct uses are still compared from each side's own data.
+    pub(crate) fn same_aggregate_structure(&self, other: &Self) -> bool {
+        self.model.heterogeneous_models.is_empty()
+            && other.model.heterogeneous_models.is_empty()
+            && self.catalog.len() == other.catalog.len()
+            && self
+                .catalog
+                .iter()
+                .zip(&other.catalog)
+                .all(|((i, a), (j, b))| {
+                    i == j
+                        && (std::ptr::eq(a.row, b.row)
+                            || a.row.name == b.row.name
+                                && a.row.text == b.row.text
+                                && a.row.tags == b.row.tags)
+                })
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (Option<&str>, &EquationRow, &str)> {
+        self.catalog
+            .values()
+            .map(|entry| (entry.dimension_name.as_deref(), entry.row, entry.body()))
+    }
+}
 fn provenance(equation: &CapturedEquation<'_>) -> OccurrenceProvenance {
     OccurrenceProvenance {
         span: equation.equation.span,
@@ -191,7 +292,7 @@ fn provenance(equation: &CapturedEquation<'_>) -> OccurrenceProvenance {
 }
 
 type ConditionKey = Option<(String, Option<(String, Option<String>, Option<String>)>)>;
-type BodyKey = (Option<String>, String, BTreeMap<String, String>);
+type BodyKey<'a> = (Option<&'a str>, &'a str, &'a BTreeMap<String, String>);
 
 fn condition_key(equation: &CapturedEquation<'_>) -> ConditionKey {
     equation.equation.complementarity.as_ref().map(|condition| {
@@ -289,12 +390,27 @@ fn populate_condition_rows(old: &Catalog<'_>, new: &Catalog<'_>, diff: &mut Mode
         used_old.extend(row.before.as_ref().and_then(key));
         used_new.extend(row.after.as_ref().and_then(key));
     }
-    let mut names: BTreeMap<(Option<String>, String), [Vec<EquationKey>; 2]> = BTreeMap::new();
+    // The common calibration edit leaves every retained equation intact.
+    // Equal ordered catalogs need no additional correspondence proof.
+    if used_old.is_empty()
+        && used_new.is_empty()
+        && old.len() == new.len()
+        && old.iter().zip(new).all(|((i, a), (j, b))| {
+            i == j
+                && a.row.name == b.row.name
+                && (a.row.text == b.row.text || a.body() == b.body())
+                && a.row.tags == b.row.tags
+                && a.equation.complementarity == b.equation.complementarity
+        })
+    {
+        return;
+    }
+    let mut names: BTreeMap<(Option<&str>, &str), [Vec<EquationKey>; 2]> = BTreeMap::new();
     for (catalog, side) in [(old, 0), (new, 1)] {
         for (key, equation) in catalog {
             if !equation.row.name.is_empty() {
                 names
-                    .entry((key.0.clone(), equation.row.name.clone()))
+                    .entry((key.0.as_deref(), equation.row.name.as_str()))
                     .or_default()[side]
                     .push(key.clone());
             }
@@ -316,12 +432,8 @@ fn populate_condition_rows(old: &Catalog<'_>, new: &Catalog<'_>, diff: &mut Mode
     let mut body_counts: BTreeMap<BodyKey, [usize; 2]> = BTreeMap::new();
     for (catalog, used, side) in [(old, &used_old, 0), (new, &used_new, 1)] {
         for (key, equation) in catalog {
-            let body = (
-                key.0.clone(),
-                normalize_equation(&equation.row.text),
-                equation.row.tags.clone(),
-            );
-            body_counts.entry(body.clone()).or_default()[side] += 1;
+            let body = (key.0.as_deref(), equation.body(), &equation.row.tags);
+            body_counts.entry(body).or_default()[side] += 1;
             if !used.contains(key) {
                 bodies.entry(body).or_default()[side].push(key.clone());
             }
@@ -854,6 +966,21 @@ enum BindingKey {
     Unknown(usize),
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static TIMING_SIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn timing_side(occurrence: usize, ident: &counted::EquationIdent) -> TimingSide {
+    #[cfg(test)]
+    TIMING_SIDES.update(|n| n + 1);
+    TimingSide {
+        name: ident.name.clone(),
+        class: ident.class.as_str().into(),
+        written_offset: ident.timing,
+        converted_offset: ident.dynare_timing,
+        occurrence,
+    }
+}
+
 struct UseFact {
     side: TimingSide,
     binding: BindingKey,
@@ -935,13 +1062,7 @@ fn uses(model: &Model, equation: &CapturedEquation<'_>, bindings: &BindingFacts)
                 BindingKey::Global(ident.name.clone(), ident.class.as_str().into(), dimension)
             };
             UseFact {
-                side: TimingSide {
-                    name: ident.name.clone(),
-                    class: ident.class.as_str().into(),
-                    written_offset: ident.timing,
-                    converted_offset: ident.dynare_timing,
-                    occurrence,
-                },
+                side: timing_side(occurrence, ident),
                 binding,
             }
         })
@@ -971,7 +1092,7 @@ fn equation_shape(model: &Model, equation: &Equation) -> Option<Vec<String>> {
                     let literal = model
                         .numeric_literal_texts
                         .get(&expr)
-                        .cloned()
+                        .map(ToString::to_string)
                         .or_else(|| {
                             model
                                 .source
@@ -1100,15 +1221,10 @@ fn timing_changes(
     (changes, limited)
 }
 
-fn populate_rows(
-    before: &Model,
-    after: &Model,
-    old: &Catalog<'_>,
-    new: &Catalog<'_>,
-    old_locals: &BindingFacts,
-    new_locals: &BindingFacts,
-    diff: &mut ModelDiff,
-) {
+fn populate_rows(left: &EquationSide<'_>, right: &EquationSide<'_>, diff: &mut ModelDiff) {
+    let (before, after) = (left.model, right.model);
+    let (old, new) = (&left.catalog, &right.catalog);
+    let bindings = std::cell::OnceCell::new();
     for index in 0..diff.semantic.rows.len() {
         let mut row = diff.semantic.rows[index].clone();
         if row.family == SemanticFamily::Equations {
@@ -1173,6 +1289,12 @@ fn populate_rows(
                         .and_then(|key| new.get(&key)),
                 );
                 if let (Some(old), Some(new)) = sides {
+                    let (old_locals, new_locals) = bindings.get_or_init(|| {
+                        (
+                            BindingFacts::new(before, left.locals),
+                            BindingFacts::new(after, right.locals),
+                        )
+                    });
                     let (timing, limited) = timing_changes(
                         before,
                         after,
@@ -1208,18 +1330,24 @@ fn populate_rows(
                     }
                 } else {
                     row.timing = match sides {
-                        (Some(old), None) => uses(before, old, old_locals)
-                            .into_iter()
-                            .map(|usage| TimingChange {
-                                before: Some(usage.side),
+                        (Some(old), None) => old
+                            .row
+                            .idents
+                            .iter()
+                            .enumerate()
+                            .map(|(occurrence, ident)| TimingChange {
+                                before: Some(timing_side(occurrence, ident)),
                                 after: None,
                             })
                             .collect(),
-                        (None, Some(new)) => uses(after, new, new_locals)
-                            .into_iter()
-                            .map(|usage| TimingChange {
+                        (None, Some(new)) => new
+                            .row
+                            .idents
+                            .iter()
+                            .enumerate()
+                            .map(|(occurrence, ident)| TimingChange {
                                 before: None,
-                                after: Some(usage.side),
+                                after: Some(timing_side(occurrence, ident)),
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -1348,125 +1476,147 @@ fn equation_pointers(diff: &ModelDiff, side: Side) -> BTreeMap<EquationKey, Stri
         .collect()
 }
 
-fn reference_index(
-    model: &Model,
-    equations: &Catalog<'_>,
-    bindings: &BindingFacts,
-) -> HashMap<String, Vec<(EquationKey, TimingSide)>> {
-    let mut index: HashMap<String, Vec<_>> = HashMap::new();
+/// One name on one side can support several changed facts. Count its
+/// written occurrences exactly, retaining only the prefix that could fit.
+/// Once emitted, the same reference pointers serve all its rows.
+#[derive(Default)]
+struct DirectUses<'a> {
+    total: usize,
+    positions: Vec<(&'a EquationKey, usize)>,
+    emitted: Option<std::ops::Range<usize>>,
+}
+
+fn reference_index<'a>(
+    equations: &'a Catalog<'_>,
+    rows: &[SemanticRow],
+    side: Side,
+    cap: usize,
+) -> HashMap<String, DirectUses<'a>> {
+    let mut index: HashMap<_, DirectUses<'a>> = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.family,
+                SemanticFamily::Parameters | SemanticFamily::Symbols
+            ) && (if side == Side::Before {
+                &row.before
+            } else {
+                &row.after
+            })
+            .is_some()
+        })
+        .map(|row| (row.name.clone(), DirectUses::default()))
+        .collect();
+    if index.is_empty() {
+        return index;
+    }
     for (key, equation) in equations {
-        for usage in uses(model, equation, bindings)
-            .into_iter()
-            .filter(|usage| matches!(usage.binding, BindingKey::Global(..)))
-        {
-            index
-                .entry(usage.side.name.clone())
-                .or_default()
-                .push((key.clone(), usage.side));
+        if crate::engine::control::cancelled() {
+            break;
+        }
+        for (occurrence, ident) in equation.row.idents.iter().enumerate() {
+            // Only global bindings qualify. Model locals have their own
+            // accepted definition links in populate_local_references.
+            if matches!(ident.class, IdentClass::ModelLocal | IdentClass::Undeclared) {
+                continue;
+            }
+            if let Some(uses) = index.get_mut(&ident.name) {
+                uses.total += 1;
+                if uses.positions.len() < cap {
+                    uses.positions.push((key, occurrence));
+                }
+            }
         }
     }
     index
 }
 
-fn populate_references(
-    before: &Model,
-    after: &Model,
-    old: &Catalog<'_>,
-    new: &Catalog<'_>,
-    old_locals: &BindingFacts,
-    new_locals: &BindingFacts,
-    diff: &mut ModelDiff,
-) {
-    let old_references = reference_index(before, old, old_locals);
-    let new_references = reference_index(after, new, new_locals);
+fn populate_references(old: &Catalog<'_>, new: &Catalog<'_>, diff: &mut ModelDiff) {
+    let cap = diff.semantic.budgets.references_per_side;
+    let mut old_references = reference_index(old, &diff.semantic.rows, Side::Before, cap);
+    let mut new_references = reference_index(new, &diff.semantic.rows, Side::After, cap);
+    if old_references.is_empty() && new_references.is_empty() {
+        return;
+    }
     let old_pointers = equation_pointers(diff, Side::Before);
     let new_pointers = equation_pointers(diff, Side::After);
-    let mut counts = [0_usize; 2];
-    let mut omitted = 0_usize;
-    // One direct written use can support several changed facts about its
-    // symbol. Those rows share one reference entry and one budget charge.
-    let mut emitted: HashMap<(usize, EquationKey, usize), Option<String>> = HashMap::new();
-    for row_index in 0..diff.semantic.rows.len() {
+    let mut remaining = [cap, cap];
+    let mut omitted = 0;
+    for row in &mut diff.semantic.rows {
         if !matches!(
-            diff.semantic.rows[row_index].family,
+            row.family,
             SemanticFamily::Parameters | SemanticFamily::Symbols
         ) {
             continue;
         }
-        let name = diff.semantic.rows[row_index].name.clone();
-        for (side, equations, references, pointers, count_index) in [
-            (Side::Before, old, &old_references, &old_pointers, 0),
-            (Side::After, new, &new_references, &new_pointers, 1),
+        for (side, exists, equations, references, pointers, count_index) in [
+            (
+                Side::Before,
+                row.before.is_some(),
+                old,
+                &mut old_references,
+                &old_pointers,
+                0,
+            ),
+            (
+                Side::After,
+                row.after.is_some(),
+                new,
+                &mut new_references,
+                &new_pointers,
+                1,
+            ),
         ] {
-            let row_side = if side == Side::Before {
-                &diff.semantic.rows[row_index].before
-            } else {
-                &diff.semantic.rows[row_index].after
-            };
-            if row_side.is_none() {
+            if !exists {
                 continue;
             }
-            let mut row_omitted = 0;
-            for (key, usage) in references.get(&name).into_iter().flatten() {
-                let equation = &equations[key];
-                let identity = (count_index, key.clone(), usage.occurrence);
-                if let Some(pointer) = emitted.get(&identity) {
-                    if let Some(pointer) = pointer {
-                        diff.semantic.rows[row_index]
-                            .references
-                            .push(pointer.clone());
-                    } else {
-                        row_omitted += 1;
-                    }
-                    continue;
+            let Some(uses) = references.get_mut(&row.name) else {
+                continue;
+            };
+            let emitted = uses.emitted.get_or_insert_with(|| {
+                let start = diff.semantic.references.len();
+                for &(key, occurrence) in uses.positions.iter().take(remaining[count_index]) {
+                    let equation = &equations[key];
+                    let pointer =
+                        format!("/semantic/references/{}", diff.semantic.references.len());
+                    let scope = ComparisonScope {
+                        domain: if equation.dimension.is_some() {
+                            "heterogeneous"
+                        } else {
+                            "aggregate"
+                        }
+                        .into(),
+                        dimension: key.0.clone(),
+                        block: None,
+                    };
+                    let equation_pointer = pointers
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| pointer.clone());
+                    diff.semantic.references.push(EquationReference {
+                        pointer,
+                        symbol: row.name.clone(),
+                        side,
+                        equation_pointer,
+                        equation_index: equation.row.index,
+                        label: equation_label(equation),
+                        scope,
+                        occurrence,
+                        timing: timing_side(occurrence, &equation.row.idents[occurrence]),
+                        provenance: Some(provenance(equation)),
+                    });
                 }
-                if counts[count_index] >= diff.semantic.budgets.references_per_side {
-                    omitted += 1;
-                    row_omitted += 1;
-                    emitted.insert(identity, None);
-                    continue;
-                }
-                counts[count_index] += 1;
-                let pointer = format!("/semantic/references/{}", diff.semantic.references.len());
-                let scope = ComparisonScope {
-                    domain: if equation.dimension.is_some() {
-                        "heterogeneous"
-                    } else {
-                        "aggregate"
-                    }
-                    .into(),
-                    dimension: key.0.clone(),
-                    block: None,
-                };
-                let equation_pointer = pointers
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| pointer.clone());
-                diff.semantic.references.push(EquationReference {
-                    pointer: pointer.clone(),
-                    symbol: name.clone(),
-                    side,
-                    equation_pointer,
-                    equation_index: equation.row.index,
-                    label: equation_label(equation),
-                    scope,
-                    occurrence: usage.occurrence,
-                    timing: usage.clone(),
-                    provenance: Some(provenance(equation)),
-                });
-                diff.semantic.rows[row_index].references.push(pointer);
-                emitted.insert(
-                    identity,
-                    Some(
-                        diff.semantic
-                            .references
-                            .last()
-                            .expect("just appended")
-                            .pointer
-                            .clone(),
-                    ),
-                );
-            }
+                let emitted = start..diff.semantic.references.len();
+                remaining[count_index] -= emitted.len();
+                omitted += uses.total - emitted.len();
+                emitted
+            });
+            row.references.extend(
+                diff.semantic.references[emitted.clone()]
+                    .iter()
+                    .map(|reference| reference.pointer.clone()),
+            );
+            let row_omitted = uses.total - emitted.len();
             if row_omitted > 0 {
                 let mut limit = ComparisonLimit::new(
                     "references_partial",
@@ -1474,7 +1624,7 @@ fn populate_references(
                     "semantic_equations",
                 );
                 limit.omitted = Some(row_omitted);
-                diff.semantic.rows[row_index].limits.push(limit);
+                row.limits.push(limit);
             }
         }
     }
@@ -1553,13 +1703,19 @@ impl LocalReferenceIndex {
     }
 }
 
-pub(crate) fn populate_local_references(before: &Model, after: &Model, diff: &mut ModelDiff) {
-    let old = catalog(before);
-    let new = catalog(after);
-    let old_locals = ModelLocals::collect(before);
-    let new_locals = ModelLocals::collect(after);
-    let old_index = LocalReferenceIndex::new(&old, &old_locals);
-    let new_index = LocalReferenceIndex::new(&new, &new_locals);
+pub(super) fn populate_local_references(
+    left: &EquationSide<'_>,
+    right: &EquationSide<'_>,
+    diff: &mut ModelDiff,
+) {
+    if left.locals.uses.is_empty() && right.locals.uses.is_empty() {
+        return;
+    }
+    let (before, after) = (left.model, right.model);
+    let (old, new) = (&left.catalog, &right.catalog);
+    let (old_locals, new_locals) = (left.locals, right.locals);
+    let old_index = LocalReferenceIndex::new(old, old_locals);
+    let new_index = LocalReferenceIndex::new(new, new_locals);
     let old_pointers = equation_pointers(diff, Side::Before);
     let new_pointers = equation_pointers(diff, Side::After);
     let mut counts = [0_usize; 2];
@@ -1581,8 +1737,8 @@ pub(crate) fn populate_local_references(before: &Model, after: &Model, diff: &mu
             (
                 Side::Before,
                 before,
-                &old,
-                &old_locals,
+                old,
+                old_locals,
                 &old_index,
                 &old_pointers,
                 0,
@@ -1590,8 +1746,8 @@ pub(crate) fn populate_local_references(before: &Model, after: &Model, diff: &mu
             (
                 Side::After,
                 after,
-                &new,
-                &new_locals,
+                new,
+                new_locals,
                 &new_index,
                 &new_pointers,
                 1,

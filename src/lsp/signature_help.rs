@@ -15,6 +15,7 @@ use crate::engine::language::lexer::{Token, TokenKind};
 #[cfg(test)]
 thread_local! {
     static PREFIX_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREFIX_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Function help takes precedence over command options for the same cursor.
@@ -107,8 +108,8 @@ fn command_help(src: &str, cursor: usize, frames: &[Frame]) -> Option<SignatureH
 fn option_list(command: &str, heterogeneous: bool) -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();
     for option in crate::lsp::syntax_intel::options(command) {
-        let name = option.name.as_str();
-        let doc = option.summary.as_str();
+        let name = option.name;
+        let doc = option.summary;
         if heterogeneous && name != "heterogeneity" && name != "overwrite" {
             continue;
         }
@@ -183,8 +184,29 @@ fn utf16_len(text: &str) -> u32 {
 }
 
 fn open_frames(src: &str, end: usize) -> Vec<Frame> {
+    command_frames(src, end, &mut StatementStart::default())
+}
+
+#[derive(Default)]
+struct StatementStart {
+    byte: usize,
+    in_block: bool,
+}
+
+fn command_frames(src: &str, end: usize, start: &mut StatementStart) -> Vec<Frame> {
     let mut commands = CommandFrames::new();
-    walk_prefix(src, end, |atom, offset| commands.push(atom, offset));
+    commands.in_block = start.in_block;
+    walk_prefix(src, start.byte, end, |atom, offset| {
+        commands.push(atom, offset);
+        // Only command frames reset at every lexical semicolon. Function
+        // frames can span one inside a bracketed expression.
+        if matches!(atom, Atom::Semi) {
+            *start = StatementStart {
+                byte: offset,
+                in_block: commands.in_block,
+            };
+        }
+    });
     commands.frames
 }
 
@@ -256,10 +278,12 @@ impl CommandFrames {
     }
 }
 
-fn walk_prefix<'a>(src: &'a str, end: usize, mut visit: impl FnMut(Atom<'a>, usize)) {
+fn walk_prefix<'a>(src: &'a str, start: usize, end: usize, mut visit: impl FnMut(Atom<'a>, usize)) {
     #[cfg(test)]
     PREFIX_WALKS.with(|walks| walks.set(walks.get() + 1));
-    let mut i = 0;
+    #[cfg(test)]
+    PREFIX_BYTES.set(PREFIX_BYTES.get() + end - start);
+    let mut i = start;
     while let Some(atom) = next_atom(src, &mut i, end) {
         visit(atom, i);
     }
@@ -268,7 +292,7 @@ fn walk_prefix<'a>(src: &'a str, end: usize, mut visit: impl FnMut(Atom<'a>, usi
 fn prefix_frames(src: &str, end: usize, commands: bool) -> (Vec<Frame>, FunctionFrames<'_>) {
     let mut command_frames = CommandFrames::new();
     let mut function_frames = FunctionFrames::default();
-    walk_prefix(src, end, |atom, offset| {
+    walk_prefix(src, 0, end, |atom, offset| {
         if commands {
             command_frames.push(atom, offset);
         }
@@ -281,11 +305,26 @@ fn is_block_opener(word: &str) -> bool {
     syntax::is_block(word)
 }
 
+#[cfg(test)]
+fn option_context(src: &str, byte: u32) -> Option<(String, Option<String>)> {
+    option_context_at(
+        super::SourceCursor {
+            text: src,
+            byte,
+            tokens: &crate::engine::language::lexer::tokenize(src),
+        },
+        open_frames(src, byte as usize),
+    )
+}
+
 /// Key/value selection uses the same balanced scan as option signature help.
 /// A value expression must not receive the list of option keys.
-pub(crate) fn option_context(src: &str, byte: u32) -> Option<(String, Option<String>)> {
-    let cursor = byte as usize;
-    let frames = open_frames(src, cursor);
+fn option_context_at(
+    position: super::SourceCursor<'_>,
+    frames: Vec<Frame>,
+) -> Option<(String, Option<String>)> {
+    let src = position.text;
+    let cursor = position.byte as usize;
     let (command, start) = if let Some(frame) = frames
         .iter()
         .rev()
@@ -293,16 +332,16 @@ pub(crate) fn option_context(src: &str, byte: u32) -> Option<(String, Option<Str
     {
         (frame.command.clone()?, frame.content_start)
     } else {
-        let command = crate::engine::editing::refs::option_owner_at(src, byte)?;
+        let command = position.option_owner()?;
         // Qualified prior/options heads are written after a user-name slot.
-        if !matches!(command.as_str(), "prior" | "options" | "subsamples") {
+        if !matches!(command, "prior" | "options" | "subsamples") {
             return None;
         }
         let frame = frames
             .iter()
             .rev()
             .find(|frame| frame.kind == Kind::Paren)?;
-        (command, frame.content_start)
+        (command.to_owned(), frame.content_start)
     };
     let segment = segment_starts(src, start, cursor).last().copied()?;
     let prefix = &src[segment..cursor];
@@ -311,6 +350,30 @@ pub(crate) fn option_context(src: &str, byte: u32) -> Option<(String, Option<Str
         .iter()
         .any(|token| token.kind == crate::engine::language::lexer::TokenKind::Eq);
     Some((command, value.then_some(key)))
+}
+
+#[derive(Default)]
+pub(super) struct OptionScan {
+    source: std::sync::Weak<Vec<Token>>,
+    start: StatementStart,
+}
+impl OptionScan {
+    pub(super) fn at(
+        &mut self,
+        text: &str,
+        byte: u32,
+        tokens: &std::sync::Arc<Vec<Token>>,
+    ) -> Option<(String, Option<String>)> {
+        // A written lexer belongs to one immutable document. Don't retain
+        // that document or carry block state to a same-length replacement.
+        let source = std::sync::Arc::downgrade(tokens);
+        if !self.source.ptr_eq(&source) || self.start.byte > byte as usize {
+            self.start = StatementStart::default();
+            self.source = source;
+        }
+        let frames = command_frames(text, byte as usize, &mut self.start);
+        option_context_at(super::SourceCursor { text, byte, tokens }, frames)
+    }
 }
 
 /// Function argument help shares the reference's arities and accepted contexts.
@@ -403,11 +466,16 @@ fn function_help(functions: &FunctionFrames<'_>, context: &str) -> Option<Signat
         .rev()
         .find(|frame| frame.1.is_some())?;
     let name = (*name)?;
-    let record = syntax::in_context(context, None, None).find(|record| {
-        matches!(
-            record.kind.as_str(),
-            "function" | "operator" | "macro_function"
-        ) && record.name.eq_ignore_ascii_case(name)
+    let record = syntax::editor_reference().headings.iter().find(|record| {
+        record
+            .contexts
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(context))
+            && matches!(
+                record.kind.as_str(),
+                "function" | "operator" | "macro_function"
+            )
+            && record.name.eq_ignore_ascii_case(name)
     })?;
     let signatures: Vec<_> = record
         .signatures
@@ -789,6 +857,49 @@ mod tests {
                 expected.map(|(command, option)| (command.to_string(), option.map(str::to_string))),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn nearby_option_requests_resume_at_a_lexical_statement_boundary() {
+        // A semicolon in a quoted string, macro or comment cannot reset
+        // the block state. Reusing a previous version's state loses options.
+        let mut scan = OptionScan::default();
+        for prefix in ["model;", "x=123;", "model;"] {
+            for middle in [
+                "x=';';",
+                "x=$;λ$;",
+                "x=1; /* ; */",
+                "x=1; // ;\r\n",
+                "@#define T = \";\"\n",
+                "y=@{\";\"};",
+                "x=[1; 2];",
+            ] {
+                let source = format!(
+                    "{prefix}{}\n{middle}\nstoch_simul(order=normcdf(1,2),irf=40); end;\nestimation(datafile='x;');",
+                    "y=1;".repeat(80)
+                );
+                let tokens = std::sync::Arc::new(crate::engine::language::lexer::tokenize(&source));
+                let positions: Vec<_> = source
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .filter(|&at| at >= 320)
+                    .chain([source.len()])
+                    .collect();
+                for &at in positions.iter().chain(positions.iter().rev()) {
+                    let expected = option_context(&source, at as u32);
+                    assert_eq!(
+                        scan.at(&source, at as u32, &tokens),
+                        expected,
+                        "{prefix} {middle} at {at}"
+                    );
+                }
+                let cursor = source.rfind("datafile").unwrap() as u32;
+                scan.at(&source, cursor, &tokens);
+                PREFIX_BYTES.set(0);
+                scan.at(&source, cursor + 4, &tokens);
+                assert!(PREFIX_BYTES.get() < 40, "read {} bytes", PREFIX_BYTES.get());
+            }
         }
     }
 }

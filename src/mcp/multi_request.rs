@@ -1214,12 +1214,12 @@ fn prepare_supplied(
         self, ComparisonInput, PreparedComparison,
     };
     use crate::engine::comparison::semantic_diff::{CaptureBoundary, Side};
-    use crate::engine::comparison::{CompareSource, compare_captured_models};
+    use crate::engine::comparison::{CompareSource, ComparisonModel, compare_captured_models};
     #[cfg(feature = "mcp-reuse")]
     let _comparison = super::retention::measure(super::retention::Phase::Comparison);
     let mut diff = compare_captured_models(
-        &before.model,
-        &after.model,
+        ComparisonModel::new(&before.model, None),
+        ComparisonModel::new(&after.model, None),
         Some(CompareSource {
             text: &before.raw,
             origin_uri: before.root_file.as_deref(),

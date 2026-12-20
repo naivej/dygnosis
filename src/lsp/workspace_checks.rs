@@ -18,9 +18,12 @@ use super::{
 };
 use crate::Workspace;
 use crate::engine::diagnostics::workspace_check;
+#[cfg(test)]
 use crate::engine::workspace::InputStamps;
 use crate::engine::workspace::check_walk::{collect_workspace_files, is_include_path};
-use crate::engine::workspace::include_resolver::{normalize_uri, path_key};
+use crate::engine::workspace::include_resolver::{
+    normalize_uri, observe_editor_uris, path_key, read_verified_keys,
+};
 use crate::lsp::settings::SettingsStore;
 
 pub(super) const SCHEMA_VERSION: u32 = 2;
@@ -28,6 +31,7 @@ pub(super) const CHECK_LOCATION_COMMAND: &str = "dynare/workspaceCheckLocation";
 pub(super) const DEPENDENCY_NOTIFICATION: &str = "dynare/workspaceDependenciesChanged";
 const TYPING_PAUSE: Duration = Duration::from_millis(250);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const PUBLICATION_INTERVAL: Duration = Duration::from_millis(50);
 pub(super) const RETAINED_REQUEST_ROOTS: usize = 8;
 
 #[derive(Default)]
@@ -37,6 +41,7 @@ pub(super) struct WorkspaceCheckState {
     pub notifications: bool,
     pub dependency_notifications: bool,
     pub worker_running: bool,
+    pub(super) pending_publication: Option<tokio::sync::watch::Sender<()>>,
     pub(super) initialized: bool,
     pub shutdown: bool,
     pub cancelled: bool,
@@ -74,9 +79,8 @@ struct RootEntry {
     warnings: usize,
     failure: Option<String>,
     cause: Option<WorkspaceCause>,
-    stamps: InputStamps,
     force: bool,
-    cached_report: Option<Arc<RootReport>>,
+    cached_report: Option<CachedReport>,
     cancellation: Option<Arc<AtomicBool>>,
 }
 
@@ -97,7 +101,6 @@ impl RootEntry {
             warnings: 0,
             failure: None,
             cause: None,
-            stamps: InputStamps::new(),
             force: true,
             cached_report: None,
             cancellation: None,
@@ -112,6 +115,11 @@ impl RootEntry {
 
     fn queue(&mut self, delay: Duration) {
         self.cancel_work();
+        if self.force {
+            // Recheck must compute afresh. Keep dependency and owner
+            // identities for edits, but release the unusable report.
+            self.cached_report = None;
+        }
         self.generation += 1;
         self.state = "pending";
         self.due = Some(Instant::now() + delay);
@@ -165,15 +173,14 @@ impl WorkspaceCheckState {
             .unwrap_or_else(|| normalize_uri(uri.as_str()))
     }
 
-    pub fn owners(&self, uri: &Url) -> Vec<Url> {
-        let key = normalize_uri(uri.as_str());
+    pub(super) fn owners_for_key(&self, key: &str) -> Vec<Url> {
         self.roots
             .iter()
             .filter(|(_, entry)| {
                 entry.identity != key
                     && entry.selected
                     && entry.revision.is_some()
-                    && entry.owner_files.contains(&key)
+                    && entry.owner_files.contains(key)
             })
             .map(|(root, _)| root.clone())
             .collect()
@@ -289,13 +296,12 @@ impl Inner {
         self.workspace_checks.cancelled = false;
     }
 
-    pub(super) fn align_workspace_root(&mut self, uri: &Url) {
+    pub(super) fn align_workspace_root(&mut self, uri: &Url, key: &str) {
         if uri.scheme() != "file" || !is_model_root(uri) {
             return;
         }
         // One fresh identity for the opened URI. Other roots keep the identity
         // stored at discovery, check, or their own edit.
-        let key = normalize_uri(uri.as_str());
         let alias = self
             .workspace_checks
             .roots
@@ -307,10 +313,10 @@ impl Inner {
             if entry.selected {
                 entry.queue(TYPING_PAUSE);
             }
-            entry.identity = key.clone();
+            key.clone_into(&mut entry.identity);
             self.workspace_checks.roots.insert(uri.clone(), entry);
         } else if let Some(entry) = self.workspace_checks.roots.get_mut(uri) {
-            entry.identity = key.clone();
+            key.clone_into(&mut entry.identity);
         }
         let report_roots: Vec<Url> = self.reports.keys().cloned().collect();
         for root in report_roots {
@@ -372,6 +378,15 @@ impl Inner {
     }
 
     pub(super) fn workspace_changed(&mut self, changed: &Url, deleted: bool) {
+        self.workspace_changed_at(changed, deleted, None);
+    }
+
+    pub(super) fn workspace_changed_at(
+        &mut self,
+        changed: &Url,
+        deleted: bool,
+        previous: Option<String>,
+    ) {
         if changed.scheme() != "file"
             || !self.settings.workspace_diagnostics
             || self.workspace_checks.shutdown
@@ -386,7 +401,7 @@ impl Inner {
             self.workspace_checks.discovery_requested = true;
             self.workspace_checks.discovery = "pending";
         }
-        let key = normalize_uri(changed.as_str());
+        let key = previous.unwrap_or_else(|| normalize_uri(changed.as_str()));
         if !deleted && let Some(entry) = self.workspace_checks.roots.get_mut(changed) {
             entry.identity = key.clone();
         }
@@ -452,30 +467,30 @@ impl Inner {
         self.workspace_checks
             .request_roots
             .retain(|root| self.tracked_roots.contains_key(root));
+        // Eviction retains the identities that actually received overlays.
+        // A fresh read still resolves the URI and proves its current inputs.
         let mut roots: HashSet<_> = self
             .docs
-            .keys()
-            .map(|uri| normalize_uri(uri.as_str()))
+            .values()
+            .map(|doc| doc.overlay_key.clone())
             .collect();
-        let retained: Vec<Url> = self
-            .workspace_checks
-            .request_roots
-            .iter()
-            .rev()
-            .take(RETAINED_REQUEST_ROOTS)
-            .cloned()
-            .collect();
-        for root in retained {
-            roots.insert(self.workspace_checks.observed_identity(&root));
-        }
+        roots.extend(
+            self.workspace_checks
+                .request_roots
+                .iter()
+                .rev()
+                .take(RETAINED_REQUEST_ROOTS)
+                .map(|root| self.workspace_checks.observed_identity(root)),
+        );
         roots.extend(
             self.document_contexts
                 .values()
                 .map(|root| normalize_uri(root.as_str())),
         );
         self.workspace.retain_analysis_roots(&roots);
-        self.semantic_views
-            .retain(|root, _| roots.contains(&normalize_uri(root.as_str())));
+        self.semantic_views.retain(|root, _| {
+            self.docs.contains_key(root) || roots.contains(&normalize_uri(root.as_str()))
+        });
         // Workspace dependency provenance lives in WorkspaceCheckState, independently
         // of this bounded cache and model-info subscription bookkeeping.
     }
@@ -632,6 +647,62 @@ impl Backend {
         });
     }
 
+    // Only completed reports are coalesced. One timer per batch, independent
+    // of the next root's latency. An ordinary merge supersedes the timer by
+    // dropping the sender under the same lock that updates published rows.
+    fn workspace_publications(
+        &self,
+        inner: &mut Inner,
+        root: &Url,
+        immediate: bool,
+    ) -> Vec<(Url, Option<i32>, Vec<Diagnostic>)> {
+        if immediate {
+            return inner.merge_diagnostics(Some(root));
+        }
+        if inner.workspace_checks.pending_publication.is_none() {
+            let (flush, mut batch) = tokio::sync::watch::channel(());
+            inner.workspace_checks.pending_publication = Some(flush);
+            let due = tokio::time::Instant::now() + PUBLICATION_INTERVAL;
+            let state = Arc::downgrade(&self.inner);
+            let output = Arc::clone(&self.output_gate);
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(due) => {},
+                    request = batch.changed() => if request.is_err() { return; },
+                }
+                let Some(state) = state.upgrade() else { return };
+                let _output = output.lock().await;
+                let updates = {
+                    let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if batch.has_changed().is_err() || inner.workspace_checks.shutdown {
+                        return;
+                    }
+                    let _keys = observe_editor_uris();
+                    inner.merge_diagnostics(None)
+                };
+                publish(&client, updates).await;
+            });
+        }
+        Vec::new()
+    }
+
+    // Pull and fix requests need the latest committed rows. The timer task
+    // owns push delivery even if the requesting client cancels its read.
+    pub(super) async fn flush_workspace_publication(&self) {
+        let mut batch = {
+            let inner = self.lock_inner();
+            let Some(flush) = &inner.workspace_checks.pending_publication else {
+                return;
+            };
+            flush.send_replace(());
+            flush.subscribe()
+        };
+        // Other readers can request the same flush. Only closing the
+        // channel proves the merge has taken this batch.
+        while batch.changed().await.is_ok() {}
+    }
+
     pub(super) async fn workspace_command(&self, command: &str) -> Value {
         if command == "dynare/workspaceStatus" {
             return self.workspace_status();
@@ -736,6 +807,7 @@ async fn run_worker(backend: Backend) {
                     })
                     .map(|(root, _)| root.clone());
                 if let Some(root) = next {
+                    let _keys = observe_editor_uris();
                     let settings = inner.prepare_root(&root);
                     let epoch = inner.workspace_checks.epoch;
                     let prior = inner
@@ -743,13 +815,7 @@ async fn run_worker(backend: Backend) {
                         .roots
                         .get(&root)
                         .filter(|entry| !entry.force)
-                        .and_then(|entry| {
-                            entry.cached_report.as_ref().map(|report| CachedReport {
-                                report: Arc::clone(report),
-                                stamps: entry.stamps.clone(),
-                                owner_files: entry.owner_files.clone(),
-                            })
-                        });
+                        .and_then(|entry| entry.cached_report.clone());
                     let entry = inner.workspace_checks.roots.get_mut(&root).unwrap();
                     entry.due = None;
                     entry.state = "checking";
@@ -913,9 +979,10 @@ async fn run_worker(backend: Backend) {
                                 if entry.cached_report.is_none()
                                     && let Some(checked) = checked
                                 {
-                                    entry.cached_report = Some(checked.report);
-                                    entry.stamps = checked.stamps;
-                                    entry.owner_files = checked.owner_files;
+                                    entry.owner_files = checked.report.owner_files.clone();
+                                    if selected && !entry.force {
+                                        entry.cached_report = Some(checked);
+                                    }
                                 }
                                 let previous = std::mem::replace(&mut entry.identity, key);
                                 if !selected {
@@ -971,6 +1038,7 @@ async fn run_worker(backend: Backend) {
                 let _output = output_gate.lock().await;
                 let (publications, dependencies_changed, dependency_update) = {
                     let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let _keys = observe_editor_uris();
                     if inner.workspace_checks.epoch != epoch
                         || inner.workspace_checks.cancelled
                         || inner.workspace_checks.shutdown
@@ -985,6 +1053,7 @@ async fn run_worker(backend: Backend) {
                     }
                     let mut dependencies_changed = false;
                     let mut dependency_update = None;
+                    let mut immediate = true;
                     match result {
                         Ok(Ok(mut checked)) => {
                             let current = checked.overlays_match(&inner, &overlays);
@@ -1011,6 +1080,14 @@ async fn run_worker(backend: Backend) {
                             let notify_dependencies = inner.workspace_checks.notifications
                                 && inner.workspace_checks.dependency_notifications;
                             let entry = inner.workspace_checks.roots.get_mut(&root).unwrap();
+                            // Include both the old and new owners. Dropping
+                            // an open include needs an immediate clear too.
+                            immediate = first_check
+                                || entry
+                                    .dependencies
+                                    .iter()
+                                    .chain(&checked.dependencies)
+                                    .any(|key| overlays.contains_key(key));
                             let added: Vec<_> = checked
                                 .dependency_uris
                                 .difference(&entry.dependency_uris)
@@ -1029,8 +1106,7 @@ async fn run_worker(backend: Backend) {
                             };
                             entry.dependencies = checked.dependencies;
                             entry.dependency_uris = checked.dependency_uris;
-                            entry.owner_files = checked.owner_files;
-                            entry.stamps = checked.stamps;
+                            entry.owner_files = checked.report.owner_files.clone();
                             entry.force = false;
                             entry.proven = checked.complete;
                             entry.revision = Some(checked.report.revision.clone());
@@ -1038,7 +1114,7 @@ async fn run_worker(backend: Backend) {
                             entry.warnings = checked.report.warnings;
                             entry.cause = checked.report.incomplete_cause.clone();
                             entry.cached_report =
-                                checked.complete.then(|| Arc::clone(&checked.report));
+                                CachedReport::capture(Arc::clone(&checked.report));
                             inner.reports.insert(root.clone(), checked.report);
                             inner.queue_document_context_changes(&root, contexts);
                             // A fragment opened before discovery no longer owns
@@ -1071,8 +1147,16 @@ async fn run_worker(backend: Backend) {
                             }
                         }
                     }
+                    let active = inner
+                        .workspace_checks
+                        .explicit_active
+                        .as_ref()
+                        .or(inner.workspace_checks.active.as_ref());
+                    immediate |= active == Some(&root)
+                        || inner.docs.contains_key(&root)
+                        || inner.workspace_checks.finished();
                     (
-                        inner.merge_diagnostics(Some(&root)),
+                        backend.workspace_publications(&mut inner, &root, immediate),
                         dependencies_changed,
                         dependency_update,
                     )
@@ -1116,11 +1200,9 @@ pub(super) struct Checked {
     pub(super) report: Arc<RootReport>,
     dependencies: HashSet<String>,
     dependency_uris: BTreeSet<Url>,
-    owner_files: HashSet<String>,
     pub(super) current: bool,
     complete: bool,
     elapsed_ms: f64,
-    stamps: InputStamps,
     reused: bool,
     workspace: Option<Workspace>,
 }
@@ -1137,30 +1219,42 @@ impl Checked {
 #[derive(Clone)]
 pub(super) struct CachedReport {
     report: Arc<RootReport>,
-    stamps: InputStamps,
-    owner_files: HashSet<String>,
 }
 
 impl CachedReport {
     pub(super) fn capture(report: Arc<RootReport>) -> Option<Self> {
-        report.reusable.then(|| Self {
-            stamps: report.stamps.clone(),
-            owner_files: report.owner_files.clone(),
-            report,
-        })
+        report.reusable.then_some(Self { report })
     }
 }
 
 pub(super) fn compute(
     root: &Url,
+    workspace: Workspace,
+    prior: Option<CachedReport>,
+) -> std::result::Result<Checked, String> {
+    read_verified_keys(
+        || compute_root(root, workspace, prior),
+        |mut stale| {
+            // Both the foreground and folder queues retry a stale check
+            // with fresh overlays, paths and analysis settings.
+            if let Ok(checked) = &mut stale {
+                checked.current = false;
+            }
+            stale
+        },
+    )
+}
+
+fn compute_root(
+    root: &Url,
     mut workspace: Workspace,
     prior: Option<CachedReport>,
 ) -> std::result::Result<Checked, String> {
     let started = Instant::now();
-    if let Some(prior) =
-        prior.filter(|prior| prior.report.root == *root && workspace.inputs_match(&prior.stamps))
+    if let Some(prior) = prior
+        .filter(|prior| prior.report.root == *root && workspace.inputs_match(&prior.report.stamps))
     {
-        let dependencies: HashSet<_> = prior.stamps.keys().cloned().collect();
+        let dependencies: HashSet<_> = prior.report.stamps.keys().cloned().collect();
         let dependency_uris = dependencies
             .iter()
             .filter_map(|path| file_url_from_path_key(path))
@@ -1169,8 +1263,6 @@ pub(super) fn compute(
             report: prior.report,
             dependencies,
             dependency_uris,
-            owner_files: prior.owner_files,
-            stamps: prior.stamps,
             reused: true,
             current: true,
             complete: true,
@@ -1178,6 +1270,7 @@ pub(super) fn compute(
             workspace: Some(workspace),
         });
     }
+    let read = workspace.begin_input_read();
     let revision = workspace.input_revision(root.as_str()).ok_or_else(|| {
         match workspace.analysis_selection(root.as_str()) {
             crate::engine::analysis_configuration::AnalysisSelectionState::Stale {
@@ -1192,15 +1285,13 @@ pub(super) fn compute(
     let check = workspace_check(&mut workspace, root.as_str());
     let complete = workspace.includes_complete(root.as_str())
         && workspace
-            .expand_report(root.as_str())
-            .is_some_and(|report| report.complete);
+            .expansion_complete(root.as_str(), false)
+            .unwrap_or(false);
     let text = Arc::from(
         workspace
             .get_source(root.as_str())
             .ok_or_else(|| format!("Cannot read root model: {root}"))?,
     );
-    let current = workspace.input_revision(root.as_str()).as_deref() == Some(&revision)
-        && workspace.input_snapshot_is_current(root.as_str());
     let dependencies: HashSet<_> = workspace
         .input_candidate_paths(root.as_str())
         .iter()
@@ -1219,6 +1310,7 @@ pub(super) fn compute(
         .map(|record| path_key(&record.path))
         .collect();
     let mut report = prepare_root_report(
+        &workspace,
         root,
         check,
         text,
@@ -1226,18 +1318,16 @@ pub(super) fn compute(
         &workspace.root_analysis_configuration(root.as_str()),
     );
     report.reusable = complete;
-    let stamps = workspace.input_stamps(root.as_str());
-    report.stamps = stamps.clone();
-    report.owner_files = owner_files.clone();
+    report.stamps = workspace.input_stamps(root.as_str());
+    report.owner_files = owner_files;
+    let current = read.is_current(&workspace);
     Ok(Checked {
         report: Arc::new(report),
         dependencies,
         dependency_uris,
-        owner_files,
         current,
         complete,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        stamps,
         reused: false,
         workspace: Some(workspace),
     })
@@ -1270,8 +1360,7 @@ impl Inner {
             };
             entry.dependencies = checked.dependencies;
             entry.dependency_uris = checked.dependency_uris;
-            entry.owner_files = checked.owner_files;
-            entry.stamps = checked.stamps;
+            entry.owner_files = checked.report.owner_files.clone();
             entry.proven = checked.complete;
             entry.force = false;
             entry.revision = Some(checked.report.revision.clone());
@@ -1279,7 +1368,7 @@ impl Inner {
             entry.warnings = checked.report.warnings;
             entry.cause = checked.report.incomplete_cause.clone();
             entry.failure = None;
-            entry.cached_report = checked.complete.then(|| Arc::clone(&checked.report));
+            entry.cached_report = CachedReport::capture(Arc::clone(&checked.report));
         }
         self.reports.insert(root.clone(), checked.report);
         self.bound_workspace_cache();
@@ -1495,6 +1584,219 @@ async fn send_status(client: &Client, state: &Mutex<Inner>) {
 mod tests {
     use super::*;
 
+    // A closed-root batch must expose its current diagnostics to every
+    // reader even if the next check stalls. A newer result supersedes an
+    // earlier one before either is pushed to the client.
+    #[tokio::test]
+    async fn closed_reports_share_publication_until_a_reader_or_deadline() {
+        use tower_lsp::LanguageServer;
+        use tower_lsp::lsp_types::*;
+        for reader in ["document", "workspace", "fix", "timer", "cancel"] {
+            let (service, _socket) = super::super::new_service();
+            let server = service.inner();
+            let path = std::env::temp_dir().join(format!(
+                "dygnosis-routing-{}-{reader}.mod",
+                std::process::id()
+            ));
+            let root = Url::from_file_path(&path).unwrap();
+            let mut note = None;
+            for suffix in ["", "end;\n", "% still missing end\n"] {
+                std::fs::write(&path, format!("var y;\nmodel;\ny=0;\n{suffix}")).unwrap();
+                let mut checked = compute(&root, Workspace::new(), None).unwrap();
+                note = checked.report.routes.get(&root).and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.diagnostic.fix.is_some())
+                        .map(|row| row.lsp_diagnostic.clone())
+                });
+                let mut inner = server.lock_inner();
+                inner
+                    .workspace
+                    .adopt_root_analysis(root.as_str(), checked.workspace.take().unwrap());
+                inner.reports.insert(root.clone(), checked.report);
+                let sent = server.workspace_publications(&mut inner, &root, false);
+                assert!(
+                    sent.is_empty(),
+                    "published an intermediate result for {reader}"
+                );
+                assert!(!inner.published.contains_key(&root));
+            }
+            let note = note.expect("the missing end must still have a fix");
+            let document = TextDocumentIdentifier { uri: root.clone() };
+            match reader {
+                "document" => {
+                    let response = server
+                        .diagnostic(DocumentDiagnosticParams {
+                            text_document: document,
+                            identifier: None,
+                            previous_result_id: None,
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap();
+                    let response = serde_json::to_value(response).unwrap();
+                    assert!(response["items"].as_array().unwrap().contains(&json!(note)));
+                }
+                "workspace" => {
+                    let response = server
+                        .workspace_diagnostic(WorkspaceDiagnosticParams {
+                            identifier: None,
+                            previous_result_ids: vec![],
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap();
+                    let response = serde_json::to_value(response).unwrap();
+                    assert!(
+                        response["items"][0]["items"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(note))
+                    );
+                }
+                "fix" => {
+                    let actions = server
+                        .code_action(CodeActionParams {
+                            text_document: document,
+                            range: note.range,
+                            context: CodeActionContext {
+                                diagnostics: vec![note.clone()],
+                                only: Some(vec![CodeActionKind::QUICKFIX]),
+                                trigger_kind: Some(CodeActionTriggerKind::AUTOMATIC),
+                            },
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(actions.iter().any(|a| matches!(a,
+                        CodeActionOrCommand::CodeAction(action) if action.edit.is_some())));
+                }
+                "cancel" => {
+                    server.workspace_command("dynare/cancelWorkspace").await;
+                }
+                _ => {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while !server.lock_inner().published.contains_key(&root) {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    })
+                    .await
+                    .expect("no publication while next check is busy");
+                }
+            }
+            assert!(
+                server.lock_inner().published[&root]
+                    .visible()
+                    .any(|row| row == &note)
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    // A timer already waiting on output must not restore a superseded
+    // error or delay a waiting reader once another merge has cleared it.
+    #[tokio::test]
+    async fn immediate_clear_retires_a_waiting_closed_root_batch() {
+        let root = Url::parse("untitled:repair.mod").unwrap();
+        let check = |text: &str| {
+            let mut workspace = Workspace::new();
+            workspace.update_document(root.as_str(), text);
+            compute(&root, workspace, None).unwrap().report
+        };
+        let error = check("var y; model; y=unknown; end;");
+        let repaired = check("var y; model; y=1; end;");
+        let mut fresh = Inner::default();
+        fresh.reports.insert(root.clone(), Arc::clone(&repaired));
+        let expected = fresh.merge_diagnostics(Some(&root));
+        let has_unknown = |note: &Diagnostic| {
+            note.code == Some(tower_lsp::lsp_types::NumberOrString::String("E020".into()))
+        };
+        assert!(!fresh.published[&root].visible().any(has_unknown));
+        let (service, _socket) = super::super::new_service();
+        let server = service.inner();
+        for count in [1, 4, 11] {
+            let gate = server.output_gate.lock().await;
+            {
+                let mut inner = server.lock_inner();
+                inner.reports.insert(root.clone(), Arc::clone(&error));
+                let pushed = server.workspace_publications(&mut inner, &root, true);
+                assert!(
+                    pushed
+                        .iter()
+                        .any(|(_, _, rows)| rows.iter().any(has_unknown))
+                );
+                for _ in 0..count {
+                    assert!(
+                        server
+                            .workspace_publications(&mut inner, &root, false)
+                            .is_empty()
+                    );
+                }
+            }
+            let read = server.flush_workspace_publication();
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("reader did not wait for the closed reports"),
+                _ = tokio::task::yield_now() => {}
+            }
+            {
+                let mut inner = server.lock_inner();
+                inner.reports.insert(root.clone(), Arc::clone(&repaired));
+                let updates = server.workspace_publications(&mut inner, &root, true);
+                assert_eq!(updates, expected);
+            }
+            tokio::time::timeout(Duration::from_secs(1), read)
+                .await
+                .unwrap();
+            drop(gate);
+            let _after_timer = server.output_gate.lock().await;
+            assert_eq!(
+                server.pull_items(&root),
+                fresh.published[&root].diagnostics()
+            );
+        }
+    }
+
+    #[test]
+    fn polling_status_without_choices_never_opens_every_model_path() {
+        // Frequent status requests used to block editor work on one native
+        // path resolution per model even without a single configuration.
+        use crate::engine::analysis_configuration::AnalysisConfiguration;
+        use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+
+        let mut state = WorkspaceCheckState::default();
+        let mut workspace = Workspace::new();
+        for (index, name) in ["a.mod", "β #1.mod", "sub dir/z.mod"].iter().enumerate() {
+            let uri = Url::from_file_path(std::env::temp_dir().join("status").join(name)).unwrap();
+            state.roots.insert(uri.clone(), RootEntry::pending());
+            workspace.update_document(uri.as_str(), "var y; model; y=0; end;");
+            for label in [None, Some("Scenario"), Some("Renamed"), None] {
+                let choices = AnalysisConfiguration {
+                    name: label.map(str::to_owned),
+                    ..Default::default()
+                };
+                workspace
+                    .set_root_analysis_configuration(uri.as_str(), choices)
+                    .unwrap();
+                PATH_LOOKUPS.with(|count| count.set(0));
+                let status = state.status(true, &workspace);
+                if label.is_none() {
+                    assert_eq!(PATH_LOOKUPS.with(std::cell::Cell::get), 0);
+                }
+                let roots = status["roots"].as_array().unwrap();
+                assert_eq!(roots.len(), index + 1);
+                for root in roots {
+                    let expected = label.filter(|_| root["root_uri"] == uri.as_str());
+                    assert_eq!(root["analysis"]["name"].as_str(), expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn newer_discovery_request_keeps_the_previous_completed_walk_pending() {
         // Guards a watched-file event arriving during a walk: committing that
@@ -1506,6 +1808,50 @@ mod tests {
         };
         assert_eq!(state.status(true, &Workspace::new())["complete"], false);
         assert!(!state.finished());
+    }
+
+    // Recheck never consumes a previous report. Keeping every old report
+    // until its own replacement arrives holds a second archive in memory.
+    #[test]
+    fn forced_workspace_pass_releases_reports_that_cannot_be_reused() {
+        let folder = std::env::temp_dir().join("dygnosis-recheck-storage");
+        let mut inner = Inner::default();
+        inner
+            .settings
+            .set_folders(vec![tower_lsp::lsp_types::WorkspaceFolder {
+                uri: Url::from_directory_path(&folder).unwrap(),
+                name: "archive".into(),
+            }]);
+        let mut earlier = Vec::new();
+        for name in ["a.mod", "space #2.mod", "β.mod"] {
+            let root = Url::from_file_path(folder.join(name)).unwrap();
+            let mut workspace = Workspace::new();
+            workspace.update_document(root.as_str(), "var y; model; y=unknown; end;");
+            let check = compute(&root, workspace, None).unwrap();
+            assert!(check.complete);
+            earlier.push(Arc::downgrade(&check.report));
+            inner
+                .workspace_checks
+                .roots
+                .insert(root.clone(), RootEntry::pending());
+            inner.commit_document_check(&root, check);
+            let entry = inner.workspace_checks.roots.get_mut(&root).unwrap();
+            entry.queue(TYPING_PAUSE);
+            inner.reports.remove(&root);
+            assert!(
+                earlier.last().unwrap().upgrade().is_some(),
+                "lost ordinary reuse"
+            );
+        }
+        inner.workspace_reconfigure(true);
+        for entry in inner.workspace_checks.roots.values() {
+            assert!(entry.selected && entry.force && entry.due.is_some());
+            assert!(!entry.dependencies.is_empty(), "lost input watches");
+        }
+        assert!(
+            earlier.iter().all(|report| report.upgrade().is_none()),
+            "kept reports for forced checks"
+        );
     }
 
     #[test]
@@ -1596,7 +1942,10 @@ mod tests {
         assert!(inner.workspace_checks.roots[&unknown].due.is_some());
         assert!(inner.workspace_checks.roots[&unrelated].due.is_none());
         assert!(
-            inner.workspace_checks.owners(&changed).is_empty(),
+            inner
+                .workspace_checks
+                .owners_for_key(&normalize_uri(changed.as_str()))
+                .is_empty(),
             "search candidates do not imply include ownership"
         );
     }
@@ -1652,7 +2001,12 @@ mod tests {
             .workspace_checks
             .roots
             .insert(include.clone(), self_entry);
-        assert_eq!(inner.workspace_checks.owners(&include), vec![owner]);
+        assert_eq!(
+            inner
+                .workspace_checks
+                .owners_for_key(&normalize_uri(include.as_str())),
+            vec![owner]
+        );
     }
 
     #[test]
@@ -1730,7 +2084,7 @@ mod tests {
                 owner_files: HashSet::new(),
             }),
         );
-        inner.align_workspace_root(&alias);
+        inner.align_workspace_root(&alias, &normalize_uri(alias.as_str()));
         assert_eq!(inner.workspace_checks.roots.len(), 1);
         assert!(inner.workspace_checks.roots.contains_key(&alias));
         assert!(!inner.reports.contains_key(&root));
@@ -1742,6 +2096,79 @@ mod tests {
         inner.workspace_checks.roots.get_mut(&alias).unwrap().state = "checked";
         inner.workspace_changed(&alias, false);
         assert!(inner.workspace_checks.roots[&alias].due.is_some());
+    }
+
+    #[test]
+    fn editor_uses_one_fresh_identity_per_context_and_settings_lookup() {
+        use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+        // A common case is an open model without any owner. Neither a
+        // tracked root nor an unrelated open document needs resolving then.
+        for name in ["simple.mod", "two #.mod", "目录/λ %.mod"] {
+            let path = std::env::temp_dir()
+                .join("dygnosis editor paths")
+                .join(name);
+            let root = Url::from_file_path(path).unwrap();
+            let mut inner = Inner::default();
+            inner.tracked_roots.insert(root.clone(), "root".into());
+            for i in 0..8 {
+                let other = root.join(&format!("other{i}.mod")).unwrap();
+                inner.tracked_roots.insert(other, format!("other{i}"));
+            }
+            for _ in 0..2 {
+                PATH_LOOKUPS.set(0);
+                assert_eq!(inner.context_roots(&root), std::slice::from_ref(&root));
+                let context = PATH_LOOKUPS.get();
+                PATH_LOOKUPS.set(0);
+                let settings = inner.prepare_root(&root);
+                let settings_lookups = PATH_LOOKUPS.get();
+                assert!(settings.search_paths.is_empty());
+                assert_eq!((context, settings_lookups), (1, 1), "{root}");
+            }
+        }
+    }
+
+    #[test]
+    fn worker_checks_one_revision_and_revalidates_each_input_at_publication() {
+        use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+        use crate::engine::workspace::{INPUT_FILE_READS, INPUT_REVISION_CHECKS};
+        // The worker used to repeat acquisition inside the diagnostic pass.
+        // Its receipts cannot survive a later edit, including a helper edit.
+        for name in ["main.mod", "main #2.mod", "目录/λ %.mod"] {
+            let path = std::env::temp_dir().join("dygnosis check paths").join(name);
+            let root = Url::from_file_path(&path).unwrap();
+            let child = Url::from_file_path(path.with_file_name("piece.inc")).unwrap();
+            let mut workspace = Workspace::new();
+            workspace.update_document(
+                root.as_str(),
+                "var y;\nmodel;\n@#include \"piece.inc\"\nend;",
+            );
+            workspace.update_document(child.as_str(), "y=1;\n");
+            workspace.set_root_search_paths(root.as_str(), Vec::new());
+            INPUT_REVISION_CHECKS.set(0);
+            INPUT_FILE_READS.set(0);
+            PATH_LOOKUPS.set(0);
+            let checked = compute(&root, workspace, None).unwrap();
+            let reads = INPUT_FILE_READS.get();
+            let aliases = PATH_LOOKUPS.get();
+            assert!(checked.current && checked.complete);
+            assert_eq!(
+                INPUT_REVISION_CHECKS.get(),
+                1,
+                "{root}, {reads} reads and {aliases} path lookups"
+            );
+            assert_eq!(reads, 2 * checked.report.stamps.keys().count(), "{root}");
+            assert!(aliases <= 8, "{root} needed {aliases} independent lookups");
+            let mut workspace = checked.workspace.unwrap();
+            workspace.update_document(child.as_str(), "y=2;\n");
+            let updated = compute(
+                &root,
+                workspace,
+                CachedReport::capture(checked.report.clone()),
+            )
+            .unwrap();
+            assert!(updated.current && !updated.reused);
+            assert_ne!(updated.report.revision, checked.report.revision);
+        }
     }
 
     #[test]

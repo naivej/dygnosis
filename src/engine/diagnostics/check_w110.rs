@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::engine::diagnostics::{Diagnostic, RelatedDiagnostic, Severity};
 use crate::engine::language::intern::Name;
-use crate::engine::language::lexer::{TokenKind, tokenize};
+use crate::engine::language::lexer::TokenKind;
 use crate::engine::language::model::{
     Decl, EstimatedParamKind, Model, PeriodPoint, ShockBlock, ShockBlockKind, ShockKind,
 };
@@ -21,6 +21,9 @@ pub fn check_w110(model: &Model) -> Vec<Diagnostic> {
 }
 
 fn check_w060(model: &Model) -> Vec<Diagnostic> {
+    if model.stoch_simul_requests.is_empty() {
+        return Vec::new();
+    }
     let stochastic = stochastic_exo(model);
     if stochastic.is_empty() || model.source.contains("@#") || model.source.contains("@{") {
         return Vec::new();
@@ -28,21 +31,36 @@ fn check_w060(model: &Model) -> Vec<Diagnostic> {
     let exo: HashSet<Name> = stochastic.iter().map(|d| d.name).collect();
     let mut specified = HashSet::new();
     let mut next_block = 0;
+    // This check skips macro input, so command and estimate order agree
+    // with the written offsets. Consume each estimate and block just once.
+    let mut estimates = model.estimated_params.iter().peekable();
+    let mut estimated = HashSet::new();
+    let verbatim = model
+        .written_tokens()
+        .windows(2)
+        .find(|pair| {
+            pair[0].kind == TokenKind::Ident
+                && pair[0].text(&model.source).eq_ignore_ascii_case("verbatim")
+                && pair[1].kind == TokenKind::Semi
+        })
+        .map(|pair| pair[1].span.end);
     let mut out = Vec::new();
     for request in &model.stoch_simul_requests {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
-        let estimated: HashSet<Name> = model
-            .estimated_params
-            .iter()
-            .filter(|row| {
-                row.kind == EstimatedParamKind::Stderr
-                    && row.span.start < request.span.start
-                    && exo.contains(&row.name)
-            })
-            .map(|row| row.name)
-            .collect();
+        // Verbatim MATLAB may set M_.Sigma_e or a shock standard error.
+        if verbatim.is_some_and(|end| end <= request.span.start) {
+            break;
+        }
+        while let Some(row) = estimates.next_if(|row| row.span.start < request.span.start) {
+            if crate::engine::control::cancelled() {
+                return Default::default();
+            }
+            if row.kind == EstimatedParamKind::Stderr && exo.contains(&row.name) {
+                estimated.insert(row.name);
+            }
+        }
         while let Some(block) = model.shock_blocks.get(next_block) {
             if crate::engine::control::cancelled() {
                 return Default::default();
@@ -73,11 +91,6 @@ fn check_w060(model: &Model) -> Vec<Diagnostic> {
                     specified.insert(*name);
                 }
             }
-        }
-        let prior = &model.source[..request.span.start as usize];
-        if has_verbatim(prior) {
-            // Verbatim MATLAB may set M_.Sigma_e or a shock standard error.
-            continue;
         }
         if request.irf.is_some_and(|(value, _)| value == 0) {
             continue;
@@ -547,14 +560,6 @@ enum SeenKey {
     Skew(Vec<Name>),
 }
 
-fn has_verbatim(source: &str) -> bool {
-    tokenize(source).windows(2).any(|pair| {
-        pair[0].kind == TokenKind::Ident
-            && pair[0].text(source).eq_ignore_ascii_case("verbatim")
-            && pair[1].kind == TokenKind::Semi
-    })
-}
-
 /// Python 3 default `{value:g}` (precision 6).
 fn python_g(value: f64) -> String {
     if value.is_nan() {
@@ -610,5 +615,64 @@ fn trim_trailing_zeros(s: &mut String) {
     }
     if s.ends_with('.') {
         s.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::language::lexer::TOKENIZED_BYTES;
+    use crate::engine::language::parser::parse;
+
+    #[test]
+    fn irf_requests_observe_only_prior_shock_sizes_without_relexing_each_prefix() {
+        // Overwrite resets explicit sizes. It cannot hide earlier warnings or
+        // remove estimates. A commented verbatim marker cannot silence W060.
+        let steps = [
+            "shocks; var e; stderr 0; end;",
+            "shocks(overwrite); var u=1; end;",
+            "estimated_params; stderr e,0.1; end;",
+            "verbatim ; M_.Sigma_e(1,1) = 1; end;",
+            "% verbatim; skipped",
+            "stoch_simul(irf=0, irf_shocks=(e,u));",
+        ];
+        for seq in 0..steps.len().pow(3) {
+            let mut text = String::from("var y; varexo e u; model; y=e+u; end;\n");
+            let mut sizes = [false; 2];
+            let (mut estimated, mut external) = (false, false);
+            let mut next = seq;
+            let mut expected = Vec::new();
+            for _ in 0..3 {
+                let index = next % steps.len();
+                next /= steps.len();
+                text.push_str(steps[index]);
+                text.push_str("\nstoch_simul(irf_shocks=(");
+                match index {
+                    0 => sizes[0] = true,
+                    1 => sizes = [false, true],
+                    2 => estimated = true,
+                    3 => external = true,
+                    _ => {}
+                }
+                if !external && !sizes[0] && !estimated {
+                    expected.push(text.len() as u32);
+                }
+                if !external && !sizes[1] {
+                    expected.push(text.len() as u32 + 2);
+                }
+                text.push_str("e,u));\n");
+            }
+            let model = parse(&text);
+            TOKENIZED_BYTES.set(0);
+            let warnings = check_w060(&model);
+            let positions: Vec<_> = warnings.iter().map(|row| row.span.start).collect();
+            assert_eq!(positions, expected, "{text}");
+            assert!(
+                TOKENIZED_BYTES.get() <= text.len(),
+                "{} bytes lexed for {} bytes",
+                TOKENIZED_BYTES.get(),
+                text.len()
+            );
+        }
     }
 }

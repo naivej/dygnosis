@@ -17,7 +17,7 @@ use crate::engine::comparison::compare_navigation::{
 use crate::engine::comparison::semantic_diff::{
     CaptureBoundary, SourceFilePair, SourceIdentityProof,
 };
-use crate::engine::comparison::{CompareSource, compare_captured_models};
+use crate::engine::comparison::{CompareSource, ComparisonModel, compare_captured_models};
 use crate::engine::language::model::Model;
 use crate::engine::workspace::Workspace;
 
@@ -132,13 +132,63 @@ impl SnapshotFailure {
     }
 }
 
+/// One immutable tree for a sequence of source requests. Its validation
+/// applies only to these entries. Roots, configuration, and acquired bodies
+/// are checked separately on every round.
+pub(crate) struct GitTree {
+    entries: Arc<BTreeMap<String, ManifestEntry>>,
+    validation: std::sync::OnceLock<Option<usize>>,
+}
+
+impl GitTree {
+    pub(crate) fn take(input: &mut GitSnapshotInput) -> Self {
+        Self {
+            entries: Arc::new(std::mem::take(&mut input.manifest)),
+            validation: Default::default(),
+        }
+    }
+
+    pub(crate) fn entry(&self, key: &str) -> Option<&ManifestEntry> {
+        self.entries.get(key)
+    }
+
+    pub(crate) fn retained_bytes(&self) -> Option<usize> {
+        self.validation.get().copied().flatten()
+    }
+}
+
+fn validate_manifest(entries: &BTreeMap<String, ManifestEntry>) -> Option<usize> {
+    // Include space for partially occupied B-tree nodes and all string
+    // allocations. Bound the idle LSP slot even for unusually long keys.
+    let mut bytes = 4096usize;
+    for (key, entry) in entries {
+        if key.is_empty()
+            || tree_path("", key).as_deref() != Some(key)
+            || !matches!(
+                entry.mode.as_str(),
+                "100644" | "100755" | "120000" | "160000"
+            )
+            || !matches!(entry.object_id.len(), 40 | 64)
+            || !entry.object_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        bytes = bytes
+            .saturating_add(256)
+            .saturating_add(key.capacity())
+            .saturating_add(entry.mode.capacity())
+            .saturating_add(entry.object_id.capacity());
+    }
+    Some(bytes)
+}
+
 /// Historical lookup facts are separate from loaded texts. A regular manifest
 /// entry wins candidate selection even when its body has not been acquired.
 #[derive(Default)]
 pub(crate) struct SnapshotLookup {
     pub repository_path: String,
-    pub manifest: BTreeMap<String, ManifestEntry>,
-    pub facts: BTreeMap<String, SourceFact>,
+    pub manifest: Arc<BTreeMap<String, ManifestEntry>>,
+    pub failures: BTreeMap<String, SnapshotFailure>,
     pub requested: BTreeSet<String>,
     pub checked: BTreeSet<String>,
     pub checked_directories: BTreeSet<String>,
@@ -193,9 +243,10 @@ impl SnapshotLookup {
             }
             return true;
         }
-        if self.manifest.iter().any(|(path, entry)| {
-            matches!(entry.mode.as_str(), "120000" | "160000")
-                && key.starts_with(&format!("{path}/"))
+        if key.match_indices('/').any(|(end, _)| {
+            self.manifest
+                .get(&key[..end])
+                .is_some_and(|entry| matches!(entry.mode.as_str(), "120000" | "160000"))
         }) {
             self.refuse(key, "Historical include crosses a symlink or gitlink");
             return true;
@@ -217,25 +268,32 @@ impl SnapshotLookup {
         if self.failure.is_some() {
             return;
         }
-        match self.facts.get(key) {
-            Some(SourceFact::Failure { code, message }) => {
-                self.failure = Some(SnapshotFailure::new(code, message, Some(key.to_owned())));
-            }
-            Some(SourceFact::Text { .. }) => {}
-            None => {
-                self.requested.insert(key.to_owned());
-            }
+        // Workspace already returned any acquired text at this exact key.
+        if let Some(failure) = self.failures.remove(key) {
+            self.failure = Some(failure);
+        } else {
+            self.requested.insert(key.to_owned());
         }
     }
 
     pub fn directory_exists(&mut self, directory: &str) -> bool {
         self.checked_directories.insert(directory.to_owned());
+        self.has_directory(directory)
+    }
+
+    fn has_directory(&self, directory: &str) -> bool {
         let prefix = if directory.is_empty() {
             String::new()
         } else {
             format!("{directory}/")
         };
-        self.manifest.keys().any(|key| key.starts_with(&prefix))
+        // The tree is in Git spelling order. Only the first entry at or
+        // beyond the prefix can establish that this directory has a child.
+        use std::ops::Bound::{Included, Unbounded};
+        self.manifest
+            .range::<str, _>((Included(prefix.as_str()), Unbounded))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix))
     }
 }
 
@@ -361,15 +419,9 @@ impl CapturedSnapshot {
                 .into_iter()
                 .map(|file| {
                     let entry = lookup.manifest.get(&file);
-                    let directory = lookup.checked_directories.contains(&file)
-                        && lookup
-                            .manifest
-                            .keys()
-                            .any(|key| file.is_empty() || key.starts_with(&format!("{file}/")));
-                    let text = match lookup.facts.get(&file) {
-                        Some(SourceFact::Text { text }) => Some(text),
-                        _ => None,
-                    };
+                    let directory =
+                        lookup.checked_directories.contains(&file) && lookup.has_directory(&file);
+                    let text = self.workspace.source_for_normalized_key(&file);
                     let digest = text.map(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
                     crate::engine::workspace::InputGuard {
                         file,
@@ -448,6 +500,7 @@ pub(crate) fn capture_git_snapshot_controlled(
 ) -> SnapshotCapture {
     capture_git_snapshot_with_limit(
         input,
+        None,
         cancellation,
         crate::engine::macro_work::MacroWorkLimit::default(),
     )
@@ -455,6 +508,7 @@ pub(crate) fn capture_git_snapshot_controlled(
 
 pub(crate) fn capture_git_snapshot_with_limit(
     input: &GitSnapshotInput,
+    tree: Option<&GitTree>,
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     macro_work_limit: crate::engine::macro_work::MacroWorkLimit,
 ) -> SnapshotCapture {
@@ -483,7 +537,11 @@ pub(crate) fn capture_git_snapshot_with_limit(
     {
         return invalid("Git snapshot needs an input ID, repository identity, and full commit ID");
     }
-    if input.manifest.len() > MAX_SNAPSHOT_FILES
+    if tree.is_some() && !input.manifest.is_empty() {
+        return invalid("Provide either a full manifest or one retained tree");
+    }
+    let manifest = tree.map_or(&input.manifest, |tree| tree.entries.as_ref());
+    if manifest.len() > MAX_SNAPSHOT_FILES
         || input
             .sources
             .values()
@@ -508,22 +566,19 @@ pub(crate) fn capture_git_snapshot_with_limit(
             .is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("mod") || extension.eq_ignore_ascii_case("dyn")
             })
-        || !input.manifest.iter().all(|(key, entry)| {
-            !key.is_empty()
-                && tree_path("", key).as_deref() == Some(key.as_str())
-                && matches!(
-                    entry.mode.as_str(),
-                    "100644" | "100755" | "120000" | "160000"
-                )
-                && matches!(entry.object_id.len(), 40 | 64)
-                && entry.object_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        || match tree {
+            Some(tree) => tree
+                .validation
+                .get_or_init(|| validate_manifest(manifest))
+                .is_none(),
+            None => validate_manifest(manifest).is_none(),
+        }
     {
         return invalid(
             "Snapshot manifest and source keys must be exact repository-relative paths with valid Git modes and object IDs",
         );
     }
-    let Some(root_entry) = input.manifest.get(&input.root_file) else {
+    let Some(root_entry) = manifest.get(&input.root_file) else {
         return SnapshotCapture::Failure(SnapshotFailure::new(
             "ROOT_NOT_FOUND",
             "Model root is absent from the selected commit",
@@ -537,11 +592,7 @@ pub(crate) fn capture_git_snapshot_with_limit(
             Some(input.root_file.clone()),
         ));
     }
-    if !input
-        .sources
-        .keys()
-        .all(|key| input.manifest.contains_key(key))
-    {
+    if !input.sources.keys().all(|key| manifest.contains_key(key)) {
         return invalid("Snapshot source keys must belong to the manifest");
     }
     let mut needed = BTreeSet::new();
@@ -564,7 +615,7 @@ pub(crate) fn capture_git_snapshot_with_limit(
                     Some(file.clone()),
                 ));
             }
-            let Some(entry) = input.manifest.get(file) else {
+            let Some(entry) = manifest.get(file) else {
                 return SnapshotCapture::Failure(SnapshotFailure::new(
                     "ANALYSIS_TARGET_MISSING",
                     "The override source file is absent from the selected commit",
@@ -604,7 +655,14 @@ pub(crate) fn capture_git_snapshot_with_limit(
         }
         _ => {}
     }
-    let mut workspace = Workspace::snapshot_documents_with_limit(input, macro_work_limit);
+    let mut workspace = Workspace::snapshot_documents_with_limit(
+        input,
+        tree.map_or_else(
+            || Arc::new(manifest.clone()),
+            |tree| Arc::clone(&tree.entries),
+        ),
+        macro_work_limit,
+    );
     if let Some(flag) = &cancellation {
         workspace.set_cancellation(std::sync::Arc::clone(flag));
     }
@@ -649,7 +707,7 @@ pub(crate) fn capture_git_snapshot_with_limit(
     analysis.selection.configuration_id.hash(&mut hash);
     sources.hash(&mut hash);
     for key in sources.keys() {
-        input.manifest.get(key).hash(&mut hash);
+        manifest.get(key).hash(&mut hash);
     }
     let revision = format!("{:016x}", hash.finish());
     Arc::get_mut(&mut analysis)
@@ -951,25 +1009,37 @@ mod configured_capture_tests {
             }],
             ..Default::default()
         };
-        let before = captured(
-            Workspace::overlay_documents(&files),
-            "before",
-            Some(choices("false")),
-        );
-        let after = captured(
-            Workspace::overlay_documents(&files),
-            "after",
-            Some(choices("true")),
-        );
-        let mut live = Workspace::overlay_documents(&files);
-        validate_working_pair(&before, &after, Some(&live)).unwrap();
-        live.update_document("body.inc", "var y;model;y=2;end;\n");
-        assert_eq!(
-            validate_working_pair(&before, &after, Some(&live))
-                .unwrap_err()
-                .code,
-            "INPUT_CHANGED"
-        );
+        for left in ["true", "false"] {
+            for right in ["true", "false"] {
+                let before = captured(
+                    Workspace::overlay_documents(&files),
+                    "before",
+                    Some(choices(left)),
+                );
+                let after = captured(
+                    Workspace::overlay_documents(&files),
+                    "after",
+                    Some(choices(right)),
+                );
+                for file in ["body.inc", "root.mod", "unused.inc"] {
+                    let mut live = Workspace::overlay_documents(&files);
+                    validate_working_pair(&before, &after, Some(&live)).unwrap();
+                    live.update_document(file, "var y;model;y=2;end;\n");
+                    let used = file == "root.mod"
+                        || (file == "body.inc" && (left == "true" || right == "true"));
+                    let result = validate_working_pair(&before, &after, Some(&live));
+                    if used {
+                        assert_eq!(
+                            result.unwrap_err().code,
+                            "INPUT_CHANGED",
+                            "{left} {right} {file}"
+                        );
+                    } else {
+                        result.unwrap_or_else(|e| panic!("{left} {right} {file}: {}", e.code));
+                    }
+                }
+            }
+        }
         let mut a = captured(
             Workspace::overlay_documents(&BTreeMap::from([(
                 "root.mod".into(),
@@ -1161,8 +1231,8 @@ pub(crate) fn prepare_captured_comparison(
         return Err(failure.response("after"));
     }
     let mut diff = compare_captured_models(
-        &before.model,
-        &after.model,
+        ComparisonModel::new(&before.model, None),
+        ComparisonModel::new(&after.model, None),
         before
             .workspace
             .get_source(&before.root)

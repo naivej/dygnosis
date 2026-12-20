@@ -12,8 +12,8 @@ use crate::engine::language::span::Span;
 pub(crate) struct EmittedSource {
     pub text: String,
     pub origins: Vec<EmittedOrigin>,
-    /// Ordinary-lexer comment checkpoints, built once before raw recovery.
-    pub comment_checkpoints: Vec<usize>,
+    /// Only raw-region recovery needs to restart the ordinary lexer.
+    pub comment_checkpoints: std::sync::OnceLock<Box<[usize]>>,
 }
 
 #[derive(Debug)]
@@ -25,6 +25,18 @@ pub(crate) struct EmittedOrigin {
 }
 
 impl EmittedSource {
+    pub fn comment_checkpoints(&self) -> &[usize] {
+        self.comment_checkpoints.get_or_init(|| {
+            crate::engine::language::lexer::comment_checkpoints(&self.text).into_boxed_slice()
+        })
+    }
+
+    /// Each checkpoint needs two bytes (`*/`, `@{` or `@#`), and none
+    /// can overlap. Reserve for lazy initialization in a retained trace.
+    pub fn comment_index_bound(&self) -> usize {
+        (self.text.len() / 2).saturating_mul(size_of::<usize>())
+    }
+
     /// Macro context shared by every contributing byte of a parser token.
     /// Written spans can repeat, so recovery uses emitted spans here.
     pub fn common_frames(&self, span: Span) -> Vec<usize> {

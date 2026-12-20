@@ -1,11 +1,12 @@
 use super::*;
 
 pub(super) fn collect(
-    model: &Model,
+    checked: &CheckedModel<'_>,
     facts: &mut Vec<CapturedFact>,
     work: &mut RetainedExpressionWork,
     compare_model_macro_records: bool,
 ) {
+    let model = checked.model;
     let mut owned_type_results = BTreeSet::new();
     for (index, row) in model.epilogue.iter().filter(|row| !row.native).enumerate() {
         let name = model.name(row.name);
@@ -450,7 +451,7 @@ pub(super) fn collect(
     if compare_model_macro_records {
         macros(model, facts);
     }
-    markers(model, facts);
+    markers(checked, facts);
 }
 
 fn type_result(model: &Model, event: &SymbolTypeEvent) -> FieldValue {
@@ -546,7 +547,8 @@ fn macros(model: &Model, facts: &mut Vec<CapturedFact>) {
     facts.push(value);
 }
 
-fn markers(model: &Model, facts: &mut Vec<CapturedFact>) {
+fn markers(checked: &CheckedModel<'_>, facts: &mut Vec<CapturedFact>) {
+    let model = checked.model;
     let markers = [
         (SemanticFamily::Operations, "is_linear", model.is_linear),
         (
@@ -713,7 +715,7 @@ fn markers(model: &Model, facts: &mut Vec<CapturedFact>) {
                 .first()
                 .and_then(|option| parent_at_order(model, option.parse_order))
                 .and_then(|id| model.statements.get(id))
-                .is_some_and(|statement| occurrences::accepted_statement(model, statement))
+                .is_some_and(|statement| checked.accepts(statement))
     });
     for (family, name, present) in markers {
         // The occurrence's has_datafile field already owns this exact presence

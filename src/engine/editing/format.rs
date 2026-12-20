@@ -622,8 +622,7 @@ fn source_lines(
             tokenize(&inert),
             None,
             work_limit,
-        )
-        .0;
+        );
         &fallback
     } else {
         &model

@@ -12,38 +12,45 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::expression_values::{
     RetainedExpressionWork, expression, gap, parent_id, range_text, span_text,
 };
-use crate::engine::comparison::ModelDiff;
+use crate::engine::comparison::{ModelDiff, SymbolTable};
 use crate::engine::language::intern::Name;
 use crate::engine::language::model::*;
 use crate::engine::language::span::Span;
 
-use super::occurrences::{self, CapturedFact, FactField, TokenClaims};
+use super::occurrences::{self, CapturedFact, CheckedModel, FactField, TokenClaims};
 use super::*;
 
 pub(super) fn populate(
-    before: &Model,
-    after: &Model,
+    pairs: &occurrences::ParentPairs<'_>,
+    tables: &[SymbolTable<'_>; 2],
     diff: &mut ModelDiff,
     claims: &mut TokenClaims,
     compare_model_macro_records: bool,
 ) {
-    let owned = declarations::enrich_primary(before, after, diff, claims);
+    let (before, after) = (pairs.before.model, pairs.after.model);
+    let owned = declarations::enrich_primary(tables, diff, claims);
     claim_surgery_sources(before, Side::Before, claims);
     claim_surgery_sources(after, Side::After, claims);
-    let old = collect(
-        before,
+    let mut old = collect(
+        &pairs.before,
         &mut claims.expression_work,
-        &owned[0],
         compare_model_macro_records,
     );
-    let new = collect(
-        after,
+    let mut new = collect(
+        &pairs.after,
         &mut claims.expression_work,
-        &owned[1],
         compare_model_macro_records,
     );
+    if !declarations::unchanged(pairs, tables, &owned, [&old, &new]) {
+        for (index, facts) in [&mut old, &mut new].into_iter().enumerate() {
+            // Declarations precede the other fact families in the comparison.
+            let others = facts.len();
+            declarations::collect(&tables[index], facts, &owned[index]);
+            facts.rotate_left(others);
+        }
+    }
     coverage(&old, &new, diff);
-    occurrences::compare_facts(before, after, old, new, diff, claims);
+    occurrences::compare_facts(pairs, old, new, diff, claims);
     finalize_option_claims(before, Side::Before, claims);
     finalize_option_claims(after, Side::After, claims);
 }
@@ -120,17 +127,16 @@ fn finalize_option_claims(model: &Model, side: Side, claims: &mut TokenClaims) {
 }
 
 fn collect(
-    model: &Model,
+    checked: &CheckedModel<'_>,
     work: &mut RetainedExpressionWork,
-    owned_dimensions: &BTreeSet<usize>,
     compare_model_macro_records: bool,
 ) -> Vec<CapturedFact> {
     let mut facts = Vec::new();
-    declarations::collect(model, &mut facts, owned_dimensions);
-    data::collect(model, &mut facts, work);
+    let model = checked.model;
+    data::collect(checked, &mut facts, work);
     advanced::collect(model, &mut facts, work);
     moments::collect(model, &mut facts, work);
-    operations::collect(model, &mut facts, work, compare_model_macro_records);
+    operations::collect(checked, &mut facts, work, compare_model_macro_records);
     facts
 }
 
@@ -487,7 +493,16 @@ mod tests {
         let mut claims = TokenClaims::with_expression_budget(400);
         let mut diff = crate::engine::comparison::compare_models(&model, &model);
         diff.semantic.rows.clear();
-        populate(&model, &model, &mut diff, &mut claims, true);
+        populate(
+            &occurrences::ParentPairs::new(&model, &model),
+            &[
+                SymbolTable::collect(&model).0,
+                SymbolTable::collect(&model).0,
+            ],
+            &mut diff,
+            &mut claims,
+            true,
+        );
         assert!(diff.semantic.rows.is_empty(), "{}", diff.to_json());
         assert!(
             diff.coverage

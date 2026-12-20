@@ -550,6 +550,70 @@ fn with_epilogue_option_recorded_on_decomposition() {
     assert!(plain.with_epilogue_span.is_none());
 }
 
+// E296 follows earlier variable construction in Dynare's expression and
+// dynamic model trees, including terms eliminated from the finished result.
+#[test]
+fn change_type_reads_and_separate_scopes_agree_in_both_transports() {
+    use dygnosis::{JsonStage, find_preprocessor, run_preprocessor};
+    use std::time::Duration;
+    use tower_lsp::lsp_types::NumberOrString;
+
+    let pin = find_preprocessor(None);
+    for name in ["p", "p_long"] {
+        for (body, refused) in [
+            ("model; y=0*P; end;", true),
+            ("model; y=q; end; endval; y=P; end;", true),
+            (
+                "model; [name='d'] y=q; end; initval; y=P; end; model_remove('d');",
+                true,
+            ),
+            (
+                "model; [name='d'] y=q; end; endval; y=P; end; model_remove('d');",
+                true,
+            ),
+            ("trend_var(growth_factor=P) t;", true),
+            ("q=P;", true),
+            ("P=q;", false),
+            ("steady_state_model; y=P; end;", false),
+            ("epilogue; x=P; end;", false),
+            ("planner_objective P^2;", false),
+            ("helper=P;", false),
+        ] {
+            let text = format!(
+                "var y; parameters {name} q;\n{}\nchange_type(varexo) {name};",
+                body.replace('P', name)
+            );
+            let mcp = dygnosis::dynare_diagnose(&text, None, None);
+            let lsp = dygnosis::server::diagnostics_for("file:///change.mod", &text);
+            let a: Vec<_> = mcp.iter().filter(|row| row.code == "E296").collect();
+            let code = Some(NumberOrString::String("E296".into()));
+            let b: Vec<_> = lsp.iter().filter(|row| row.code == code).collect();
+            assert_eq!(a.len(), usize::from(refused), "{text}");
+            assert_eq!(b.len(), a.len(), "{text}");
+            let message = format!(
+                "You cannot modify the type of symbol {name} after having used it in an expression"
+            );
+            if refused {
+                assert!(a[0].message.contains(&message), "{text}: {}", a[0].message);
+                assert_eq!(a[0].message, b[0].message);
+                assert_eq!(b[0].range.start.line, 2);
+                assert_eq!(a[0].line, 3);
+                assert_eq!(a[0].column as u32, b[0].range.start.character + 1);
+            }
+            if let Some(pp) = &pin {
+                let official =
+                    run_preprocessor(&text, pp, None, Duration::from_secs(30), JsonStage::Parse);
+                assert_eq!(official.success, !refused, "{text}: {official:?}");
+                assert_eq!(
+                    official.raw_stdout.contains(&message),
+                    refused,
+                    "{text}: {official:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn change_type_statement_is_stored() {
     let model = parse("var y; parameters rho; rho = 0.9; change_type(varexo) y;");

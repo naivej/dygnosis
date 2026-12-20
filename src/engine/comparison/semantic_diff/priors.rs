@@ -10,7 +10,7 @@ use crate::engine::language::model::{
 };
 
 use super::occurrences::{
-    CapturedFact, FactField, TokenClaims, accepted_statement, compare_facts, parent_at_order,
+    CapturedFact, CheckedModel, FactField, TokenClaims, compare_facts, parent_at_order,
     statement_side, statement_text,
 };
 use super::*;
@@ -51,15 +51,14 @@ const SLOTS: [(&str, &str, ChangeFacet); 8] = [
 ];
 
 pub(crate) fn populate(
-    before: &Model,
-    after: &Model,
+    pairs: &occurrences::ParentPairs<'_>,
     diff: &mut ModelDiff,
     claims: &mut TokenClaims,
 ) {
-    let old = facts(before);
-    let new = facts(after);
+    let old = facts(&pairs.before);
+    let new = facts(&pairs.after);
     let start = diff.semantic.rows.len();
-    compare_facts(before, after, old, new, diff, claims);
+    compare_facts(pairs, old, new, diff, claims);
     for row in &mut diff.semantic.rows[start..] {
         for field in &mut row.fields {
             if let (Some(FieldValue::Number(a)), Some(FieldValue::Number(b))) =
@@ -155,7 +154,8 @@ fn field(name: &str, label: &str, value: FieldState, facet: ChangeFacet) -> Fact
     FactField::new(name, label, value, facet)
 }
 
-fn facts(model: &Model) -> Vec<CapturedFact> {
+fn facts(checked: &CheckedModel<'_>) -> Vec<CapturedFact> {
+    let model = checked.model;
     let mut out = Vec::new();
     if model.prior_function_span.is_some() || model.posterior_function_span.is_some() {
         let mut fact = CapturedFact::new(
@@ -186,7 +186,7 @@ fn facts(model: &Model) -> Vec<CapturedFact> {
         let Some(statement) = model.statements.get(block.statement_id) else {
             continue;
         };
-        if !accepted_statement(model, statement) {
+        if !checked.accepts(statement) {
             continue;
         }
         let operation = match block.kind {
@@ -260,7 +260,7 @@ fn facts(model: &Model) -> Vec<CapturedFact> {
         ),
     ] {
         for entry in entries {
-            if let Some(fact) = estimated_fact(model, entry, role) {
+            if let Some(fact) = estimated_fact(checked, entry, role) {
                 out.push(fact);
             }
         }
@@ -273,7 +273,7 @@ fn facts(model: &Model) -> Vec<CapturedFact> {
             continue;
         };
         let statement = &model.statements[id];
-        if !accepted_statement(model, statement) {
+        if !checked.accepts(statement) {
             continue;
         }
         let (kind, names, subsample) = head(model, &dotted.head);
@@ -462,10 +462,15 @@ fn facts(model: &Model) -> Vec<CapturedFact> {
     out
 }
 
-fn estimated_fact(model: &Model, entry: &EstimatedParam, role: &str) -> Option<CapturedFact> {
+fn estimated_fact(
+    checked: &CheckedModel<'_>,
+    entry: &EstimatedParam,
+    role: &str,
+) -> Option<CapturedFact> {
+    let model = checked.model;
     let retained = &entry.retained;
     let statement = model.statements.get(retained.statement_id)?;
-    if !accepted_statement(model, statement) {
+    if !checked.accepts(statement) {
         return None;
     }
     let kind = match entry.kind {

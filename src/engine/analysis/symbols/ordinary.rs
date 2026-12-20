@@ -1,5 +1,6 @@
 //! Accepted ordinary name slots and complete Rename decisions.
 use super::*;
+use crate::engine::language::model::SymbolKind;
 
 pub(super) fn ordinary(kind: &str) -> bool {
     matches!(kind, "var" | "varexo" | "varexo_det" | "parameters")
@@ -9,39 +10,79 @@ fn renameable(kind: &str) -> bool {
     ordinary(kind) || matches!(kind, "trend_var" | "log_trend_var")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenRole {
+    Excluded,
+    Candidate,
+    Declaration,
+}
+
+fn set_role(roles: &mut [TokenRole], range: &std::ops::Range<usize>, role: TokenRole) {
+    let end = range.end.min(roles.len());
+    if let Some(orders) = roles.get_mut(range.start..end) {
+        for chunk in orders.chunks_mut(4096) {
+            if crate::engine::control::cancelled() {
+                break;
+            }
+            chunk.fill(role);
+        }
+    }
+}
+
 /// Dynare statements own their execution tokens. Native blocks and tokens
 /// outside those statements have no Dynare symbol binding.
-pub(super) fn native_orders(model: &Model) -> HashSet<usize> {
-    let mut native: HashSet<_> = (0..model.expanded_tokens.len())
-        .take_while(|_| !crate::engine::control::cancelled())
-        .collect();
+pub(super) fn token_roles(model: &Model) -> Vec<TokenRole> {
+    let mut roles = vec![TokenRole::Excluded; model.expanded_tokens.len()];
     for statement in &model.statements {
         if crate::engine::control::cancelled() {
             break;
         }
         if !statement.native && statement.name != "verbatim" {
-            for order in statement.token_range.clone() {
-                if crate::engine::control::cancelled() {
-                    break;
-                }
-                native.remove(&order);
+            set_role(&mut roles, &statement.token_range, TokenRole::Candidate);
+        }
+    }
+    roles
+}
+
+/// Apply refusals, declarations and named slots to the same token roles.
+/// Exclusion always takes priority, even for overlapping recovery records.
+pub(super) fn site_roles(view: &SemanticModel) -> Vec<TokenRole> {
+    let model = &view.model;
+    let mut roles = token_roles(model);
+    for (index, range) in &model.type_event_occurrences {
+        if crate::engine::control::cancelled() {
+            return roles;
+        }
+        if !view.accepted_events.contains(index) {
+            set_role(&mut roles, range, TokenRole::Excluded);
+            continue;
+        }
+        let event = &model.symbol_type_events[*index];
+        if !event.changed
+            && let Some(role) = roles.get_mut(range.start)
+            && *role == TokenRole::Candidate
+        {
+            let token = &model.expanded_tokens[range.start];
+            if token.kind == TokenKind::Ident && token.text(&model.source) == model.name(event.name)
+            {
+                *role = TokenRole::Declaration;
             }
         }
     }
-    native
-}
-
-/// Preserve the execution proof when accepted sites share written macro spans.
-pub(super) fn excluded_nonordinary_orders(model: &Model) -> HashSet<usize> {
     let callbacks = crate::engine::analysis::named_callbacks::collect(model);
-    let mut excluded: HashSet<_> = model
-        .dotted_statements
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !callbacks.dotted.contains(index))
-        .flat_map(|(_, statement)| statement.active_tokens.clone())
-        .collect();
-    excluded.extend(model.named_slots.iter().map(|slot| slot.order));
+    for (index, statement) in model.dotted_statements.iter().enumerate() {
+        if !callbacks.dotted.contains(&index) {
+            set_role(&mut roles, &statement.active_tokens, TokenRole::Excluded);
+        }
+    }
+    for slot in &model.named_slots {
+        if let Some(role) = roles.get_mut(slot.order) {
+            *role = TokenRole::Excluded;
+        }
+    }
+    if model.semi_structural_commands.is_empty() {
+        return roles;
+    }
     let commands = crate::engine::diagnostics::check_d_pac::named_callbacks(model);
     for command in &model.semi_structural_commands {
         for option in &command.options {
@@ -58,56 +99,141 @@ pub(super) fn excluded_nonordinary_orders(model: &Model) -> HashSet<usize> {
                 || command.kind == crate::engine::language::model::SemiStructuralKind::PacModel
                     && option.name.eq_ignore_ascii_case("discount")
                     && command.callback_completed;
-            if !ordinary {
-                excluded.insert(option.callback_order.saturating_sub(1));
+            if !ordinary && let Some(role) = roles.get_mut(option.callback_order.saturating_sub(1))
+            {
+                *role = TokenRole::Excluded;
             }
         }
     }
-    excluded
+    roles
+}
+
+/// A token range from the parser is a hint until both the span and
+/// spelling match. Unordered expansions can have several spellings at
+/// one span, and repeating an accepted occurrence is significant.
+pub(super) enum SiteNames {
+    Ordered(Vec<Option<Name>>),
+    BySpan {
+        first: HashMap<Span, Name>,
+        alternatives: HashSet<(Name, Span)>,
+    },
+}
+
+fn expected_sites(model: &Model) -> usize {
+    model.model_expression_uses.len() + model.symbol_type_events.len() + model.write_targets.len()
+}
+
+impl SiteNames {
+    /// Count distinct ordered sites as their proofs arrive. The sparse
+    /// fallback may expand one written span into multiple executions.
+    pub(super) fn collect(view: &SemanticModel, roles: &[TokenRole]) -> (Self, usize) {
+        let model = &view.model;
+        let tokens = &model.expanded_tokens;
+        let expected = expected_sites(model);
+        // Keep a short-lived dense table only for models with frequent
+        // named sites. Sparse expressions and very large files stay sparse.
+        if view.unique_starts && tokens.len() <= expected.saturating_mul(8).clamp(64, 1 << 20) {
+            let mut names = vec![None; roles.len()];
+            let mut count = 0;
+            visit_ordered_sites(model, &mut |name, span, order| {
+                let order = order
+                    .filter(|&i| tokens.get(i).is_some_and(|t| t.span == span))
+                    .unwrap_or_else(|| tokens.partition_point(|t| t.span.start < span.start));
+                if order < roles.len()
+                    && roles[order] != TokenRole::Excluded
+                    && let Some(token) = tokens.get(order)
+                    && token.kind == TokenKind::Ident
+                    && token.span == span
+                    && token.text(&model.source) == model.name(name)
+                {
+                    count += usize::from(names[order].replace(name).is_none());
+                }
+            });
+            return (Self::Ordered(names), count);
+        }
+
+        let mut first = HashMap::with_capacity(expected.min(65536));
+        let mut alternatives = HashSet::new();
+        visit_binding_sites(model, &mut |name, span| {
+            #[cfg(test)]
+            HASHED_SITES.update(|n| n + 1);
+            if *first.entry(span).or_insert(name) != name {
+                alternatives.insert((name, span));
+            }
+        });
+        (
+            Self::BySpan {
+                first,
+                alternatives,
+            },
+            expected.min(roles.len()).min(65_536),
+        )
+    }
+
+    pub(super) fn name(&self, model: &Model, order: usize) -> Option<Name> {
+        match self {
+            Self::Ordered(names) => names[order],
+            Self::BySpan {
+                first,
+                alternatives,
+            } => {
+                let token = &model.expanded_tokens[order];
+                let name = *first.get(&token.span)?;
+                let spelling = token.text(&model.source);
+                if model.name(name) == spelling {
+                    return Some(name);
+                }
+                if alternatives.is_empty() {
+                    return None;
+                }
+                #[cfg(test)]
+                SITE_NAME_LOOKUPS.update(|n| n + 1);
+                let other = model.intern.lookup(spelling)?;
+                alternatives.contains(&(other, token.span)).then_some(other)
+            }
+        }
+    }
 }
 
 /// Parser-owned name slots. An equal spelling in a file/function/label slot
 /// is not evidence that the token refers to the selected ordinary symbol.
-pub(super) fn binding_sites(model: &Model, name: &str) -> HashSet<Span> {
-    let Some(name) = model.intern.lookup(name) else {
-        return HashSet::new();
-    };
-    binding_site_inventory(model)
-        .remove(&name)
-        .unwrap_or_default()
+pub(super) fn visit_binding_sites(model: &Model, add: &mut dyn FnMut(Name, Span)) {
+    visit_ordered_sites(model, &mut |name, span, _| add(name, span));
 }
 
-pub(super) fn binding_site_inventory(model: &Model) -> HashMap<Name, HashSet<Span>> {
+fn visit_ordered_sites(model: &Model, visit: &mut dyn FnMut(Name, Span, Option<usize>)) {
     use crate::engine::language::model::{
         DottedHead, PathTarget, SemiStructuralKind, SemiStructuralValue, ShockKind,
     };
-    let mut sites = HashMap::<Name, HashSet<Span>>::new();
-    let mut add = |symbol, span| {
-        sites.entry(symbol).or_default().insert(span);
-    };
-    for event in &model.symbol_type_events {
+    for (index, event) in model.symbol_type_events.iter().enumerate() {
         if crate::engine::control::cancelled() {
             break;
         }
-        add(event.name, event.span);
+        let order = model
+            .type_event_occurrences
+            .get(index)
+            .filter(|(event, _)| *event == index)
+            .map(|(_, range)| range.start);
+        visit(event.name, event.span, order);
     }
     for declaration in &model.predetermined {
         if crate::engine::control::cancelled() {
             break;
         }
-        add(declaration.name, declaration.span);
+        visit(declaration.name, declaration.span, None);
     }
     for write in &model.write_targets {
         if crate::engine::control::cancelled() {
             break;
         }
-        for token in &model.expanded_tokens[write.token_range.clone()] {
+        for order in write.token_range.clone() {
+            let token = &model.expanded_tokens[order];
             if crate::engine::control::cancelled() {
                 break;
             }
             if token.kind == TokenKind::Ident && token.text(&model.source) == model.name(write.name)
             {
-                add(write.name, token.span);
+                visit(write.name, token.span, Some(order));
             }
         }
     }
@@ -115,21 +241,22 @@ pub(super) fn binding_site_inventory(model: &Model) -> HashMap<Name, HashSet<Spa
         if crate::engine::control::cancelled() {
             break;
         }
-        add(usage.name, usage.span);
+        visit(usage.name, usage.span, Some(usage.parse_order));
     }
     for (symbol, span, _) in model
         .outside_expression_uses
         .iter()
         .chain(&model.steady_state_rhs_uses)
     {
-        add(*symbol, *span);
+        visit(*symbol, *span, None);
     }
     for row in &model.command_symbols {
         if crate::engine::control::cancelled() {
             break;
         }
-        add(row.name, row.span);
+        visit(row.name, row.span, Some(row.parse_order));
     }
+    let mut add = |name, span| visit(name, span, None);
     let model_callbacks = crate::engine::diagnostics::check_d_pac::named_callbacks(model);
     for command in &model.semi_structural_commands {
         if crate::engine::control::cancelled() {
@@ -355,25 +482,30 @@ pub(super) fn binding_site_inventory(model: &Model) -> HashMap<Name, HashSet<Spa
             }
         }
     }
-    let token_spans: HashMap<_, _> = model
-        .expanded_tokens
-        .iter()
-        .take_while(|_| !crate::engine::control::cancelled())
-        .map(|token| (token.span.start, token.span))
-        .collect();
-    for (symbol, start) in model
-        .homotopy_rows
-        .iter()
-        .map(|row| (row.name, row.span.start))
-        .chain(
-            model
-                .osr_params_bounds
-                .iter()
-                .map(|row| (row.name, row.span.start)),
-        )
-    {
-        if let Some(span) = token_spans.get(&start) {
-            add(symbol, *span);
+    // These names are the first token of the executed row. A written
+    // start can be shared by several macro executions, so use the
+    // parser's token range rather than rebuilding an offset index.
+    let homotopy = model
+        .fact_receipts
+        .get("homotopy_callback")
+        .into_iter()
+        .flatten()
+        .zip(&model.homotopy_rows)
+        .filter_map(|(receipt, row)| Some((row.name, receipt.claims.first()?.start)));
+    for (name, first) in homotopy.chain(
+        model
+            .osr_params_bounds
+            .iter()
+            .map(|row| (row.name, row.active_tokens.start)),
+    ) {
+        if crate::engine::control::cancelled() {
+            break;
+        }
+        if let Some(token) = model.expanded_tokens.get(first)
+            && token.kind == TokenKind::Ident
+            && token.text(&model.source) == model.name(name)
+        {
+            add(name, token.span);
         }
     }
     let callbacks = crate::engine::analysis::named_callbacks::collect(model);
@@ -434,7 +566,6 @@ pub(super) fn binding_site_inventory(model: &Model) -> HashMap<Name, HashSet<Spa
             }
         }
     }
-    sites
 }
 
 pub(super) struct Decision {
@@ -521,14 +652,25 @@ pub(super) fn decision(
     {
         return Err(COLLISION);
     }
-    if name != replacement && !binding_sites(model, replacement).is_empty() {
+    let selected = model.intern.lookup(name);
+    let replacement_name = model.intern.lookup(replacement);
+    let mut binding_sites = HashSet::new();
+    let mut capture = false;
+    visit_binding_sites(model, &mut |symbol, span| {
+        if Some(symbol) == selected {
+            binding_sites.insert(span);
+        } else if Some(symbol) == replacement_name {
+            capture = true;
+        }
+    });
+    check_cancelled()?;
+    if capture {
         return Err(BINDING_CAPTURE);
     }
     let mut targets = Vec::new();
     let mut target_set = HashSet::new();
     let mut mappings = HashMap::new();
-    let binding_sites = binding_sites(model, name);
-    let native = native_orders(model);
+    let roles = token_roles(model);
     let mut eligible = vec![false; model.expanded_tokens.len()];
     for statement in &model.statements {
         if crate::engine::control::cancelled() {
@@ -564,7 +706,7 @@ pub(super) fn decision(
         if token.kind != TokenKind::Ident || token.text(&model.source) != name {
             continue;
         }
-        if native.contains(&order) {
+        if roles[order] == TokenRole::Excluded {
             continue;
         }
         if !binding_sites.contains(&token.span)
@@ -631,7 +773,7 @@ pub(super) fn decision(
             && (token.kind != TokenKind::Ident
                 || token.text(&model.source) != name
                 || renamed_tokens[order].text(&model.source) != replacement
-                || native.contains(&order)
+                || roles[order] == TokenRole::Excluded
                 || !binding_sites.contains(&token.span))
         {
             return Err(BINDING);
@@ -639,7 +781,7 @@ pub(super) fn decision(
     }
     if name != replacement {
         check_cancelled()?;
-        let (renamed, _) = crate::engine::language::parser::parse_expanded_context_controlled(
+        let renamed = crate::engine::language::parser::parse_expanded_context_controlled(
             &model.source,
             renamed_tokens,
             None,
@@ -695,16 +837,22 @@ pub(super) fn declaration(
         .declaration(view, name)
 }
 
+#[derive(Debug)]
 struct Events {
     first: usize,
     last: usize,
-    accepted_kind: Option<crate::engine::language::model::SymbolKind>,
+    accepted: Option<usize>,
 }
 
 /// One snapshot's declaration lookup and accepted final kinds. Event order,
 /// rather than source position, distinguishes repeated macro executions.
+#[derive(Debug)]
 pub(super) struct DeclarationFacts {
     events: HashMap<Name, Events>,
+    // First accepted event fixes inventory order. Later accepted type
+    // changes update that entry without moving it.
+    pub(super) accepted: Vec<(Name, SymbolKind)>,
+    pub(super) has_external: bool,
     orders: Vec<Option<usize>>,
     tags: HashMap<String, (usize, usize)>,
     dimensions: HashMap<Name, Option<Name>>,
@@ -718,6 +866,8 @@ thread_local! {
 impl DeclarationFacts {
     pub(super) fn collect(view: &SemanticModel) -> Self {
         let mut events = HashMap::<Name, Events>::new();
+        let mut accepted = Vec::new();
+        let mut has_external = false;
         for (index, event) in view.model.symbol_type_events.iter().enumerate() {
             if crate::engine::control::cancelled() {
                 break;
@@ -727,11 +877,17 @@ impl DeclarationFacts {
             let facts = events.entry(event.name).or_insert(Events {
                 first: index,
                 last: index,
-                accepted_kind: None,
+                accepted: None,
             });
             facts.last = index;
             if view.accepted_events.contains(&index) {
-                facts.accepted_kind = Some(event.kind);
+                has_external |= event.kind == SymbolKind::ExternalFunction;
+                if let Some(slot) = facts.accepted {
+                    accepted[slot] = (event.name, event.kind);
+                } else {
+                    facts.accepted = Some(accepted.len());
+                    accepted.push((event.name, event.kind));
+                }
             }
         }
         let mut orders = vec![None; view.model.symbol_type_events.len()];
@@ -766,17 +922,20 @@ impl DeclarationFacts {
         }
         Self {
             events,
+            accepted,
+            has_external,
             orders,
             tags,
             dimensions,
         }
     }
 
-    pub(super) fn accepted_kind(
-        &self,
-        name: Name,
-    ) -> Option<crate::engine::language::model::SymbolKind> {
-        self.events.get(&name)?.accepted_kind
+    pub(super) fn accepted_index(&self, name: Name) -> Option<usize> {
+        self.events.get(&name)?.accepted
+    }
+
+    pub(super) fn accepted_kind(&self, name: Name) -> Option<SymbolKind> {
+        Some(self.accepted[self.accepted_index(name)?].1)
     }
 
     pub(super) fn dimension(&self, name: Name) -> Option<Name> {

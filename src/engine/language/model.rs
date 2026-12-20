@@ -555,6 +555,15 @@ impl SymbolKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SymbolContext(usize);
 
+/// Parse-time facts for a single constructor read. The parser records
+/// these together, in allocation order, before any later type changes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConstructorReceipt {
+    pub scope: crate::engine::language::constructor::DataTreeScope,
+    pub symbols: SymbolContext,
+    pub order: usize,
+}
+
 /// An identifier read by the MODEL_EXPRESSION grammar, with the symbol table
 /// at that read. Later declarations and repeated macro spans cannot change it.
 #[derive(Clone, Copy, Debug)]
@@ -595,6 +604,116 @@ pub struct SymbolTypeEvent {
     pub span: Span,
     pub kind: SymbolKind,
     pub changed: bool,
+}
+
+/// Original execution positions of parser tokens. Source spans cannot
+/// distinguish repeated executions of a macro body. Only joins, splits
+/// and removed tokens require a stored mapping.
+#[derive(Clone, Debug)]
+pub(crate) enum TokenOrigins {
+    Identity(usize),
+    Rewritten(Vec<Range<usize>>),
+}
+
+impl Default for TokenOrigins {
+    fn default() -> Self {
+        Self::Identity(0)
+    }
+}
+
+impl TokenOrigins {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Identity(n) => *n,
+            Self::Rewritten(ranges) => ranges.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Identity(n) => (index < *n).then(|| index..index + 1),
+            Self::Rewritten(ranges) => ranges.get(index).cloned(),
+        }
+    }
+
+    pub(super) fn range(&self, index: usize) -> Range<usize> {
+        self.get(index).expect("parser token has an origin")
+    }
+
+    pub(super) fn order(&self, index: usize) -> usize {
+        self.range(index).start
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        (0..self.len()).map(|i| self.range(i))
+    }
+
+    pub(crate) fn parser_index(&self, order: usize) -> Option<usize> {
+        match self {
+            Self::Identity(n) => (order < *n).then_some(order),
+            // Splitting a token can leave multiple overlapping ranges.
+            Self::Rewritten(ranges) => ranges.iter().position(|range| range.contains(&order)),
+        }
+    }
+
+    pub(super) fn splice(
+        &mut self,
+        range: Range<usize>,
+        origins: impl IntoIterator<Item = Range<usize>>,
+    ) {
+        if let Self::Identity(n) = *self {
+            *self = Self::Rewritten((0..n).map(|i| i..i + 1).collect());
+        }
+        if let Self::Rewritten(ranges) = self {
+            ranges.splice(range, origins);
+        }
+    }
+}
+
+/// The parser and immutable snapshots can rely on execution order. Owned
+/// parse results and clones allow in-place edits so they drop these facts.
+#[derive(Debug, Default)]
+pub(crate) struct ParseHistory {
+    /// Direct literals changed since the previous parse, in source order.
+    pub(crate) literal_edits: smallvec::SmallVec<[Span; 1]>,
+    /// One-based links. Zero marks the end of a name's event history.
+    latest: Vec<usize>,
+    previous: Vec<usize>,
+    /// A declaration followed an earlier type event of the same name.
+    repeated_declaration: bool,
+    /// First executed dimensioned declaration. Absent on editable models.
+    pub(crate) dimensions: Option<HashMap<Name, SymbolContext>>,
+    /// Statement ID to execution step, including opaque native barriers.
+    statement_steps: Vec<usize>,
+    /// Names surviving construction in a complete, immutable aggregate model.
+    pub(crate) model_names: Option<HashSet<Name>>,
+    /// These ranges belong to the final executed token stream. Editable
+    /// models and copies must inspect their current tokens.
+    pub(crate) assignment_context: Option<crate::engine::language::command_skip::AssignmentContext>,
+    /// Indices in model_expression_uses whose symbol was local at the
+    /// moment of the read. Clones rebuild from their current event history.
+    pub(crate) local_reads: Option<Vec<usize>>,
+    /// Names read by a complete, clean equation visibility check. Unlike
+    /// model_names this includes written terms eliminated by construction.
+    pub(crate) checked_reads: std::sync::OnceLock<Box<[bool]>>,
+    /// Clean equation checks do not depend on the value of a direct
+    /// calibration. A new parse or an editable clone starts unverified.
+    pub(crate) unique_equations: std::sync::OnceLock<()>,
+    pub(crate) checked_operators: std::sync::OnceLock<()>,
+    pub(crate) checked_parameter_timing: std::sync::OnceLock<()>,
+    /// Written run boundaries for a plain document. Independent of the
+    /// value of a literal, but not of the spelling of command words.
+    pub(crate) run_commands: std::sync::OnceLock<std::sync::Arc<[Span]>>,
+    /// Accepted declaration and reference positions with no file or
+    /// revision identity. The semantic view decides eligibility.
+    pub(crate) ordinary:
+        std::sync::OnceLock<std::sync::Arc<crate::engine::analysis::symbols::OrdinaryFacts>>,
+}
+
+impl Clone for ParseHistory {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// Which way a `model_remove` moved an endogenous out of the model.
@@ -845,7 +964,7 @@ pub struct ShockGroup {
     pub symbol_type_context: SymbolContext,
     /// The row's label, quotes stripped (`'g1'` and `g1` are the same label).
     pub label: String,
-    /// The label token's span (inside the quotes for a quoted label).
+    /// The label token's span, including quotes for a quoted label.
     pub label_span: Span,
     pub members: Vec<(Name, Span)>,
     pub span: Span,
@@ -1251,6 +1370,20 @@ pub struct AssignmentSyntax {
 
 #[derive(Clone, Debug, Default)]
 pub struct Model {
+    pub(crate) history: ParseHistory,
+    pub(crate) direct_declarations: crate::engine::analysis::SnapshotCache<bool>,
+    pub(crate) callbacks:
+        crate::engine::analysis::SnapshotCache<crate::engine::analysis::named_callbacks::Accepted>,
+    pub(crate) parse_diagnostics:
+        crate::engine::analysis::SnapshotCache<Vec<crate::engine::diagnostics::Diagnostic>>,
+    /// Analysis positions only, before file checks and projection into a
+    /// particular revision. Enabled on plain overlays by the document owner.
+    pub(crate) local_diagnostics:
+        crate::engine::analysis::SnapshotCache<Vec<crate::engine::diagnostics::Diagnostic>>,
+    pub(crate) timing_analysis:
+        crate::engine::analysis::SnapshotCache<crate::engine::analysis::timing::TimingAnalysis>,
+    pub(crate) companion_sites:
+        crate::engine::analysis::SnapshotCache<crate::engine::workspace::companion::CompanionSites>,
     pub(crate) invocation_analysis:
         Option<crate::engine::analysis::equation_selection::InvocationAnalysis>,
     pub(crate) analysis_context:
@@ -1286,7 +1419,7 @@ pub struct Model {
     /// Constructed VAR/trend-component LHS facts for named equations.
     pub(crate) var_lhs: HashMap<ExprId, crate::engine::language::constructor::VarLhs>,
     /// Exact Parse constant spelling, including macro-produced numeric tokens.
-    pub(crate) numeric_literal_texts: HashMap<ExprId, String>,
+    pub(crate) numeric_literal_texts: HashMap<ExprId, std::sync::Arc<str>>,
     pub opaque_tokens: HashMap<usize, Vec<crate::engine::language::lexer::Token>>,
     pub written_declarations: Vec<WrittenDeclaration>,
     pub written_equations: Vec<WrittenEquation>,
@@ -1302,6 +1435,9 @@ pub struct Model {
     pub parameters: Vec<Decl>,
     pub predetermined: Vec<Decl>,
     pub param_assignments: Vec<Assignment>,
+    /// An edit in this prefix can change a later folded value or the
+    /// constructor order of a general expression.
+    pub(crate) parameter_input_count: usize,
     /// Parse-time execution-barrier epoch for each recorded parameter assignment.
     pub(crate) parameter_assignment_epochs: Vec<usize>,
     pub(crate) comparison_barrier_epoch: usize,
@@ -1346,11 +1482,7 @@ pub struct Model {
     /// Ordinary expression uses in effective Parse order, excluding native text.
     pub outside_expression_uses: Vec<(Name, Span, SymbolContext)>,
     pub(crate) outside_expression_callbacks: Vec<OutsideExpressionCallback>,
-    /// The private official DataTree used by each completed expression allocation.
-    pub(crate) constructor_scopes:
-        HashMap<ExprId, crate::engine::language::constructor::DataTreeScope>,
-    pub(crate) constructor_contexts: HashMap<ExprId, SymbolContext>,
-    pub(crate) constructor_orders: HashMap<ExprId, usize>,
+    pub(crate) constructor_receipts: crate::engine::language::expr::ExprTable<ConstructorReceipt>,
     pub(crate) steady_state_actions: Vec<SteadyStateAction>,
     /// Facts collected from completed shock-path constructor roots. Written
     /// references remain separate for comparison and source ownership.
@@ -1452,7 +1584,7 @@ pub struct Model {
     pub(crate) parse_issue_orders: Vec<(Span, usize)>,
     /// Exact refusing executions; unlike spans these distinguish macro copies.
     pub(crate) parse_issue_callbacks: Vec<(ParseIssue, usize)>,
-    pub(crate) expanded_token_origins: Vec<Range<usize>>,
+    pub(crate) expanded_token_origins: TokenOrigins,
     /// All core parser passes finished without cancellation. A recovered
     /// model can otherwise contain partial facts without a macro stop reason.
     pub(crate) parse_completed: bool,
@@ -2461,6 +2593,7 @@ pub enum ShocksSemiFamily {
 
 /// Final event facts for one immutable analysis. Callers share this index within
 /// their existing pass; mutable public Model fields do not retain stale caches.
+#[derive(Debug)]
 pub(crate) struct FinalSymbolTypes {
     kinds: HashMap<Name, SymbolKind>,
     changed: HashSet<Name>,
@@ -2468,7 +2601,263 @@ pub(crate) struct FinalSymbolTypes {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static PARAMETER_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FINAL_TYPE_EVENT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIMENSION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HISTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod symbol_history_tests {
+    use super::*;
+    use crate::engine::language::parser::parse_with_lines;
+
+    #[test]
+    fn each_expression_read_resolves_its_current_symbol_once() {
+        // The callback, role check and constructor see the same symbol
+        // event. Repeating a term should add only one history read.
+        for (before, after) in [
+            ("model; y=", "; end;"),
+            ("steady_state_model; y=", "; end;"),
+            ("p=", "; model; y=p; end;"),
+        ] {
+            let read = |n| {
+                let terms = std::iter::repeat_n("q", n).collect::<Vec<_>>().join("+");
+                let text = format!("var y; parameters p q; q=1; {before}{terms}{after}");
+                HISTORY_VISITS.set(0);
+                let model = parse_with_lines(&text, &[]);
+                let visits = HISTORY_VISITS.get();
+                assert!(model.parse_issues.is_empty(), "{text}");
+                let q = model.intern.lookup("q").unwrap();
+                let model_reads = model
+                    .model_expression_uses
+                    .iter()
+                    .filter(|r| r.name == q)
+                    .count();
+                let other_reads = model
+                    .outside_expression_uses
+                    .iter()
+                    .filter(|r| r.0 == q)
+                    .count();
+                assert_eq!(model_reads + other_reads, n, "{before}");
+                visits
+            };
+            let initial = read(1);
+            for n in [7, 61, 135] {
+                let visits = read(n);
+                assert!(
+                    visits < initial + n,
+                    "{before} had {visits} visits for {n} terms, from {initial} for one"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dimension_checks_avoid_scanning_unrelated_declarations_at_each_read() {
+        // Calibration and steady-state reads used to search the whole
+        // declaration list per name. Only a prior change can clear the
+        // dimension at the captured event, even at a repeated macro span.
+        for width in [1, 17, 311] {
+            let names = (0..width)
+                .map(|i| format!("p{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for dimension in ["", "(heterogeneity=hh)"] {
+                let source = format!(
+                    "heterogeneity_dimension hh; var y; parameters{dimension} {names}; model; y=p0; end;"
+                );
+                let model = parse_with_lines(&source, &[]);
+                assert_eq!(model.parameters.len(), width);
+                DIMENSION_VISITS.set(0);
+                for decl in &model.parameters {
+                    assert_eq!(
+                        model.heterogeneous_in_context(decl.name, decl.symbol_type_context),
+                        !dimension.is_empty()
+                    );
+                    assert!(!model.heterogeneous_in_context(decl.name, SymbolContext(0)));
+                }
+                assert!(
+                    DIMENSION_VISITS.get() <= width,
+                    "{} declaration visits for {width} parameters",
+                    DIMENSION_VISITS.get()
+                );
+
+                let mut copy = model.clone();
+                let first = &mut copy.parameters[0];
+                let name = first.name;
+                first.heterogeneity = if dimension.is_empty() {
+                    Some((name, first.span))
+                } else {
+                    None
+                };
+                assert_eq!(
+                    copy.heterogeneous_in_context(name, copy.symbol_context()),
+                    dimension.is_empty()
+                );
+            }
+        }
+        for tail in [
+            "",
+            "change_type(parameters) x;",
+            "change_type(varexo_det) x; change_type(var) x;",
+            "model; [endogenous='x'] x=0; end;",
+            "var x; var(heterogeneity=hh) x;",
+            "model; [name='x'] x=0; end; model_remove('x');",
+        ] {
+            let source = format!(
+                "heterogeneity_dimension hh;\n@#for i in 1:3\nvar(heterogeneity=hh) v@{{i}};\n@#endfor\nvar(heterogeneity=hh) x; {tail}"
+            );
+            let model = parse_with_lines(&source, &[]);
+            let fallback = model.clone();
+            for event in &model.symbol_type_events {
+                for end in 0..=model.symbol_type_events.len() {
+                    assert_eq!(
+                        model.heterogeneous_in_context(event.name, SymbolContext(end)),
+                        fallback.heterogeneous_in_context(event.name, SymbolContext(end)),
+                        "{source} at {end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_declarations_are_proved_once_and_mutable_copies_reselect() {
+        // Repeated type filtering used to visit every symbol for every
+        // diagnostic. A moved or duplicate name must keep the first preferred
+        // declaration, even if a snapshot has already served a different view.
+        for count in [1, 16, 128] {
+            for suffix in [
+                "",
+                "varexo_det news;",
+                "change_type(var) p1;",
+                "parameters p1;",
+                "change_type(parameters) y;",
+            ] {
+                let source = format!(
+                    "var y; varexo e eps;\n@#for i in 1:{count}\nparameters p@{{i}};\n@#endfor\n{suffix}"
+                );
+                let parsed = parse_with_lines(&source, &[]);
+                let mut editable = parsed.clone();
+                let snapshot = crate::engine::analysis::snapshot(parsed);
+                let declarations = |model: &Model| {
+                    [
+                        &["var"][..],
+                        &["parameters"],
+                        &["varexo", "varexo_det"],
+                        &["var", "parameters", "varexo"],
+                    ]
+                    .map(|kinds| {
+                        model
+                            .final_decls(kinds)
+                            .into_iter()
+                            .map(|d| (d.name, d.parse_order))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                let expected = declarations(&editable);
+                HISTORY_VISITS.set(0);
+                for _ in 0..3 {
+                    assert_eq!(declarations(&snapshot), expected, "{source}");
+                }
+                if suffix.is_empty() {
+                    assert!(
+                        HISTORY_VISITS.get() <= count + 3,
+                        "{} type visits for {count} parameters",
+                        HISTORY_VISITS.get()
+                    );
+                }
+                editable.parameters.clear();
+                let mut copy = snapshot.as_ref().clone();
+                copy.parameters.clear();
+                assert_eq!(declarations(&copy), declarations(&editable));
+                assert_eq!(declarations(&snapshot), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn immutable_final_views_reuse_history_and_match_the_editable_fallback() {
+        // Rescanning every type event per view used to repeat the same work
+        // across diagnostics, inventory and completion on a single snapshot.
+        for count in [2, 32, 256] {
+            let text = format!(
+                "var y;\n@#for i in 1:{count}\nparameters p@{{i}};\n@#if i>1\nchange_type(varexo) p@{{i}};\n@#endif\n@#endfor\nmodel; y=p1; end;"
+            );
+            let indexed = parse_with_lines(&text, &[]);
+            let editable = indexed.clone();
+            let names = |model: &Model, kinds: &[&str]| {
+                model
+                    .final_decls(kinds)
+                    .into_iter()
+                    .map(|d| (d.name, d.parse_order))
+                    .collect::<Vec<_>>()
+            };
+            for kinds in [
+                &["var"][..],
+                &["parameters"],
+                &["varexo", "varexo_det"],
+                &["var", "parameters", "varexo"],
+            ] {
+                let expected = names(&editable, kinds);
+                FINAL_TYPE_EVENT_VISITS.set(0);
+                assert_eq!(names(&indexed, kinds), expected);
+                assert_eq!(FINAL_TYPE_EVENT_VISITS.get(), 0, "{kinds:?} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_skip_other_names_and_keep_event_order_separate_from_source_order() {
+        for n in [2, 17, 64] {
+            let mut text = String::from("var x;\n");
+            for i in 0..n {
+                text.push_str(&format!("parameters p{i};\n"));
+            }
+            text.push_str(
+                "@#for i in 1:2\nchange_type(parameters) x;\nchange_type(var) x;\n@#endfor\n",
+            );
+            let model = parse_with_lines(&text, &[]);
+            let events = &model.symbol_type_events;
+            let x = model.intern.lookup("x").unwrap();
+            assert_eq!(events.iter().filter(|e| e.name == x).count(), 5);
+            HISTORY_VISITS.set(0);
+            for decl in &model.parameters {
+                assert_eq!(model.final_symbol_kind(decl.name), Some("parameters"));
+            }
+            assert!(
+                HISTORY_VISITS.get() <= n,
+                "{} visits for {n} names",
+                HISTORY_VISITS.get()
+            );
+            for e in events {
+                for end in 0..=events.len() {
+                    let expected = events[..end].iter().rev().find(|v| v.name == e.name);
+                    assert_eq!(
+                        model.symbol_kind_in_context(e.name, SymbolContext(end)),
+                        expected.map(|v| v.kind.as_str())
+                    );
+                }
+                for byte in events.iter().flat_map(|v| [v.span.start, v.span.end]) {
+                    let expected = events
+                        .iter()
+                        .rev()
+                        .find(|v| v.name == e.name && v.span.start < byte);
+                    assert_eq!(
+                        model.symbol_kind_before(e.name, byte),
+                        expected.map(|v| v.kind.as_str())
+                    );
+                }
+            }
+            for mut owned in [model.clone(), crate::parse(&text)] {
+                let p = owned.intern.lookup("p0").unwrap();
+                owned.symbol_type_events.last_mut().unwrap().name = p;
+                assert_eq!(owned.final_symbol_kind(p), Some("var"));
+                assert_eq!(owned.final_symbol_kind(x), Some("parameters"));
+            }
+        }
+    }
 }
 
 impl FinalSymbolTypes {
@@ -2502,19 +2891,22 @@ impl FinalSymbolTypes {
     }
 
     pub(crate) fn declarations<'a>(&self, model: &'a Model, kinds: &[&str]) -> Vec<&'a Decl> {
-        let lists = [
-            (&model.endogenous, "var"),
-            (&model.exogenous, "varexo"),
-            (&model.deterministic_exogenous, "varexo_det"),
-            (&model.parameters, "parameters"),
-        ];
-        let (written, other): (Vec<_>, Vec<_>) = lists
-            .into_iter()
-            .partition(|(_, kind)| kinds.contains(kind));
+        Self::select(model, kinds, |name| self.kind(name))
+    }
+
+    fn select<'a>(
+        model: &'a Model,
+        kinds: &[&str],
+        kind_of: impl Fn(Name) -> Option<&'static str>,
+    ) -> Vec<&'a Decl> {
+        let lists = model.declaration_lists();
         let mut seen = HashSet::new();
-        written
+        // Prefer a declaration written with the requested kind even when
+        // change_type later moved another declaration to the same kind.
+        lists
             .into_iter()
-            .chain(other)
+            .filter(|(_, kind)| kinds.contains(kind))
+            .chain(lists.into_iter().filter(|(_, kind)| !kinds.contains(kind)))
             .flat_map(|(list, kind)| list.iter().map(move |decl| (decl, kind)))
             .chain(
                 model
@@ -2523,16 +2915,7 @@ impl FinalSymbolTypes {
                     .map(|decl| (decl, "trend_var")),
             )
             .take_while(|_| !crate::engine::control::cancelled())
-            .filter(|(decl, written)| {
-                kinds.contains(
-                    &self
-                        .kinds
-                        .get(&decl.name)
-                        .copied()
-                        .map(SymbolKind::as_str)
-                        .unwrap_or(written),
-                )
-            })
+            .filter(|(decl, written)| kinds.contains(&kind_of(decl.name).unwrap_or(written)))
             .map(|(decl, _)| decl)
             .filter(|decl| seen.insert(decl.name))
             .collect()
@@ -2540,6 +2923,163 @@ impl FinalSymbolTypes {
 }
 
 impl Model {
+    /// The written lexer includes inactive text and excludes generated
+    /// tokens. The immutable source owner checks the actual bytes, even
+    /// after a caller replaces the public model's source.
+    pub(crate) fn written_tokens(&self) -> std::sync::Arc<Vec<super::lexer::Token>> {
+        match &self.macro_source {
+            Some(source) => source.raw_tokens(&self.source),
+            None => std::sync::Arc::new(super::lexer::tokenize(&self.source)),
+        }
+    }
+
+    /// Only immutable source bytes determine line and column positions.
+    /// A public model can be edited, even without changing the byte count.
+    pub(crate) fn line_index(&self) -> std::sync::Arc<super::span::LineIndex> {
+        match &self.macro_source {
+            Some(raw) if *raw.normalized == self.source => raw.line_index(),
+            _ => std::sync::Arc::new(super::span::LineIndex::new(&self.source)),
+        }
+    }
+
+    fn has_indexed_history(&self) -> bool {
+        self.history.previous.len() == self.symbol_type_events.len()
+    }
+
+    /// The duplicate checker still handles re-declarations in execution
+    /// order. A public copy has no index and can have different events.
+    pub(crate) fn declarations_are_unique(&self) -> bool {
+        self.has_indexed_history() && !self.history.repeated_declaration
+    }
+
+    /// A second immutable parse with identical token positions can keep
+    /// the indices that the public editable Clone intentionally drops.
+    #[cfg(feature = "mcp-reuse")]
+    pub(crate) fn fork_for_literal(&self) -> Self {
+        let h = &self.history;
+        Self {
+            history: ParseHistory {
+                literal_edits: Default::default(),
+                latest: h.latest.clone(),
+                previous: h.previous.clone(),
+                repeated_declaration: h.repeated_declaration,
+                dimensions: h.dimensions.clone(),
+                statement_steps: h.statement_steps.clone(),
+                model_names: h.model_names.clone(),
+                assignment_context: h.assignment_context.clone(),
+                local_reads: h.local_reads.clone(),
+                checked_reads: h.checked_reads.clone(),
+                unique_equations: h.unique_equations.clone(),
+                checked_operators: h.checked_operators.clone(),
+                checked_parameter_timing: h.checked_parameter_timing.clone(),
+                run_commands: h.run_commands.clone(),
+                ordinary: h.ordinary.clone(),
+            },
+            direct_declarations: self.direct_declarations.completed().unwrap_or_default(),
+            timing_analysis: self.timing_analysis.completed().unwrap_or_default(),
+            companion_sites: self.companion_sites.completed().unwrap_or_default(),
+            parse_diagnostics: self.parse_diagnostics.completed().unwrap_or_default(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn into_editable(mut self) -> Self {
+        self.history = ParseHistory::default();
+        self
+    }
+
+    pub(crate) fn push_statement(&mut self, statement: Statement) {
+        let id = statement.id;
+        // Retain the index only while every parent is unique in expanded
+        // token coordinates. Repeated written spans are normal in macro loops.
+        if id == self.statements.len()
+            && self.history.statement_steps.len() == id
+            && self
+                .statements
+                .last()
+                .is_none_or(|s| s.token_range.end <= statement.token_range.start)
+        {
+            self.history
+                .statement_steps
+                .push(self.execution_steps.len());
+        }
+        self.statements.push(statement);
+        self.execution_steps.push(ExecutionStep::Statement(id));
+    }
+
+    pub(crate) fn ordered_statement_steps(&self) -> Option<&[usize]> {
+        let steps = &self.history.statement_steps;
+        (steps.len() == self.statements.len()).then_some(steps)
+    }
+
+    /// Narrow a search for the statement containing an expanded token.
+    /// Editable or overlapping statements still need the caller's full
+    /// containment and ambiguity checks.
+    pub(crate) fn statement_candidates_at(&self, order: usize) -> &[Statement] {
+        if self.ordered_statement_steps().is_none() {
+            return &self.statements;
+        }
+        let index = self
+            .statements
+            .partition_point(|s| s.token_range.end <= order);
+        match self.statements.get(index) {
+            Some(statement) if statement.token_range.start <= order => {
+                std::slice::from_ref(statement)
+            }
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn push_symbol_event(&mut self, event: SymbolTypeEvent) {
+        let history = &mut self.history;
+        let count = self.symbol_type_events.len();
+        if history.previous.len() == count {
+            let slot = event.name.index();
+            if slot >= history.latest.len() {
+                history.latest.resize(slot + 1, 0);
+            }
+            let prior = history.latest[slot];
+            history.repeated_declaration |= prior != 0 && !event.changed;
+            history.previous.push(prior);
+            history.latest[slot] = count + 1;
+        }
+        self.symbol_type_events.push(event);
+    }
+
+    /// Newest first, retaining event numbers even when source spans repeat.
+    pub(crate) fn symbol_events_rev(
+        &self,
+        name: Name,
+    ) -> impl Iterator<Item = (usize, &SymbolTypeEvent)> {
+        let events = &self.symbol_type_events;
+        let history = &self.history;
+        let indexed = self.has_indexed_history();
+        let mut next = if indexed {
+            history
+                .latest
+                .get(name.index())
+                .copied()
+                .unwrap_or_default()
+        } else {
+            events.len()
+        };
+        std::iter::from_fn(move || {
+            while let Some(index) = next.checked_sub(1) {
+                #[cfg(test)]
+                HISTORY_VISITS.update(|v| v + 1);
+                next = if indexed {
+                    history.previous[index]
+                } else {
+                    index
+                };
+                if events[index].name == name {
+                    return Some((index, &events[index]));
+                }
+            }
+            None
+        })
+    }
+
     /// Written ranges discarded by this model's selected macro execution.
     pub fn inactive_macro_spans(&self) -> &[Span] {
         self.macro_discarded.as_deref().unwrap_or(&[])
@@ -2595,9 +3135,22 @@ impl Model {
         name: Name,
         context: SymbolContext,
     ) -> bool {
+        self.outside_expression_kind_is_valid(
+            name,
+            context,
+            self.symbol_kind_in_context(name, context),
+        )
+    }
+
+    pub(crate) fn outside_expression_kind_is_valid(
+        &self,
+        name: Name,
+        context: SymbolContext,
+        kind: Option<&str>,
+    ) -> bool {
         !self.heterogeneous_in_context(name, context)
             && !matches!(
-                self.symbol_kind_in_context(name, context),
+                kind,
                 Some(
                     "model_local_variable"
                         | "external_function"
@@ -2688,11 +3241,9 @@ impl Model {
     /// `excluded` event. A later `change_type` appends the restored type. Callers
     /// that care about the symbol's final type read this, not the raw removal log.
     pub fn final_symbol_kind(&self, name: Name) -> Option<&'static str> {
-        self.symbol_type_events
-            .iter()
-            .rev()
-            .find(|event| event.name == name)
-            .map(|event| event.kind.as_str())
+        self.symbol_events_rev(name)
+            .next()
+            .map(|(_, event)| event.kind.as_str())
     }
 
     /// Capture the current parser position; never derive this from a source span.
@@ -2712,11 +3263,9 @@ impl Model {
         name: Name,
         context: SymbolContext,
     ) -> Option<&'static str> {
-        self.symbol_type_events[..context.index()]
-            .iter()
-            .rev()
-            .find(|event| event.name == name)
-            .map(|event| event.kind.as_str())
+        self.symbol_events_rev(name)
+            .find(|(index, _)| *index < context.index())
+            .map(|(_, event)| event.kind.as_str())
     }
 
     pub(crate) fn parameter_in_context(&self, name: Name, context: SymbolContext) -> bool {
@@ -2727,21 +3276,41 @@ impl Model {
     /// A successful type change makes it ordinary, even if the keyword stays
     /// `var` or `parameters`. Macro copies can share spans, so use event order.
     pub(crate) fn heterogeneous_in_context(&self, name: Name, context: SymbolContext) -> bool {
-        if self.symbol_type_events[..context.index()]
-            .iter()
-            .any(|event| event.name == name && event.changed)
+        let mut known = false;
+        if self.has_indexed_history()
+            && let Some(dimensions) = &self.history.dimensions
         {
-            return false;
+            if dimensions
+                .get(&name)
+                .is_none_or(|first| first.index() > context.index())
+            {
+                return false;
+            }
+            known = true;
         }
-        self.endogenous
-            .iter()
-            .chain(&self.exogenous)
-            .chain(&self.parameters)
-            .any(|decl| {
-                decl.name == name
-                    && decl.symbol_type_context.index() <= context.index()
-                    && decl.heterogeneity.is_some()
-            })
+        for (index, event) in self.symbol_events_rev(name) {
+            if event.changed {
+                if index < context.index() {
+                    return false;
+                }
+                // A later endogenous tag or removal may also have moved
+                // or cleared the written declaration in the final lists.
+                known = false;
+            }
+        }
+        known
+            || self
+                .endogenous
+                .iter()
+                .chain(&self.exogenous)
+                .chain(&self.parameters)
+                .any(|decl| {
+                    #[cfg(test)]
+                    DIMENSION_VISITS.update(|n| n + 1);
+                    decl.name == name
+                        && decl.symbol_type_context.index() <= context.index()
+                        && decl.heterogeneity.is_some()
+                })
     }
 
     /// An ordinary declaration view at a recorded symbol's first written site.
@@ -2809,17 +3378,20 @@ impl Model {
     /// before it. This source-position reader does not recover macro execution
     /// order; internal parse-time checks use their captured parser context.
     pub fn symbol_kind_before(&self, name: Name, at: u32) -> Option<&'static str> {
-        self.symbol_type_events
-            .iter()
-            .rev()
-            .find(|event| event.name == name && event.span.start < at)
-            .map(|event| event.kind.as_str())
+        self.symbol_events_rev(name)
+            .find(|(_, event)| event.span.start < at)
+            .map(|(_, event)| event.kind.as_str())
     }
 
     /// Aggregate endogenous declarations by final type, first declaration per
     /// name. Declarations stay on their written list, so a `change_type(var)`
     /// parameter or exogenous name is endogenous here and a retyped `var` is not.
     pub fn final_endogenous(&self) -> Vec<&Decl> {
+        if self.has_indexed_history() {
+            let mut declarations = self.final_decls(&["var"]);
+            declarations.retain(|decl| self.final_heterogeneity(decl).is_none());
+            return declarations;
+        }
         let types = FinalSymbolTypes::collect(self);
         types
             .declarations(self, &["var"])
@@ -2832,10 +3404,10 @@ impl Model {
     /// Keep the written dimension on `Decl` for source-oriented reads.
     pub(crate) fn final_heterogeneity(&self, decl: &Decl) -> Option<Name> {
         let (dimension, _) = decl.heterogeneity?;
-        let changed = self.symbol_type_events.iter().any(|event| {
+        let changed = self.symbol_events_rev(decl.name).any(|(_, event)| {
             #[cfg(test)]
             FINAL_TYPE_EVENT_VISITS.with(|count| count.set(count.get() + 1));
-            event.name == decl.name && event.changed
+            event.changed
         });
         if changed { None } else { Some(dimension) }
     }
@@ -2843,6 +3415,8 @@ impl Model {
     /// Parameter declarations by final type, first declaration per name, the
     /// same way `final_endogenous` reads endogenous ones.
     pub fn final_parameters(&self) -> Vec<&Decl> {
+        #[cfg(test)]
+        PARAMETER_VIEWS.update(|n| n + 1);
         self.final_decls(&["parameters"])
     }
 
@@ -2857,8 +3431,64 @@ impl Model {
     }
 
     /// First declaration per name whose final type is one of `kinds`.
+    fn declaration_lists(&self) -> [(&[Decl], &'static str); 4] {
+        [
+            (&self.endogenous, "var"),
+            (&self.exogenous, "varexo"),
+            (&self.deterministic_exogenous, "varexo_det"),
+            (&self.parameters, "parameters"),
+        ]
+    }
+
+    /// For ordinary immutable models the written lists can serve every
+    /// final-type view directly. Repeated names, dimensions and retyping
+    /// keep the full preference and deduplication rules in select().
+    /// This includes varexo_det, also stored on the combined exogenous list.
+    pub(crate) fn has_direct_declarations(&self) -> bool {
+        self.direct_declarations.is_enabled()
+            && self.has_indexed_history()
+            && *self.direct_declarations.get_or_compute(|| {
+                if !self.retyped_trend_decls.is_empty() || !self.deterministic_exogenous.is_empty()
+                {
+                    return false;
+                }
+                let mut seen = vec![false; self.intern.len()];
+                for (list, written) in self.declaration_lists() {
+                    for decl in list {
+                        if crate::engine::control::cancelled()
+                            || decl.heterogeneity.is_some()
+                            || seen
+                                .get_mut(decl.name.index())
+                                .is_none_or(|slot| std::mem::replace(slot, true))
+                            || self
+                                .final_symbol_kind(decl.name)
+                                .is_some_and(|kind| kind != written)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+    }
+
     pub(crate) fn final_decls(&self, kinds: &[&str]) -> Vec<&Decl> {
-        FinalSymbolTypes::collect(self).declarations(self, kinds)
+        if self.has_direct_declarations() {
+            return self
+                .declaration_lists()
+                .into_iter()
+                .filter(|(_, kind)| kinds.contains(kind))
+                .flat_map(|(list, _)| list)
+                .take_while(|_| !crate::engine::control::cancelled())
+                .collect();
+        }
+        if self.has_indexed_history() {
+            FinalSymbolTypes::select(self, kinds, |name| self.final_symbol_kind(name))
+        } else {
+            // Public models and clones may have edited event lists. Build
+            // one current index for the pass instead of scanning per name.
+            FinalSymbolTypes::collect(self).declarations(self, kinds)
+        }
     }
 
     /// Final type is `varexo` or `varexo_det`, falling back to the written lists.
@@ -2907,6 +3537,18 @@ impl Model {
             || !self.simul_spans.is_empty()
     }
 
+    pub(crate) fn usage_roots(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.equations
+            .iter()
+            .chain(
+                self.heterogeneous_models
+                    .iter()
+                    .flat_map(|block| &block.equations),
+            )
+            .filter(|eq| !eq.is_local)
+            .flat_map(|eq| [eq.lhs_expr, eq.rhs_expr].into_iter().flatten())
+    }
+
     /// Non-`#` model equations, including `[static]`.
     pub fn non_local_equation_count(&self) -> usize {
         self.equations.iter().filter(|eq| !eq.is_local).count()
@@ -2915,20 +3557,30 @@ impl Model {
     /// Identifier refs in `eq`, walking `lhs_expr` then `rhs_expr`.
     pub fn ident_refs(&self, eq: &Equation) -> Vec<IdentRef> {
         let mut out = Vec::new();
+        self.visit_ident_refs(eq, &mut |reference| out.push(reference));
+        out
+    }
+
+    /// Feed one consumer directly, in the same order as `ident_refs`.
+    pub(crate) fn visit_ident_refs(&self, eq: &Equation, visit: &mut dyn FnMut(IdentRef)) {
         if !eq.steady_state_targets.is_empty() {
-            out.extend(eq.steady_state_targets.iter().map(|target| IdentRef {
-                name: target.name,
-                span: target.span,
-                timing: 0,
-                timing_span: None,
-            }));
+            for target in &eq.steady_state_targets {
+                if crate::engine::control::cancelled() {
+                    return;
+                }
+                visit(IdentRef {
+                    name: target.name,
+                    span: target.span,
+                    timing: 0,
+                    timing_span: None,
+                });
+            }
         } else if let Some(id) = eq.lhs_expr {
-            out.extend(self.exprs.walk_idents(id));
+            self.exprs.visit_idents(id, visit);
         }
         if let Some(id) = eq.rhs_expr {
-            out.extend(self.exprs.walk_idents(id));
+            self.exprs.visit_idents(id, visit);
         }
-        out
     }
 
     pub fn summary(&self) -> ParseSummary {
@@ -2956,6 +3608,40 @@ impl Model {
             has_steady_state_model_block: self.ss_block.is_some(),
             has_initval_block: self.initval_block.is_some(),
             has_shocks_block: self.shocks_block.is_some(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn identifier_reads_share_one_buffer_across_both_sides_of_an_equation() {
+    // Diagnostics, timing and equation projections used to collect the
+    // whole RHS in a second vector, then copy every read into the result.
+    use crate::retained_memory::{Owner, Scope};
+    for count in [3, 13, 59] {
+        for separator in [" + ", "\r\n + "] {
+            let terms = (1..=count).map(|i| format!("x(-{i})")).collect::<Vec<_>>();
+            let text = format!("var x; model; x = {}; end;", terms.join(separator));
+            let model = crate::parse(&text);
+            let owner = Owner::new();
+            let reads = {
+                let _scope = Scope::enter(std::sync::Arc::clone(&owner));
+                model.ident_refs(&model.equations[0])
+            };
+            assert_eq!(reads.len(), count + 1);
+            for (i, read) in reads.iter().enumerate() {
+                assert_eq!(model.name(read.name), "x");
+                assert_eq!(read.timing, -(i as i32));
+                assert_eq!(
+                    &model.source[read.span.start as usize..read.span.end as usize],
+                    "x"
+                );
+            }
+            assert_eq!(
+                owner.peak_bytes(),
+                owner.bytes(),
+                "copied reads for {count} terms"
+            );
         }
     }
 }

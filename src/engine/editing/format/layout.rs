@@ -392,7 +392,18 @@ fn literal_unit_pair(owner: &Owner<'_>, file: &str, tokens: &[Token], text: &str
                 return None;
             }
         }
-        (None, None) => {}
+        (None, None) => {
+            // An identity expansion still uses normalized newlines. Require
+            // the original separator bytes to agree before editing.
+            if owner
+                .model
+                .source
+                .get(first.span.start as usize..last.span.end as usize)
+                != Some(raw)
+            {
+                return None;
+            }
+        }
         _ => return None,
     }
     Some(written)

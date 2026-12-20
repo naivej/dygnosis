@@ -1,10 +1,11 @@
 use super::*;
 
 pub(super) fn collect(
-    model: &Model,
+    checked: &CheckedModel<'_>,
     facts: &mut Vec<CapturedFact>,
     work: &mut RetainedExpressionWork,
 ) {
+    let model = checked.model;
     for (role, rows) in [("varobs", &model.varobs), ("varexobs", &model.varexobs)] {
         for (index, row) in rows.iter().enumerate() {
             let name = model.name(row.name);
@@ -29,7 +30,7 @@ pub(super) fn collect(
             if let Some(statement) = parent_id(&value).and_then(|id| model.statements.get(id)) {
                 // The retained list owns its accepted declaration keyword;
                 // name receipts keep each target independent.
-                if statement.name == role && occurrences::accepted_statement(model, statement) {
+                if statement.name == role && checked.accepts(statement) {
                     value
                         .claims
                         .push(statement.token_range.start..statement.token_range.start + 1);
@@ -230,7 +231,7 @@ pub(super) fn collect(
                 .map(|option| option.active_tokens.clone()),
         );
         if let Some(statement) = parent_id(&value).and_then(|id| model.statements.get(id))
-            && occurrences::accepted_statement(model, statement)
+            && checked.accepts(statement)
         {
             // One accepted occurrence owns both named data options and the
             // remaining command text. The bounded selector claims only text
@@ -305,17 +306,22 @@ pub(super) fn collect(
         "parser_load_params_retention",
     );
     facts.push(value);
-    command_fields(model, facts);
+    command_fields(checked, facts);
 }
 
 /// An accepted estimation occurrence owns its whole instruction. Keep the
 /// separately retained lists and option facts there too, including their claims
 /// and limits, so they cannot count the same written edit again.
-fn push_command_fact(model: &Model, facts: &mut Vec<CapturedFact>, mut value: CapturedFact) {
+fn push_command_fact(
+    checked: &CheckedModel<'_>,
+    facts: &mut Vec<CapturedFact>,
+    mut value: CapturedFact,
+) {
+    let model = checked.model;
     if let Some(id) = parent_id(&value)
         && let Some(statement) = model.statements.get(id)
         && statement.name == "estimation"
-        && occurrences::accepted_statement(model, statement)
+        && checked.accepts(statement)
         && let Some(owner) = facts
             .iter_mut()
             .find(|fact| fact.role == "estimation_data" && parent_id(fact) == Some(id))
@@ -333,7 +339,8 @@ fn push_command_fact(model: &Model, facts: &mut Vec<CapturedFact>, mut value: Ca
     }
 }
 
-fn command_fields(model: &Model, facts: &mut Vec<CapturedFact>) {
+fn command_fields(checked: &CheckedModel<'_>, facts: &mut Vec<CapturedFact>) {
+    let model = checked.model;
     let ms_commands: BTreeSet<_> = model
         .ms_statements
         .iter()
@@ -394,7 +401,7 @@ fn command_fields(model: &Model, facts: &mut Vec<CapturedFact>) {
                 }
             }
         }
-        push_command_fact(model, facts, value);
+        push_command_fact(checked, facts, value);
     }
     for (ordinal, request) in model.stoch_simul_requests.iter().enumerate() {
         let mut value = fact(
@@ -461,7 +468,7 @@ fn command_fields(model: &Model, facts: &mut Vec<CapturedFact>) {
             option.option_tokens.clone(),
             std::slice::from_ref(&option.active_tokens),
         );
-        push_command_fact(model, facts, value);
+        push_command_fact(checked, facts, value);
     }
 }
 

@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use tower_lsp::lsp_types::{Range, Url};
 
 use crate::engine::language::expand::{EquationOrigin, OriginFrame};
-use crate::engine::language::parser::normalize_newlines;
 use crate::engine::language::span::{LineIndex, Span};
 use crate::engine::workspace::include_resolver::normalize_uri;
 use crate::engine::workspace::model_map::WrittenSegment;
@@ -108,7 +107,7 @@ impl Coordinates<'_> {
         #[cfg(test)]
         record_work(3);
         let index = if navigation && self.bare_cr {
-            LineIndex::new(&normalize_newlines(self.text))
+            LineIndex::written(self.text)
         } else {
             LineIndex::new(self.text)
         };

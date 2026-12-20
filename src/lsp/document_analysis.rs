@@ -16,8 +16,7 @@ pub(super) struct DocumentAnalysis {
 }
 
 impl DocumentAnalysis {
-    pub(super) fn retire_aliases(&mut self, document: &Url) {
-        let key = crate::engine::workspace::include_resolver::normalize_uri(document.as_str());
+    pub(super) fn retire_aliases(&mut self, document: &Url, key: &str) {
         self.pending.retain(|root, _| {
             root == document
                 || crate::engine::workspace::include_resolver::normalize_uri(root.as_str()) != key
@@ -50,38 +49,46 @@ impl Inner {
     /// Written trivia starts in root lexical context only when this document
     /// owns its current view and no queued different root can acquire it.
     pub(super) fn source_has_root_context(&self, document: &Url) -> bool {
-        let key = crate::engine::workspace::include_resolver::normalize_uri(document.as_str());
-        let roots = self.context_roots(document);
+        let key = normalize_uri(document.as_str());
+        let roots = self.context_roots_at(document, &key);
         roots.len() == 1
-            && crate::engine::workspace::include_resolver::normalize_uri(roots[0].as_str()) == key
+            && (&roots[0] == document || normalize_uri(roots[0].as_str()) == key)
             && self.document_analysis.pending.keys().all(|root| {
-                crate::engine::workspace::include_resolver::normalize_uri(root.as_str()) == key
-                    || !self
-                        .workspace
-                        .root_may_use(root.as_str(), document.as_str())
+                let root_key = normalize_uri(root.as_str());
+                root_key == key || !self.workspace.root_may_use_at(&root_key, &key)
             })
     }
 
-    fn document_analysis_root_is_current(&self, root: &Url) -> bool {
-        let contexts = self.context_roots(root);
-        contexts.is_empty() || contexts == [root.clone()]
+    fn document_analysis_root_is_current(&self, root: &Url, key: &str) -> bool {
+        let contexts = self.context_roots_at(root, key);
+        contexts.is_empty() || contexts.as_slice() == std::slice::from_ref(root)
     }
 
     pub(super) fn document_analysis_pending(&self, document: &Url) -> bool {
+        self.document_analysis_pending_with(document, |uri| normalize_uri(uri.as_str()))
+    }
+
+    /// A merge already observes each alias once. The pending check and the
+    /// publication must agree about which file that alias names.
+    pub(super) fn document_analysis_pending_with(
+        &self,
+        document: &Url,
+        mut identity: impl FnMut(&Url) -> String,
+    ) -> bool {
         if self.document_analysis.pending.is_empty() {
             return false;
         }
-        let roots = self.context_roots(document);
+        let key = identity(document);
+        let roots = self.context_roots_at(document, &key);
         self.document_analysis.pending.keys().any(|root| {
+            let root_key = identity(root);
             let related = roots.contains(root)
                 || roots.is_empty() && root == document
                 || is_model_root(root)
-                    && (self
-                        .workspace
-                        .root_may_use(root.as_str(), document.as_str())
+                    && (self.workspace.root_may_use_at(&root_key, &key)
                         || !is_model_root(document)
-                            && !self.workspace.has_joined_source(root.as_str()));
-            related && self.document_analysis_root_is_current(root)
+                            && !self.workspace.has_joined_source_at(&root_key));
+            related && self.document_analysis_root_is_current(root, &root_key)
         })
     }
 
@@ -108,6 +115,10 @@ impl Inner {
     }
 
     pub(super) fn queue_document_analysis(&mut self, changed: &Url) {
+        self.queue_document_analysis_at(&normalize_uri(changed.as_str()));
+    }
+
+    pub(super) fn queue_document_analysis_at(&mut self, changed_key: &str) {
         let mut roots = HashSet::new();
         for document in self.docs.keys() {
             let contexts = self.context_roots(document);
@@ -118,7 +129,10 @@ impl Inner {
             }
         }
         for root in roots {
-            if self.workspace.root_may_use(root.as_str(), changed.as_str()) {
+            if self
+                .workspace
+                .root_may_use_at(&normalize_uri(root.as_str()), changed_key)
+            {
                 self.document_analysis.generation += 1;
                 if self.document_analysis.active_root.as_ref() == Some(&root)
                     && let Some(flag) = &self.document_analysis.cancellation
@@ -159,6 +173,7 @@ impl Backend {
             loop {
                 let work = {
                     let mut inner = state.lock().unwrap_or_else(|error| error.into_inner());
+                    let _keys = observe_editor_uris();
                     let root = inner
                         .document_analysis
                         .pending
@@ -175,7 +190,9 @@ impl Backend {
                         return;
                     }
                     let root = root.unwrap();
-                    if !inner.document_analysis_root_is_current(&root) {
+                    if !inner
+                        .document_analysis_root_is_current(&root, &normalize_uri(root.as_str()))
+                    {
                         inner.document_analysis.pending.remove(&root);
                         inner.document_analysis.prior.remove(&root);
                         done.notify_waiters();
@@ -213,6 +230,7 @@ impl Backend {
                 let gate = output.lock().await;
                 let (publications, change, failure, tokens, hints) = {
                     let mut inner = state.lock().unwrap_or_else(|error| error.into_inner());
+                    let _keys = observe_editor_uris();
                     if inner.document_analysis.pending.get(&root) != Some(&generation)
                         || inner.workspace_checks.shutdown
                     {

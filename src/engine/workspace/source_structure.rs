@@ -246,8 +246,8 @@ fn availability_cause(
 fn occurrence_id(region: &MacroAvailabilityRegion) -> String {
     use std::fmt::Write;
     let mut id = String::with_capacity(occurrence_id_len(region));
-    write!(id, "include:{}", region.include_call).expect("String formatting");
-    for frame in &region.loops {
+    write!(id, "include:{}", region.context.include_call).expect("String formatting");
+    for frame in &region.context.loops {
         write!(id, ":loop:{}", frame.frame_id).expect("String formatting");
     }
     write!(
@@ -266,9 +266,10 @@ fn occurrence_id_len(region: &MacroAvailabilityRegion) -> usize {
         value.checked_ilog10().unwrap_or(0) as usize + 1
     }
     8usize
-        .saturating_add(digits(region.include_call))
+        .saturating_add(digits(region.context.include_call))
         .saturating_add(
             region
+                .context
                 .loops
                 .iter()
                 .map(|frame| 6usize.saturating_add(digits(frame.frame_id)))
@@ -280,6 +281,32 @@ fn occurrence_id_len(region: &MacroAvailabilityRegion) -> usize {
 }
 
 impl Workspace {
+    /// An ordinary root item with no overrides can use the current execution
+    /// index without projecting occurrences, causes or include targets. Check
+    /// the inventory again after disk refresh, as in source_structure.
+    pub(crate) fn active_root_selection(
+        &mut self,
+        root: &str,
+        inventory: &Arc<SourceInventory>,
+        selection: Span,
+    ) -> bool {
+        let key = self.document_key(root);
+        if self.root_analyses.contains_key(&key)
+            || self.input_revision(root).is_none()
+            || !self
+                .cached_source_inventory(root)
+                .is_some_and(|current| Arc::ptr_eq(&current, inventory))
+        {
+            return false;
+        }
+        self.spliced.get(&key).is_some_and(|trace| {
+            trace.macro_complete
+                && trace.availability_cause.is_none()
+                && trace.availability_index.summary(&key, selection, true)
+                    == SourceAvailability::Active
+        })
+    }
+
     pub fn source_structure(
         &mut self,
         root: &str,
@@ -288,9 +315,9 @@ impl Workspace {
         let key = self.ensure_loaded(root).ok_or_else(|| {
             ConfigurationError::new("ROOT_NOT_FOUND", "The model root is unavailable.")
         })?;
-        let selection_state = self.analysis_selection(root);
+        let selection_state = self.analysis_selection_at(&key);
         let analysis_revision = if matches!(selection_state, AnalysisSelectionState::Selected(_)) {
-            self.get_effective_model(root);
+            self.effective_model_at(&key);
             self.input_revision(root)
         } else {
             None
@@ -298,7 +325,7 @@ impl Workspace {
         // Refreshing disk guards can remove a changed closed target and make
         // the selected choices stale. Label and source proof use that current
         // state, not the state captured before the input refresh.
-        let selection_state = self.analysis_selection(root);
+        let selection_state = self.analysis_selection_at(&key);
         let analysis_revision = matches!(selection_state, AnalysisSelectionState::Selected(_))
             .then_some(analysis_revision)
             .flatten();
@@ -349,7 +376,7 @@ impl Workspace {
         self.overlay_only.hash(&mut revision);
         self.virtual_roots.contains(&key).hash(&mut revision);
         self.snapshot_lookup.is_some().hash(&mut revision);
-        self.root_macro_work_limit(root).get().hash(&mut revision);
+        self.work_limit_for_key(&key).get().hash(&mut revision);
         self.root_paths(&key).hash(&mut revision);
         query.files.is_empty().hash(&mut revision);
         selected.hash(&mut revision);
@@ -381,7 +408,7 @@ impl Workspace {
                         .iter()
                         .map(|(file, state)| {
                             file.len()
-                                .saturating_add(state.bytes.as_ref().map_or(0, Vec::len))
+                                .saturating_add(state.bytes.as_deref().map_or(0, <[u8]>::len))
                                 .saturating_add(160)
                         })
                         .sum()
@@ -440,7 +467,7 @@ impl Workspace {
             let doc = Arc::clone(self.docs.get(&file).expect("acquired inspected source"));
             let inventory = doc
                 .source_inventory_with_limit(
-                    self.root_macro_work_limit(root),
+                    self.work_limit_for_key(&key),
                     self.cancellation.clone(),
                 )
                 .ok_or_else(|| {
@@ -591,9 +618,10 @@ impl Workspace {
             let mut availability = Vec::with_capacity(inventory.items.len());
             let mut causes = CauseCache::new();
             for item in &inventory.items {
+                let source_id = item.source_id.render();
                 spend(
                     &mut budget,
-                    item.source_id
+                    source_id
                         .len()
                         .saturating_add(item.path.len())
                         .saturating_add(1),
@@ -619,6 +647,7 @@ impl Workspace {
                             control_inactive = true;
                         }
                         let loop_strings = region
+                            .context
                             .loops
                             .iter()
                             .map(|frame| {
@@ -634,6 +663,7 @@ impl Workspace {
                             loop_strings
                                 .saturating_add(
                                     region
+                                        .context
                                         .loops
                                         .len()
                                         .saturating_mul(size_of::<SourceLoopOccurrence>()),
@@ -650,9 +680,9 @@ impl Workspace {
                         if !region.active && excluded.is_none() {
                             excluded = Some(region);
                         }
-                        let mut loops = Vec::with_capacity(region.loops.len());
+                        let mut loops = Vec::with_capacity(region.context.loops.len());
                         let mut loop_string_capacity = 0usize;
-                        for frame in &region.loops {
+                        for frame in &region.context.loops {
                             let copied = frame.clone();
                             loop_string_capacity = loop_string_capacity
                                 .saturating_add(optional_string_bytes(&copied.variable))
@@ -661,8 +691,8 @@ impl Workspace {
                         }
                         let occurrence = SourceItemOccurrence {
                             occurrence_id: id,
-                            include_call: region.include_call,
-                            parent_include_call: region.parent_include_call,
+                            include_call: region.context.include_call,
+                            parent_include_call: region.context.parent_include_call,
                             loops,
                             availability: emitted,
                             cause: availability_cause(
@@ -725,7 +755,7 @@ impl Workspace {
                     cause.clone()
                 };
                 let projected = SourceItemAvailability {
-                    source_id: item.source_id.clone(),
+                    source_id,
                     availability: state,
                     control_availability,
                     control_cause,

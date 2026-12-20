@@ -61,6 +61,28 @@ fn direct_parameter_producer_requires_the_displayed_assignment_on_both_sides() {
                 _ => None,
             })
     }
+    // Copies of the same write before a read are harmless. A copy
+    // after the read makes its producer different from the displayed one.
+    for width in [1, 4, 19] {
+        for trailing_parent in [false, true] {
+            for barrier in ["", "steady;"] {
+                let model = |value| {
+                    let write = format!("p={value};");
+                    format!(
+                        "parameters p q; {} {barrier} q=p; {}",
+                        write.repeat(width),
+                        if trailing_parent {
+                            write
+                        } else {
+                            String::new()
+                        },
+                    )
+                };
+                let expected = (!trailing_parent && barrier.is_empty()).then(|| "p".to_owned());
+                assert_eq!(parent(&model(1), &model(2), "q"), expected);
+            }
+        }
+    }
     let header = "parameters p q r; ";
     assert_eq!(
         parent(
@@ -560,6 +582,200 @@ fn serialized_budget_reports_highlight_only_omission() {
 }
 
 #[test]
+fn unchanged_symbols_need_no_display_fields_and_calibrations_keep_their_parent() {
+    // A late calibration change used to rescan all assignments for its
+    // parent and build all symbol fields. A timing-only change still has
+    // to appear even when there is no structural declaration change.
+    use super::fields::{PARAMETER_CANDIDATES, SYMBOL_FIELDS};
+    use crate::engine::analysis::model_info::CALIBRATION_NAMES;
+    for width in [3, 17, 103] {
+        let names: Vec<_> = (0..width).map(|n| format!("p{n}")).collect();
+        let workspace = |extra: &str, value| {
+            let mut ws = crate::Workspace::new();
+            let assignments = names
+                .iter()
+                .map(|name| format!("{name}={value};\n"))
+                .collect::<String>();
+            ws.update_document(
+                "test.mod",
+                format!(
+                    "var y; {extra} parameters {};\n{assignments}model; y=p0; end;",
+                    names.join(" ")
+                ),
+            );
+            ws
+        };
+        let base = workspace("", 1);
+        let before = base.get_model("test.mod").unwrap();
+        for extra in ["", "predetermined_variables y;", "var(log) z;"] {
+            let edited = workspace(extra, 2);
+            let after = edited.get_model("test.mod").unwrap();
+            SYMBOL_FIELDS.set(0);
+            PARAMETER_CANDIDATES.set(0);
+            CALIBRATION_NAMES.set(0);
+            let diff = compare_models(before, after);
+            assert_eq!(diff.changed_parameter_values.len(), width);
+            // The structural merge has both interned keys. A displayed
+            // calibration needs at most one name lookup per side.
+            let reads = CALIBRATION_NAMES.get();
+            assert!(
+                reads <= 2 * width,
+                "{reads} spelling lookups for {width} changes"
+            );
+            for name in &names {
+                let change = row(&diff, SemanticFamily::Parameters, name);
+                for (model, side) in [(before, &change.before), (after, &change.after)] {
+                    let claim = side.as_ref().unwrap().provenance.as_ref().unwrap();
+                    let statement = &model.statements[claim.statement_id.unwrap()];
+                    assert_eq!(&statement.name, name);
+                    assert!(statement.token_range.contains(&claim.parse_order.unwrap()));
+                }
+            }
+            let symbols: Vec<_> = diff
+                .semantic
+                .rows
+                .iter()
+                .filter(|r| r.family == SemanticFamily::Symbols)
+                .collect();
+            if extra.is_empty() {
+                assert!(symbols.is_empty());
+            } else if extra.starts_with("predetermined") {
+                assert!(field(row(&diff, SemanticFamily::Symbols, "y"), "predetermined").changed);
+            } else {
+                assert_eq!(
+                    row(&diff, SemanticFamily::Symbols, "z").change,
+                    ChangeKind::Added
+                );
+            }
+            assert!(
+                SYMBOL_FIELDS.get() <= 2 * symbols.len(),
+                "{} field sets",
+                SYMBOL_FIELDS.get()
+            );
+            assert!(
+                PARAMETER_CANDIDATES.get() <= 2 * width,
+                "{} statement visits",
+                PARAMETER_CANDIDATES.get()
+            );
+        }
+    }
+}
+
+#[test]
+fn matching_and_condition_checks_share_the_counted_equation_text() {
+    // Condition matching used to normalize both full catalogs again even
+    // for a calibration edit. Bounds can change with an unchanged body.
+    use crate::engine::comparison::NORMALIZED_EQUATIONS;
+    for width in [1, 5, 43] {
+        let names: Vec<_> = (0..width).map(|i| format!("y{i}")).collect();
+        let make = |value, bound| {
+            let body = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    if i == 0 {
+                        format!("{name}=p _|_ -1 < {name} < {bound};")
+                    } else {
+                        format!("{name}=p;")
+                    }
+                })
+                .collect::<String>();
+            parse(&format!(
+                "var {}; parameters p; p={value}; model; {body} end;",
+                names.join(" ")
+            ))
+        };
+        let before = make(1, 1);
+        for bound in [1, 2] {
+            let after = make(2, bound);
+            NORMALIZED_EQUATIONS.set(0);
+            let diff = compare_models(&before, &after);
+            assert_eq!(diff.changed_parameter_values.len(), 1);
+            assert!(diff.changed_equations.is_empty());
+            let conditions = diff
+                .semantic
+                .rows
+                .iter()
+                .filter(|r| r.facets.contains(&ChangeFacet::Complementarity));
+            assert_eq!(conditions.count(), usize::from(bound != 1));
+            if bound == 1 {
+                // Identical ordered rows require no pairing or normalization.
+                // The parameter still owns its direct uses on both sides.
+                assert_eq!(NORMALIZED_EQUATIONS.get(), 0, "{width} unchanged rows");
+                assert_eq!(diff.semantic.references.len(), 2 * width);
+            }
+            assert!(
+                NORMALIZED_EQUATIONS.get() <= 2 * width,
+                "{} normalizations for {width} counted equations",
+                NORMALIZED_EQUATIONS.get()
+            );
+        }
+    }
+}
+
+#[test]
+fn changing_one_parameter_only_builds_timing_for_reported_references() {
+    // Comparing a calibration used to allocate timing and binding facts for
+    // every unrelated use, including uses beyond the reference allowance.
+    use super::equations::TIMING_SIDES;
+    for repeats in [1, 3, 97] {
+        let model = |p| {
+            parse(&format!(
+                "var y; parameters p q; p={p}; q=.5; model; y=q*y(-1){}; end;",
+                "+p+q".repeat(repeats)
+            ))
+        };
+        let (before, after) = (model(1), model(2));
+        for limit in [0, 1, 4, repeats] {
+            TIMING_SIDES.set(0);
+            let diff = compare_models_with_budgets(
+                &before,
+                &after,
+                None,
+                None,
+                ComparisonBudgets {
+                    references_per_side: limit,
+                    ..ComparisonBudgets::default()
+                },
+            );
+            let kept = repeats.min(limit);
+            let refs = &diff.semantic.references;
+            assert_eq!(refs.len(), 2 * kept);
+            let links = &row(&diff, SemanticFamily::Parameters, "p").references;
+            assert_eq!(links.len(), refs.len());
+            for (index, reference) in refs.iter().enumerate() {
+                assert_eq!(reference.pointer, links[index]);
+                assert_eq!(reference.symbol, "p");
+                assert_eq!(
+                    reference.side,
+                    if index < kept {
+                        Side::Before
+                    } else {
+                        Side::After
+                    }
+                );
+                assert_eq!(reference.occurrence, 3 + 2 * (index % kept));
+                assert_eq!(reference.timing.occurrence, reference.occurrence);
+            }
+            assert_eq!(
+                diff.semantic
+                    .limits
+                    .iter()
+                    .find(|l| l.code == "reference_limit")
+                    .and_then(|l| l.omitted)
+                    .unwrap_or(0),
+                2 * (repeats - kept)
+            );
+            assert_eq!(
+                TIMING_SIDES.get(),
+                refs.len(),
+                "width {repeats}, budget {limit}"
+            );
+        }
+    }
+}
+
+#[test]
 fn reference_caps_reindex_pointers_and_keep_row_links_valid() {
     let mut diff = compare_models(&parse("parameters p; p=1;"), &parse("parameters p; p=2;"));
     diff.semantic.budgets.references_per_side = 1;
@@ -912,4 +1128,76 @@ fn display_runs_yield_after_reference_repair_grows_a_row() {
             .iter()
             .any(|limit| limit.code == "references_partial")
     );
+}
+
+#[test]
+fn repaired_equation_links_and_display_runs_share_the_exact_json_cap() {
+    // Pointer renumbering, escaped strings and UTF-8 highlights change the
+    // number of bytes left after reference repair. Neither may exceed the cap.
+    let model = |op| {
+        parse(&format!(
+            "var y; parameters a b c; model; [name='π \"rates\"'] y=a{op}b+c(-1); end;"
+        ))
+    };
+    let original = compare_models(&model("+"), &model("-"));
+    assert_eq!(original.semantic.rows.len(), 1);
+    for count in [1, 2, 9, 13] {
+        for keep in [0, 1, 4, count] {
+            let mut diff = original.clone();
+            diff.semantic.references = (0..count)
+                .map(|i| {
+                    reference(
+                        i,
+                        if i < count / 2 {
+                            Side::Before
+                        } else {
+                            Side::After
+                        },
+                    )
+                })
+                .collect();
+            diff.semantic.rows[0].references = diff
+                .semantic
+                .references
+                .iter()
+                .map(|r| r.pointer.clone())
+                .collect();
+            diff.semantic.budgets.references_per_side = keep;
+            let size = |d: &crate::engine::comparison::ModelDiff| {
+                d.semantic
+                    .rows
+                    .iter()
+                    .map(|row| serde_json::to_vec(row).unwrap().len())
+                    .chain(
+                        d.semantic
+                            .references
+                            .iter()
+                            .map(|r| serde_json::to_vec(r).unwrap().len()),
+                    )
+                    .sum::<usize>()
+            };
+            let mut generous = diff.clone();
+            enforce_output_budget(&mut generous);
+            let full = size(&generous);
+            for cap in [0, full / 2, full - 1, full, full + 1] {
+                let mut limited = diff.clone();
+                limited.semantic.budgets.serialized_output_bytes = cap;
+                enforce_output_budget(&mut limited);
+                assert!(size(&limited) <= cap, "{count}, {keep}, {cap}");
+                for pointer in limited.semantic.rows.iter().flat_map(|row| &row.references) {
+                    assert!(
+                        limited
+                            .semantic
+                            .references
+                            .iter()
+                            .any(|r| r.pointer == *pointer)
+                    );
+                }
+                if cap >= full {
+                    assert_eq!(limited.semantic.rows, generous.semantic.rows);
+                    assert_eq!(limited.semantic.references, generous.semantic.references);
+                }
+            }
+        }
+    }
 }

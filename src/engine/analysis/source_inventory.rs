@@ -12,7 +12,10 @@ use crate::engine::language::parser::parse_expanded_controlled;
 use crate::engine::language::span::Span;
 use crate::engine::macro_work::MacroWorkLimit;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+thread_local! { pub(crate) static INVENTORY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SourceItemKind {
     Declaration,
     Block,
@@ -34,10 +37,36 @@ pub(crate) struct SourcePathStep {
     pub loop_body: bool,
 }
 
+/// File-local identity. The file revision guards the bytes separately.
+/// Keep the original kind and bounds even when a display row is refined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SourceId {
+    span: Span,
+    kind: SourceItemKind,
+    name_at: Option<u32>,
+}
+
+impl SourceId {
+    pub(crate) fn render(self) -> String {
+        use std::fmt::Write;
+        let mut id = String::with_capacity(36);
+        write!(
+            id,
+            "source:{}:{}:{:?}",
+            self.span.start, self.span.end, self.kind
+        )
+        .unwrap();
+        if let Some(offset) = self.name_at {
+            write!(id, ":name:{offset}").unwrap();
+        }
+        id
+    }
+}
+
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub(crate) struct SourceItem {
-    /// File-local identity. The file revision guards its bytes separately.
-    pub source_id: String,
+    pub source_id: SourceId,
     pub kind: SourceItemKind,
     pub span: Span,
     /// Outline stops a conditional arm before the next sibling or endif.
@@ -68,6 +97,7 @@ pub(crate) struct SourceItem {
     pub option_keyword: Option<Span>,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub(crate) struct SourceOutlineChild {
     pub name: String,
@@ -76,6 +106,7 @@ pub(crate) struct SourceOutlineChild {
     pub detail: Option<String>,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub(crate) struct SourceDeclarationMetadata {
     pub long_name: Option<String>,
@@ -109,6 +140,7 @@ pub(crate) struct SourceOptionValue<'a> {
 }
 
 /// Parser-completed literal name role; it is not an accepted binding.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub(crate) struct SourceNameSite {
     pub span: Span,
@@ -148,7 +180,8 @@ pub(crate) struct SourceInventory {
     pub sites: Arc<[DirectiveSite]>,
     pub macro_tokens: Arc<[Token]>,
     /// Inert written lexical tokens, shared with syntax presentation filters.
-    pub lexical_tokens: Vec<Token>,
+    pub lexical_tokens: Arc<Vec<Token>>,
+    original_lexed: bool,
     pub coverage_cause: Option<String>,
     /// Target discovery can fail while written structure remains complete.
     pub target_coverage_cause: Option<String>,
@@ -181,6 +214,12 @@ struct MacroFrame<'a> {
 }
 
 impl SourceInventory {
+    /// The written lexer normally consumes a normalized, macro-masked copy.
+    /// Only an exact match can answer questions about the original text.
+    pub(crate) fn original_tokens(&self) -> Option<&Arc<Vec<Token>>> {
+        self.original_lexed.then_some(&self.lexical_tokens)
+    }
+
     /// Source-only value roles require complete literal structure and must not
     /// obtain a Dynare meaning from native or opaque text.
     pub(crate) fn literal_value_anchor(&self, anchor: Span, byte: u32) -> bool {
@@ -325,8 +364,7 @@ impl SourceInventory {
                 .items
                 .iter()
                 .map(|row| {
-                    row.source_id.capacity()
-                        + strings(&row.name)
+                    strings(&row.name)
                         + strings(&row.outline_name)
                         + strings(&row.written_kind)
                         + strings(&row.source_namespace)
@@ -394,7 +432,8 @@ impl SourceInventory {
             folds: Vec::new(),
             sites: Arc::from([]),
             macro_tokens: Arc::from([]),
-            lexical_tokens: Vec::new(),
+            lexical_tokens: Arc::default(),
+            original_lexed: false,
             coverage_cause: None,
             target_coverage_cause: None,
             work_used: 0,
@@ -416,23 +455,23 @@ impl SourceInventory {
 
     /// Project hover context from the parser pass that already proved the display.
     /// This text is expanded, so it has no executable macro paths.
-    pub(crate) fn from_expanded_display(
+    /// The preview attaches the proven token buffer after projecting the rows.
+    pub(crate) fn expanded_display_rows(
         text: &str,
-        mut model: Model,
+        model: &Model,
         work_limit: MacroWorkLimit,
     ) -> Option<Self> {
         use crate::engine::language::constructor::DataTreeScope;
 
         let mut inventory = Self::empty();
         let mut budget = MacroBudget::with_limit(work_limit, crate::engine::control::current());
-        if !inventory.reserve(&mut budget, model.constructor_scopes.len()) {
+        if !inventory.reserve(&mut budget, model.constructor_receipts.len()) {
             return None;
         }
-        inventory.collect_model(text, &model, &mut budget);
+        inventory.collect_model(text, model, &mut budget);
         if inventory.coverage_cause.is_some() || crate::engine::control::cancelled() {
             return None;
         }
-        inventory.lexical_tokens = std::mem::take(&mut model.expanded_tokens);
         inventory.display_assignments = model
             .statements
             .iter()
@@ -442,12 +481,12 @@ impl SourceInventory {
             })
             .collect();
         inventory.display_expressions = model
-            .constructor_scopes
+            .constructor_receipts
             .iter()
             .take_while(|_| !crate::engine::control::cancelled())
-            .filter(|(_, scope)| {
+            .filter(|(_, receipt)| {
                 matches!(
-                    scope,
+                    receipt.scope,
                     DataTreeScope::Dynamic
                         | DataTreeScope::Planner(_)
                         | DataTreeScope::Epilogue
@@ -455,7 +494,7 @@ impl SourceInventory {
                         | DataTreeScope::Heterogeneous(_)
                 )
             })
-            .map(|(id, _)| model.exprs.get(*id).span)
+            .map(|(id, _)| model.exprs.get(id).span)
             .collect();
         inventory
             .display_expressions
@@ -490,6 +529,7 @@ impl SourceInventory {
     /// the written folding/structure pass consumes this method's work budget.
     pub(crate) fn build_from_macro_source(
         source: Arc<MacroSource>,
+        standalone: Option<&dyn Fn() -> Option<Arc<Model>>>,
         work_limit: MacroWorkLimit,
         cancellation: Option<Arc<AtomicBool>>,
     ) -> Option<Self> {
@@ -509,7 +549,7 @@ impl SourceInventory {
         });
         if result.reserve(&mut budget, source.source_revision.len()) {
             result.source_revision.clone_from(&source.source_revision);
-            result.build_inner(&source, &mut budget);
+            result.build_inner(&source, standalone, &mut budget);
         }
         if crate::engine::control::flag_cancelled(budget.cancellation().as_deref()) {
             return None;
@@ -530,7 +570,14 @@ impl SourceInventory {
         }
     }
 
-    fn build_inner(&mut self, source: &MacroSource, budget: &mut MacroBudget) {
+    fn build_inner(
+        &mut self,
+        source: &MacroSource,
+        standalone: Option<&dyn Fn() -> Option<Arc<Model>>>,
+        budget: &mut MacroBudget,
+    ) {
+        #[cfg(test)]
+        INVENTORY_BUILDS.update(|n| n + 1);
         let text = source.original.as_str();
         let normalized = source.normalized.as_str();
         // Alias retained facts; do not repeat macro scanning, normalization,
@@ -572,23 +619,60 @@ impl SourceInventory {
         if !self.reserve(budget, text.len().saturating_mul(3)) {
             return;
         }
-        let inert = inert_source_from_tokens(normalized, &self.macro_tokens);
-        self.lexical_tokens = tokenize(&inert);
-        let (model, _) = parse_expanded_controlled(
-            &inert,
-            self.lexical_tokens.clone(),
-            budget.cancellation(),
-            budget.work_limit(),
-        );
-        self.parse_passes += 1;
-        self.collect_model(text, &model, budget);
+        // The macro scanner emits exactly one copied span and EOF for a
+        // plain file. The standalone parser consumed this same normalized
+        // text and raw lexer stream. Never use an executed branch or a
+        // caller's joined, configured or interrupted model as written facts.
+        let plain = source.is_plain();
+        let masked;
+        let inert = if plain {
+            normalized
+        } else {
+            masked = inert_source_from_tokens(normalized, &self.macro_tokens);
+            masked.as_str()
+        };
+        self.original_lexed = inert == text;
+        let lexed = source.raw_lexed(inert);
+        self.lexical_tokens = lexed.tokens;
+        // Join only work this reader would perform itself. Neither macro
+        // evaluation nor a pending workspace check is needed for source help.
+        let shared = standalone.filter(|_| plain).and_then(|complete| complete());
+        if crate::engine::control::flag_cancelled(budget.cancellation().as_deref()) {
+            return;
+        }
+        let parsed;
+        let model = if let Some(model) = shared.as_deref().filter(|model| {
+            model.parse_completed
+                && !model.macro_incomplete()
+                && model.macro_type_errors.is_empty()
+                && model.incomplete_reasons.is_empty()
+                && model.analysis_context.is_none()
+                && model.macro_discarded.is_none()
+                && model.macro_work_limit == budget.work_limit()
+                && model
+                    .macro_source
+                    .as_deref()
+                    .is_some_and(|origin| std::ptr::eq(source, origin))
+                && model.source == inert
+        }) {
+            model
+        } else {
+            parsed = parse_expanded_controlled(
+                inert,
+                self.lexical_tokens.as_ref().clone(),
+                budget.cancellation(),
+                budget.work_limit(),
+            );
+            self.parse_passes += 1;
+            &parsed
+        };
+        self.collect_model(text, model, budget);
         if self.coverage_cause.is_some() {
             return;
         }
         // Keep folding's one recovery pass. The retained source rows and folds
         // consume the same recovered facts, rather than parsing per feature.
-        let mut recovery = inert.as_bytes().to_vec();
-        let mut changed = false;
+        let mut recovery = None;
         for statement in &model.statements {
             if !self.reserve(budget, 1) {
                 return;
@@ -602,28 +686,28 @@ impl SourceInventory {
                 .find(|token| {
                     token.kind == TokenKind::Ident
                         && crate::engine::language::command_skip::is_pin_statement_keyword(
-                            token.text(&inert),
+                            token.text(inert),
                         )
                         && crate::engine::language::native_line::initial_content_start(
-                            &inert,
-                            line_start(&inert, token.span.start as usize),
+                            inert,
+                            line_start(inert, token.span.start as usize),
                         ) == token.span.start as usize
                 })
             {
+                let recovery = recovery.get_or_insert_with(|| inert.as_bytes().to_vec());
                 for byte in &mut recovery[statement.span.start as usize..head.span.start as usize] {
                     if !matches!(*byte, b'\n' | b'\r') {
                         *byte = b' ';
                     }
                 }
-                changed = true;
             }
         }
-        if changed {
+        if let Some(recovery) = recovery {
             if !self.reserve(budget, text.len().saturating_mul(2)) {
                 return;
             }
             let recovery = String::from_utf8(recovery).expect("source masks preserve UTF-8");
-            let (model, _) = parse_expanded_controlled(
+            let model = parse_expanded_controlled(
                 &recovery,
                 tokenize(&recovery),
                 budget.cancellation(),
@@ -635,14 +719,60 @@ impl SourceInventory {
         if self.coverage_cause.is_some() || !self.reserve(budget, text.len()) {
             return;
         }
-        self.folds
-            .extend(comment_folds(&inert, &self.lexical_tokens));
+        if let Some(comments) = lexed.block_comments {
+            self.folds.extend(comments.iter().map(|&span| SourceFold {
+                span,
+                comment: true,
+            }));
+        } else {
+            self.folds
+                .extend(comment_folds(inert, &self.lexical_tokens));
+        }
         self.finish_items();
         self.structure_complete = true;
         self.coverage_cause = self
             .target_coverage_cause
             .as_ref()
             .map(|cause| format!("{cause} Written source rows remain available."));
+    }
+
+    /// The parser transferred a plain token stream with only direct
+    /// numeric literals changed. Assignments are opaque here.
+    /// Require that no written row owns any part of the edited literal.
+    pub(crate) fn after_literal_edit(prior: Arc<Self>, model: &Model) -> Option<Arc<Self>> {
+        let changes = &model.history.literal_edits;
+        let source = model.macro_source.as_deref()?;
+        // SourceProjection keys the old availability by a Weak pointer.
+        // A fresh Arc retires that key. An actual reader still prevents
+        // the move and keeps its old rows intact.
+        let mut rows = Arc::try_unwrap(prior).ok()?;
+        if changes.is_empty()
+            || !model.parse_completed
+            || model.macro_incomplete()
+            || !source.is_plain()
+            || !rows.structure_complete
+            || rows.coverage_cause.is_some()
+            || !source.shares_normalized_tokens(&rows.lexical_tokens)
+        {
+            return None;
+        }
+        // Each changed assignment needs a distinct enclosing opaque row,
+        // in order. Finish_items sorts written rows by their start.
+        let mut opaque = rows.opaque.iter();
+        let mut items = rows.items.iter().peekable();
+        for span in changes {
+            opaque.find(|outer| outer.start <= span.start && span.end <= outer.end)?;
+            while let Some(row) = items.next_if(|row| row.span.start < span.end) {
+                if span.start < row.span.end {
+                    return None;
+                }
+            }
+        }
+        rows.source_revision.clone_from(&source.source_revision);
+        rows.macro_tokens = Arc::clone(&source.tokens);
+        rows.sites = Arc::clone(&source.sites);
+        rows.parse_passes = 0;
+        Some(Arc::new(rows))
     }
 
     pub(crate) fn structure_complete(&self) -> bool {
@@ -667,7 +797,11 @@ impl SourceInventory {
         name: Option<String>,
     ) -> SourceItem {
         SourceItem {
-            source_id: format!("source:{}:{}:{kind:?}", span.start, span.end),
+            source_id: SourceId {
+                span,
+                kind,
+                name_at: None,
+            },
             kind,
             span,
             branch_end: None,
@@ -859,7 +993,6 @@ impl SourceInventory {
     }
 
     fn collect_model(&mut self, text: &str, model: &Model, budget: &mut MacroBudget) {
-        let mut proven = HashSet::new();
         let mut literal_dimensions = HashSet::new();
         let mut item_by_statement: Vec<Option<usize>> = vec![None; model.statements.len()];
         let mut dotted = model.dotted_statements.iter().peekable();
@@ -927,7 +1060,7 @@ impl SourceInventory {
             row.header_end = header.end;
             row.option_keyword = option_keyword;
             if complete {
-                proven.insert(statement.id);
+                item_by_statement[statement.id] = Some(self.items.len());
             }
             if statement.name == "verbatim" {
                 self.opaque.push(span);
@@ -935,9 +1068,12 @@ impl SourceInventory {
                     self.native_proof.push(span);
                 }
             }
-            item_by_statement[statement.id] = Some(self.items.len());
             self.items.push(row);
         }
+        // Fragments remain visible, but cannot own declarations, names
+        // or complete equations. Use the item index as that proof too.
+        let complete_item = |id: usize| item_by_statement.get(id).copied().flatten();
+        let proven = |id| complete_item(id).is_some();
         let statement_for_token = |order: usize| {
             let index = model
                 .statements
@@ -963,7 +1099,7 @@ impl SourceInventory {
                 return;
             }
             self.nonordinary_names.push(slot.span);
-            if statement_for_token(slot.order).is_some_and(|statement| proven.contains(&statement))
+            if statement_for_token(slot.order).is_some_and(proven)
                 && text.get(slot.span.start as usize..slot.span.end as usize)
                     == Some(model.name(slot.name))
                 && self.literal_anchor_on_path(slot.span, slot.span.start)
@@ -1028,23 +1164,17 @@ impl SourceInventory {
                     let Some(statement_id) = statement_for_token(command.parse_order) else {
                         continue;
                     };
-                    if !proven.contains(&statement_id) {
-                        continue;
-                    }
                     (statement_id, true)
                 }
                 crate::engine::language::model::NamedSlotOwner::DatabaseDeclaration => {
                     let Some(statement_id) = statement_for_token(slot.order) else {
                         continue;
                     };
-                    if !proven.contains(&statement_id) {
-                        continue;
-                    }
                     (statement_id, false)
                 }
                 _ => continue,
             };
-            let Some(item) = item_by_statement.get(statement_id).copied().flatten() else {
+            let Some(item) = complete_item(statement_id) else {
                 continue;
             };
             let name = model.name(slot.name);
@@ -1072,8 +1202,7 @@ impl SourceInventory {
         for call in &model.function_calls {
             use crate::engine::language::expr::ExprKind;
             if let ExprKind::Call { callee, .. } = &model.exprs.get(call.expr).kind
-                && statement_for_token(call.order)
-                    .is_some_and(|statement| proven.contains(&statement))
+                && statement_for_token(call.order).is_some_and(proven)
                 && !crate::engine::language::parser::is_dynare_expression_builtin(
                     model.name(*callee),
                 )
@@ -1126,9 +1255,7 @@ impl SourceInventory {
             self.command_uses.push(usage.span);
         }
         for command in &model.semi_structural_commands {
-            if !statement_for_token(command.parse_order)
-                .is_some_and(|statement| proven.contains(&statement))
-            {
+            if !statement_for_token(command.parse_order).is_some_and(proven) {
                 continue;
             }
             for option in &command.options {
@@ -1152,9 +1279,7 @@ impl SourceInventory {
             }
         }
         for external in &model.external_functions {
-            if !statement_for_token(external.parse_order)
-                .is_some_and(|statement| proven.contains(&statement))
-            {
+            if !statement_for_token(external.parse_order).is_some_and(proven) {
                 continue;
             }
             if let Some((name, span)) = external.name
@@ -1216,10 +1341,7 @@ impl SourceInventory {
             let Some(statement_id) = statement_for_token(block.parse_order) else {
                 continue;
             };
-            if !proven.contains(&statement_id) {
-                continue;
-            }
-            let Some(item) = item_by_statement.get(statement_id).copied().flatten() else {
+            let Some(item) = complete_item(statement_id) else {
                 continue;
             };
             let name = model.name(block.name);
@@ -1283,10 +1405,7 @@ impl SourceInventory {
             let Some(statement_id) = statement_for_span_start(block.span.start) else {
                 continue;
             };
-            if !proven.contains(&statement_id) {
-                continue;
-            }
-            let Some(item) = item_by_statement.get(statement_id).copied().flatten() else {
+            let Some(item) = complete_item(statement_id) else {
                 continue;
             };
             if let Some(span) = block.group_span
@@ -1318,10 +1437,7 @@ impl SourceInventory {
             let Some(statement_id) = statement_for_span_start(block.span.start) else {
                 continue;
             };
-            if !proven.contains(&statement_id) {
-                continue;
-            }
-            let Some(item) = item_by_statement.get(statement_id).copied().flatten() else {
+            let Some(item) = complete_item(statement_id) else {
                 continue;
             };
             if let Some(span) = block.group_span
@@ -1334,35 +1450,34 @@ impl SourceInventory {
                 }
             }
         }
-        for statement in &model.statements {
-            if statement.name != "occbin_constraints" {
-                continue;
-            }
-            if !proven.contains(&statement.id) {
-                continue;
-            }
-            let Some(item) = item_by_statement.get(statement.id).copied().flatten() else {
-                continue;
-            };
-            let from = model
-                .occbin_constraints
-                .partition_point(|constraint| constraint.parse_order < statement.token_range.start);
-            for constraint in model.occbin_constraints[from..]
-                .iter()
-                .take_while(|constraint| constraint.parse_order < statement.token_range.end)
-            {
-                if intersects(&self.interpolations, constraint.name_span) {
+        if !model.occbin_constraints.is_empty() {
+            for statement in &model.statements {
+                if statement.name != "occbin_constraints" {
                     continue;
                 }
-                if !self.outline_child(
-                    item,
-                    constraint.name.clone(),
-                    constraint.span,
-                    constraint.name_span,
-                    None,
-                    budget,
-                ) {
-                    return;
+                let Some(item) = complete_item(statement.id) else {
+                    continue;
+                };
+                let from = model.occbin_constraints.partition_point(|constraint| {
+                    constraint.parse_order < statement.token_range.start
+                });
+                for constraint in model.occbin_constraints[from..]
+                    .iter()
+                    .take_while(|constraint| constraint.parse_order < statement.token_range.end)
+                {
+                    if intersects(&self.interpolations, constraint.name_span) {
+                        continue;
+                    }
+                    if !self.outline_child(
+                        item,
+                        constraint.name.clone(),
+                        constraint.span,
+                        constraint.name_span,
+                        None,
+                        budget,
+                    ) {
+                        return;
+                    }
                 }
             }
         }
@@ -1408,10 +1523,7 @@ impl SourceInventory {
             let Some(statement_id) = statement_for_span_start(span.start) else {
                 continue;
             };
-            if !proven.contains(&statement_id) {
-                continue;
-            }
-            let Some(item) = item_by_statement.get(statement_id).copied().flatten() else {
+            let Some(item) = complete_item(statement_id) else {
                 continue;
             };
             let head = match head {
@@ -1547,6 +1659,14 @@ impl SourceInventory {
                 owner: None,
             });
         }
+        // Only declarations and equations remain. Keep hover's retained
+        // array close to the parser's row count on ordinary files. Recovery
+        // or interpolation can hide many rows, so cap the estimate too.
+        if self.interpolations.is_empty() && self.directive_spans.is_empty() {
+            let rows = model.written_declarations.len() + model.written_equations.len();
+            let available = budget.remaining_work() / std::mem::size_of::<SourceItem>();
+            self.items.reserve_exact(rows.min(available).min(8192));
+        }
         for (declaration_index, declaration) in model.written_declarations.iter().enumerate() {
             if !self.reserve(
                 budget,
@@ -1555,7 +1675,7 @@ impl SourceInventory {
             ) {
                 return;
             }
-            if !proven.contains(&declaration.statement_id) {
+            if !proven(declaration.statement_id) {
                 continue;
             }
             let target = declaration.declaration.span;
@@ -1614,7 +1734,7 @@ impl SourceInventory {
             let Some(span) = token_span(model, &equation.token_range) else {
                 continue;
             };
-            let complete = proven.contains(&equation.statement_id) && self.local_span(span, false);
+            let complete = proven(equation.statement_id) && self.local_span(span, false);
             let mut row = self.item(
                 if complete {
                     SourceItemKind::Equation
@@ -1710,7 +1830,9 @@ impl SourceInventory {
     }
 
     fn finish_items(&mut self) {
-        self.items.sort_by_key(|row| {
+        // Stable order matters for duplicate recovery rows. Sort compact
+        // keys and indices so the scratch array does not copy full items.
+        self.items.sort_by_cached_key(|row| {
             (
                 row.span.start,
                 std::cmp::Reverse(row.span.end),
@@ -1920,7 +2042,10 @@ impl SourceInventory {
             return Some(owner.clone());
         }
         Some(SourceItem {
-            source_id: format!("{}:name:{}", owner.source_id, site.span.start),
+            source_id: SourceId {
+                name_at: Some(site.span.start),
+                ..owner.source_id
+            },
             kind: SourceItemKind::Declaration,
             span: site.span,
             selection: site.span,
@@ -2130,7 +2255,14 @@ fn next_line(text: &str, offset: usize) -> usize {
         .map_or(text.len(), |index| offset + index + 1)
 }
 
+#[cfg(test)]
+thread_local! {
+    static REPEATED_FOLD_BYTES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 fn comment_folds(text: &str, tokens: &[Token]) -> Vec<SourceFold> {
+    #[cfg(test)]
+    REPEATED_FOLD_BYTES.update(|n| n + text.len());
     let strings: Vec<_> = tokens
         .iter()
         .filter(|token| matches!(token.kind, TokenKind::String | TokenKind::Latex))
@@ -2178,8 +2310,170 @@ mod tests {
     fn inventory(text: &str) -> SourceInventory {
         let source = MacroSource::build(Arc::new(text.to_owned()), &mut MacroBudget::new())
             .expect("test source macro scan should succeed");
-        SourceInventory::build_from_macro_source(source, Default::default(), None)
+        SourceInventory::build_from_macro_source(source, None, Default::default(), None)
             .expect("test inventory should not be canceled")
+    }
+
+    #[test]
+    fn comment_folds_follow_the_lexed_boundaries_without_a_second_scan() {
+        // A folding request used to revisit every byte after lexing.
+        // Embedded markers must not hide a real fold or create one.
+        for eol in ["\n", "\r\n", "\r"] {
+            for count in [0, 1, 27, 513] {
+                let mut text = format!(
+                    "var y $/* no */$ (long_name='/* no */');{eol}% /* fake{eol}// /* fake{eol}"
+                );
+                let mut expected = Vec::new();
+                for i in 0..count {
+                    let start = text.len();
+                    text.push_str(&format!("/* β{i} {eol} ' % // */"));
+                    expected.push(Span::new(start, text.len()));
+                    text.push_str(eol);
+                }
+                text.push_str("model; y=y(-1); end; /* unfinished");
+                REPEATED_FOLD_BYTES.set(0);
+                let result = inventory(&text);
+                let spans: Vec<_> = result
+                    .folds
+                    .iter()
+                    .filter(|fold| fold.comment)
+                    .map(|fold| fold.span)
+                    .collect();
+                assert_eq!(spans, expected, "{count} with {eol:?}");
+                if count <= 27 {
+                    assert_eq!(REPEATED_FOLD_BYTES.get(), 0, "{count} with {eol:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_comment_spans_match_the_fallback_through_relex_and_masking() {
+        // A normalized or masked read must not pick up comments belonging
+        // to another token stream. Quotes and dormant directives can hide
+        // markers that a raw substring search would mistake for folds.
+        for eol in ["\n", "\r\n", "\r"] {
+            for first in ["// /* line", "/* lead */", "@#if true", "x = '/*';", "$/*$"] {
+                for second in ["% */", "/* real */", "'*/'", "@{i}", "@#endif"] {
+                    let text = format!("{first}{eol}{second}{eol}/* tail{eol}*/");
+                    let source =
+                        MacroSource::build(Arc::new(text.clone()), &mut MacroBudget::new())
+                            .unwrap();
+                    let raw = source.raw_tokens(&text);
+                    let inert = inert_source_from_tokens(&source.normalized, &source.tokens);
+                    let lexed = source.raw_lexed(&inert);
+                    let expected = comment_folds(&inert, &lexed.tokens);
+                    let result = SourceInventory::build_from_macro_source(
+                        Arc::clone(&source),
+                        None,
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap();
+                    let spans: Vec<_> =
+                        result.folds.iter().copied().filter(|f| f.comment).collect();
+                    assert_eq!(spans, expected, "{text:?}");
+                    assert!(Arc::ptr_eq(&raw, &source.raw_tokens(&text)));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn source_order_does_not_copy_the_whole_row_array() {
+        // Sorting declarations and their parents used scratch storage for
+        // full rows. Keep the original order of ties when deduplicating.
+        use crate::retained_memory::{Owner, Scope};
+        for n in [127, 513, 1083] {
+            let names = (0..n).map(|i| format!("y{i}")).collect::<Vec<_>>();
+            let mut result = inventory(&format!("var {}; model; y0=y1; end;", names.join(" ")));
+            let expected = result.items.clone();
+            assert!(expected.len() >= n);
+            result.items.rotate_left(n / 2);
+            let mut duplicate = result.items[0].clone();
+            duplicate.outline_name = Some("later duplicate".into());
+            result.items.push(duplicate);
+            let owner = Owner::new();
+            {
+                let _scope = Scope::enter(owner.clone());
+                result.finish_items();
+            }
+            assert_eq!(result.items, expected);
+            let bytes = owner.peak_bytes();
+            assert!(
+                bytes <= (n + 4) * 32 + 512,
+                "{bytes} bytes to order {n} declarations"
+            );
+        }
+    }
+
+    #[test]
+    fn known_source_rows_bound_unused_inventory_capacity() {
+        // Hover keeps these rows live. A few declarations or equations
+        // crossing a growth boundary used to leave half the array empty.
+        for n in [33, 257, 1030] {
+            let names = (0..n).map(|i| format!("y{i}")).collect::<Vec<_>>();
+            for equations in [false, true] {
+                let mut text = format!("var {};\n", names.join(" "));
+                if equations {
+                    text.push_str("model;\n");
+                    for name in &names {
+                        text.push_str(&format!("{name}={name}(-1);\n"));
+                    }
+                    text.push_str("end;");
+                }
+                let result = inventory(&text);
+                assert!(result.structure_complete());
+                assert_eq!(
+                    result
+                        .items
+                        .iter()
+                        .filter(|row| row.kind == SourceItemKind::Equation)
+                        .count(),
+                    if equations { n } else { 0 }
+                );
+                assert!(result.items.len() >= n);
+                assert!(
+                    result.items.capacity() <= result.items.len() * 5 / 4,
+                    "{} slots for {} rows",
+                    result.items.capacity(),
+                    result.items.len()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn source_identity_needs_no_string_until_a_row_is_requested() {
+        // Ordinary hover retains thousands of items without projecting
+        // source IDs. Projection must keep the original byte coordinates.
+        use crate::retained_memory::{Owner, Scope};
+        let inventory = SourceInventory::empty();
+        for start in [0, 7, 1000, 99999, u32::MAX - 3] {
+            let span = Span {
+                start,
+                end: start + 3,
+            };
+            for kind in [
+                SourceItemKind::Declaration,
+                SourceItemKind::Equation,
+                SourceItemKind::MacroDefinition,
+            ] {
+                let owner = Owner::new();
+                let used = owner.bytes();
+                let row = {
+                    let _scope = Scope::enter(owner.clone());
+                    inventory.item(kind, span, span, None)
+                };
+                assert_eq!(owner.bytes(), used, "{kind:?} at {start}");
+                assert_eq!(
+                    row.source_id.render(),
+                    format!("source:{start}:{}:{kind:?}", span.end)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2188,9 +2482,13 @@ mod tests {
         let small = "pac_model(kind=dl);";
         let source =
             MacroSource::build(Arc::new(small.to_owned()), &mut MacroBudget::new()).unwrap();
-        let stopped =
-            SourceInventory::build_from_macro_source(source, MacroWorkLimit::new(1).unwrap(), None)
-                .unwrap();
+        let stopped = SourceInventory::build_from_macro_source(
+            source,
+            None,
+            MacroWorkLimit::new(1).unwrap(),
+            None,
+        )
+        .unwrap();
         assert!(!stopped.structure_complete());
         assert!(
             stopped
@@ -2223,12 +2521,20 @@ mod tests {
         let text = Arc::new("@#define FLAG = 0\r\nvar y;\rmodel;\r\ny=0;\rend;\n".to_owned());
         let shared = MacroSource::build(text, &mut MacroBudget::new()).unwrap();
         assert!(!shared.sites.is_empty());
-        let first =
-            SourceInventory::build_from_macro_source(Arc::clone(&shared), Default::default(), None)
-                .unwrap();
-        let second =
-            SourceInventory::build_from_macro_source(Arc::clone(&shared), Default::default(), None)
-                .unwrap();
+        let first = SourceInventory::build_from_macro_source(
+            Arc::clone(&shared),
+            None,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let second = SourceInventory::build_from_macro_source(
+            Arc::clone(&shared),
+            None,
+            Default::default(),
+            None,
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(&first.macro_tokens, &shared.tokens));
         assert!(Arc::ptr_eq(&first.sites, &shared.sites));
         assert!(Arc::ptr_eq(&first.macro_tokens, &second.macro_tokens));
@@ -2249,17 +2555,25 @@ mod tests {
         let byte = text.find("log(y)").unwrap() as u32;
         let shared = MacroSource::build(text, &mut MacroBudget::new()).unwrap();
         assert!(shared.syntax_refusal.is_some());
-        let complete =
-            SourceInventory::build_from_macro_source(Arc::clone(&shared), Default::default(), None)
-                .unwrap();
+        let complete = SourceInventory::build_from_macro_source(
+            Arc::clone(&shared),
+            None,
+            Default::default(),
+            None,
+        )
+        .unwrap();
         assert!(complete.structure_complete());
         assert!(!complete.targets_complete());
         assert!(complete.structure_cause().is_none());
         assert!(complete.target_coverage_cause.is_some());
         assert_eq!(complete.context(byte).unwrap().language, "model_expression");
-        let partial =
-            SourceInventory::build_from_macro_source(shared, MacroWorkLimit::new(1).unwrap(), None)
-                .unwrap();
+        let partial = SourceInventory::build_from_macro_source(
+            shared,
+            None,
+            MacroWorkLimit::new(1).unwrap(),
+            None,
+        )
+        .unwrap();
         assert!(!partial.structure_complete());
         assert!(!partial.targets_complete());
         assert!(
@@ -2468,6 +2782,7 @@ mod tests {
             MacroSource::build(Arc::new("var y;".to_owned()), &mut MacroBudget::new()).unwrap();
         let source = SourceInventory::build_from_macro_source(
             macro_source.clone(),
+            None,
             MacroWorkLimit::new(1).unwrap(),
             None,
         )
@@ -2476,8 +2791,13 @@ mod tests {
         assert!(source.items.is_empty());
         let flag = Arc::new(AtomicBool::new(true));
         assert!(
-            SourceInventory::build_from_macro_source(macro_source, Default::default(), Some(flag))
-                .is_none()
+            SourceInventory::build_from_macro_source(
+                macro_source,
+                None,
+                Default::default(),
+                Some(flag)
+            )
+            .is_none()
         );
     }
 
