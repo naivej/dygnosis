@@ -514,6 +514,58 @@ fn identical_setup_produces_no_changes_or_solver_claims() {
     assert!(!diff.to_string().contains("computed"));
 }
 
+const OPTION_MODEL: &str = "var y; varexo e; model; y=e; end; ";
+
+fn option_neighbours(mut visit: impl FnMut(&str, &str, &str, &str, &str, bool)) {
+    // The 7.2 mshocks and shock_paths lists use adjacent options in either
+    // order. A comma valid in other shock forms is a syntax error here.
+    for (block, flag, form) in [
+        ("mshocks", "relative_to_initval", "scheduled_shock"),
+        ("mshocks", "overwrite", "scheduled_shock"),
+        ("shock_paths", "overwrite", "shock_path"),
+    ] {
+        for learnt in [2, 5] {
+            for delimiter in [" ", "\t", "\r\n", ",", ",\n"] {
+                for reversed in [false, true] {
+                    let time = format!("learnt_in={learnt}");
+                    let (a, b) = if reversed {
+                        (flag, time.as_str())
+                    } else {
+                        (time.as_str(), flag)
+                    };
+                    let source = format!(
+                        "{OPTION_MODEL}{block}({a}{delimiter}{b}); var e; periods {}; values 1.2; end;",
+                        learnt + 1
+                    );
+                    visit(
+                        &source,
+                        block,
+                        flag,
+                        form,
+                        &learnt.to_string(),
+                        !delimiter.contains(','),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn accepted_shock_options_survive_model_comparison_in_either_order() {
+    option_neighbours(|source, block, flag, form, learnt, accepted| {
+        if !accepted {
+            return;
+        }
+        let diff = compare(OPTION_MODEL, source);
+        let after = &row(&diff, form, "e")["after"];
+        assert_eq!(after["block"], block, "{source}");
+        assert_eq!(after[flag], true, "{source}");
+        assert_eq!(after["learnt_in"]["text"], learnt, "{source}");
+        assert_eq!(after["values"][0], "1.2", "{source}");
+    });
+}
+
 #[test]
 fn installed_dynare_accepts_compare_option_neighbours() {
     use std::path::Path;
@@ -535,56 +587,33 @@ fn installed_dynare_accepts_compare_option_neighbours() {
         nonce
     ));
     std::fs::create_dir(&directory).expect("create isolated probe directory");
-    let prefix = "var y; varexo e; model; y=e; end; ";
-    let probes = [
-        (
-            "mshocks_ok.mod",
-            "mshocks(learnt_in=2 relative_to_initval); var e; periods 3; values 1.2; end;",
-            true,
-        ),
-        (
-            "mshocks_comma.mod",
-            "mshocks(learnt_in=2,relative_to_initval); var e; periods 3; values 1.2; end;",
-            false,
-        ),
-        (
-            "paths_ok.mod",
-            "shock_paths(learnt_in=2 overwrite); var e; periods 3; values 2; end;",
-            true,
-        ),
-        (
-            "paths_comma.mod",
-            "shock_paths(learnt_in=2,overwrite); var e; periods 3; values 2; end;",
-            false,
-        ),
-    ];
     let mut results = Vec::new();
-    for (name, body, accepted) in probes {
-        std::fs::write(directory.join(name), format!("{prefix}{body}"))
-            .expect("write compare probe");
+    option_neighbours(|source, _, _, _, _, accepted| {
+        let name = format!("options_{}.mod", results.len());
+        std::fs::write(directory.join(&name), source).expect("write compare probe");
         let output = Command::new(binary)
             .current_dir(&directory)
-            .arg(name)
+            .arg(&name)
             .arg("json=check")
             .arg("onlyjson")
             .output()
             .expect("run Dynare 7.2");
-        results.push((name, accepted, output));
-    }
+        results.push((source.to_owned(), accepted, output));
+    });
     let resolved = directory.canonicalize().expect("probe directory");
     assert!(resolved.starts_with(&temp_root));
     std::fs::remove_dir_all(&resolved).expect("remove isolated probe directory");
-    for (name, accepted, output) in results {
+    for (source, accepted, output) in results {
         let message = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.status.success(), accepted, "{name}: {message}");
+        assert_eq!(output.status.success(), accepted, "{source}: {message}");
         if !accepted {
             assert!(
                 message.contains("syntax error, unexpected COMMA"),
-                "{name}: {message}"
+                "{source}: {message}"
             );
         }
     }

@@ -507,3 +507,36 @@ fn installed_dynare_accepts_compare_context_neighbours() {
         }
     }
 }
+
+#[test]
+fn a_shared_path_baseline_changes_once_independent_of_read_count_and_order() {
+    // A shared source change was repeated for each path that read it.
+    for count in [1, 2, 7] {
+        let mut targets: Vec<_> = (1..=count).map(|n| format!("u{n}")).collect();
+        for _ in 0..2 {
+            let rows = targets
+                .iter()
+                .enumerate()
+                .map(|(n, target)| format!("var {target}; periods {}; values initval.e;\n", n + 1))
+                .collect::<String>();
+            let before = format!(
+                "varexo e unused {};\ninitval; e=1; unused=2; end;\nshock_paths;\n{rows}end;",
+                targets.join(" ")
+            );
+            let after = before.replace("e=1; unused=2", "e=3; unused=4");
+            let diff = compare(&before, &after);
+            assert_eq!(changes(&diff, "shock_context").len(), 1, "{diff}");
+            let change = context(&diff, "baseline", "e");
+            assert_eq!(change["before"]["values"][0], "1");
+            assert_eq!(change["after"]["values"][0], "3");
+            assert!(
+                changes(
+                    &compare(&before, &before.replace("unused=2", "unused=4")),
+                    "shock_context"
+                )
+                .is_empty()
+            );
+            targets.reverse();
+        }
+    }
+}

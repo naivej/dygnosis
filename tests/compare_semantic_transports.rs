@@ -83,44 +83,53 @@ async fn changed_statement_cards_keep_comments_plain_and_source_targets_intact()
     }
 }
 
-// Guards paired assignments opening their own line rather than the block opener.
+// A changed assignment opens at its own location, even when only one side moved.
 #[tokio::test]
 async fn paired_state_sources_select_the_changed_instruction() {
-    let before = "var y;\nvarexo e;\ninitval;\ny = 0.5;\ne = 0.1;\nend;\n";
-    let after = format!(
-        "// shifted source\n{}",
-        before.replace("0.5", "1").replace("0.1", "0.2")
-    );
-    let (service, _) = new_service();
-    let live = current(service.inner(), before, &after).await;
-    let historical = compare_captured_snapshots(
-        captured("before", before),
-        captured("after", &after),
-        SnapshotCoordinates::Lsp,
-    );
-    for (diff, navigation) in [
-        (&live, &live["navigation"]),
-        (&historical["diff"], &historical["navigation"]),
-    ] {
-        let rows = diff["semantic"]["rows"].as_array().unwrap();
-        for (target, line) in [("y", 3), ("e", 4)] {
-            let row = rows
-                .iter()
-                .find(|row| row["name"] == target && row["before"]["context"]["name"] == "initval")
-                .expect("paired initial assignment");
-            assert_eq!(row["change"], "changed", "{row}");
-            let nav = navigation["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|nav| nav["id"] == row["pointer"])
-                .unwrap();
-            for (side, line) in [("before", line), ("after", line + 1)] {
-                assert_eq!(
-                    nav[side]["written_locations"][0]["range"]["start"],
-                    json!({"line":line,"character":0}),
-                    "{target} {side}: {nav}"
-                );
+    for shift in [0, 1, 3] {
+        for (indent, ending) in [("", "\n"), ("  ", "\r\n"), ("\t", "\n")] {
+            let before =
+                format!("var y;\nvarexo e;\ninitval;\n{indent}y = 0.5;\n{indent}e = 0.1;\nend;\n")
+                    .replace('\n', ending);
+            let after = format!(
+                "{}{}",
+                format!("// shifted 😀{ending}").repeat(shift),
+                before.replace("0.5", "1").replace("0.1", "0.2")
+            );
+            let (service, _) = new_service();
+            let live = current(service.inner(), &before, &after).await;
+            let historical = compare_captured_snapshots(
+                captured("before", &before),
+                captured("after", &after),
+                SnapshotCoordinates::Lsp,
+            );
+            for (diff, navigation) in [
+                (&live, &live["navigation"]),
+                (&historical["diff"], &historical["navigation"]),
+            ] {
+                let rows = diff["semantic"]["rows"].as_array().unwrap();
+                for (target, line) in [("y", 3), ("e", 4)] {
+                    let row = rows
+                        .iter()
+                        .find(|row| {
+                            row["name"] == target && row["before"]["context"]["name"] == "initval"
+                        })
+                        .expect("paired initial assignment");
+                    assert_eq!(row["change"], "changed", "{row}");
+                    let nav = navigation["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|nav| nav["id"] == row["pointer"])
+                        .unwrap();
+                    for (side, line) in [("before", line), ("after", line + shift)] {
+                        assert_eq!(
+                            nav[side]["written_locations"][0]["range"]["start"],
+                            json!({"line":line,"character":indent.len()}),
+                            "{target} {side}: {nav}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -129,27 +138,46 @@ async fn paired_state_sources_select_the_changed_instruction() {
 // Guards terminal instructions getting duplicate shock and state owners.
 #[test]
 fn terminal_assignments_have_one_owner() {
-    let before = "var y; varexo e;\nendval;\ny=0.5;\ne=0.1;\nend;";
-    let after = before.replace("0.5", "1").replace("0.1", "0.2");
-    let result = dynare_compare_models(before, &after, None, None, None, None, None);
-    let rows: Vec<_> = result["semantic"]["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["before"]["scope"]["block"] == "endval")
-        .collect();
-    assert_eq!(rows.len(), 2, "one owner per terminal assignment: {rows:?}");
-    for (target, line) in [("y", 3), ("e", 4)] {
-        let row = rows.iter().find(|row| row["name"] == target).unwrap();
-        assert_eq!(row["change"], "changed");
-        let nav = result["navigation"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|nav| nav["id"] == row["pointer"])
-            .unwrap();
-        for side in ["before", "after"] {
-            assert_eq!(nav[side]["written_locations"][0]["line"], line, "{nav}");
+    for assignments in [["y=0.5;", "e=0.1;"], ["e=0.1;", "y=0.5;"]] {
+        for changed in 1..=3 {
+            let before = format!(
+                "var y; varexo e;\nendval;\n{}\nend;",
+                assignments.join("\n")
+            );
+            let mut after = before.clone();
+            let mut targets = Vec::new();
+            for (index, assignment) in assignments.iter().enumerate() {
+                if changed & (1 << index) != 0 {
+                    let name = assignment.split_once('=').unwrap().0;
+                    after = after.replace(assignment, &format!("{name}=1;"));
+                    targets.push((name, index + 3));
+                }
+            }
+            let result = dynare_compare_models(&before, &after, None, None, None, None, None);
+            let rows: Vec<_> = result["semantic"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["before"]["scope"]["block"] == "endval")
+                .collect();
+            assert_eq!(
+                rows.len(),
+                targets.len(),
+                "one owner per terminal assignment: {rows:?}"
+            );
+            for (target, line) in targets {
+                let row = rows.iter().find(|row| row["name"] == target).unwrap();
+                assert_eq!(row["change"], "changed");
+                let nav = result["navigation"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|nav| nav["id"] == row["pointer"])
+                    .unwrap();
+                for side in ["before", "after"] {
+                    assert_eq!(nav[side]["written_locations"][0]["line"], line, "{nav}");
+                }
+            }
         }
     }
 }
@@ -172,33 +200,40 @@ async fn missing_symbol_source_uses_corresponding_declaration() {
             "varexobs" => "varexo existing extra;",
             _ => "",
         };
-        let plain = format!("// source\n{declarations}\n  {keyword} existing;\n");
-        let changed = plain.replace("existing;", "existing extra;");
-        for (before, after, missing) in [
-            (plain.as_str(), changed.as_str(), "before"),
-            (changed.as_str(), plain.as_str(), "after"),
+        for (leading, indent) in [
+            ("// source\n", "  "),
+            ("// 😀\r\n// source\r\n", "\t"),
+            ("", ""),
         ] {
-            let (service, _) = new_service();
-            let result = current(service.inner(), before, after).await;
-            let row = result["semantic"]["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["family"] == family && row["name"] == "extra")
-                .expect("added or removed declaration");
-            let nav = result["navigation"]["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|nav| nav["id"] == row["pointer"])
-                .unwrap();
-            assert!(nav[missing].is_null());
-            let target = nav["block_openers"][missing].as_object();
-            assert_eq!(
-                target.map(|target| &target["written_locations"][0]["range"]["start"]),
-                Some(&json!({"line":2,"character":2})),
-                "{keyword}: {nav}"
-            );
+            let plain = format!("{leading}{declarations}\n{indent}{keyword} existing;\n");
+            let line = leading.matches('\n').count() + 1;
+            let changed = plain.replace("existing;", "existing extra;");
+            for (before, after, missing) in [
+                (plain.as_str(), changed.as_str(), "before"),
+                (changed.as_str(), plain.as_str(), "after"),
+            ] {
+                let (service, _) = new_service();
+                let result = current(service.inner(), before, after).await;
+                let row = result["semantic"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["family"] == family && row["name"] == "extra")
+                    .expect("added or removed declaration");
+                let nav = result["navigation"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|nav| nav["id"] == row["pointer"])
+                    .unwrap();
+                assert!(nav[missing].is_null());
+                let target = nav["block_openers"][missing].as_object();
+                assert_eq!(
+                    target.map(|target| &target["written_locations"][0]["range"]["start"]),
+                    Some(&json!({"line":line,"character":indent.len()})),
+                    "{keyword}: {nav}"
+                );
+            }
         }
     }
 }
@@ -268,32 +303,36 @@ async fn declaration_context_requires_unambiguous_statement_correspondence() {
 // corresponding block still exists but has no paired child change.
 #[tokio::test]
 async fn missing_side_source_uses_corresponding_block_opener() {
-    let plain = "var y c;\nmodel; y=1; c=y; end;\n\ninitval;\n y=1;\nend;\n";
-    let changed = plain.replace(" y=1;\nend;", " y=1;\n c=2;\nend;");
-    for (before, after, missing) in [
-        (plain, changed.as_str(), "before"),
-        (changed.as_str(), plain, "after"),
-    ] {
-        let (service, _) = new_service();
-        let result = current(service.inner(), before, after).await;
-        let row = result["semantic"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["family"] == "steady_state" && row[missing].is_null())
-            .expect("one-sided initial value");
-        let nav = result["navigation"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|nav| nav["id"] == row["pointer"])
-            .unwrap();
-        assert!(nav[missing].is_null(), "the child must stay absent");
-        assert_eq!(
-            nav["block_openers"][missing]["written_locations"][0]["range"]["start"],
-            json!({"line": 3, "character": 0}),
-            "{nav}"
-        );
+    for (padding, indent) in [("\n", ""), ("// π 😀\r\n\r\n", "    "), ("", "\t")] {
+        let plain =
+            format!("var y c;\nmodel; y=1; c=y; end;\n{padding}{indent}initval;\n y=1;\nend;\n");
+        let line = padding.matches('\n').count() + 2;
+        let changed = plain.replace(" y=1;\nend;", " y=1;\n c=2;\nend;");
+        for (before, after, missing) in [
+            (plain.as_str(), changed.as_str(), "before"),
+            (changed.as_str(), plain.as_str(), "after"),
+        ] {
+            let (service, _) = new_service();
+            let result = current(service.inner(), before, after).await;
+            let row = result["semantic"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["family"] == "steady_state" && row[missing].is_null())
+                .expect("one-sided initial value");
+            let nav = result["navigation"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|nav| nav["id"] == row["pointer"])
+                .unwrap();
+            assert!(nav[missing].is_null(), "the child must stay absent");
+            assert_eq!(
+                nav["block_openers"][missing]["written_locations"][0]["range"]["start"],
+                json!({"line": line, "character": indent.len()}),
+                "{nav}"
+            );
+        }
     }
 }
 
@@ -430,34 +469,58 @@ fn context_targets_keep_include_identity_and_absent_statements_unlinked() {
 // the plain counterpart's body already owns all of its tokens.
 #[test]
 fn block_option_edits_keep_both_accepted_parents() {
-    for (plain, option) in [
-        ("var y; model; y=1; end;", "model(cutoff=1e-12)"),
-        ("var y; model; y=1; end;", "model(mfs=1)"),
-    ] {
-        let block = option.split('(').next().unwrap();
-        let changed = plain.replace(&format!("{block};"), &format!("{option};"));
-        for (before, after) in [(plain, changed.as_str()), (changed.as_str(), plain)] {
-            let result = dynare_compare_models(before, after, None, None, None, None, None);
-            let rows: Vec<_> = result["semantic"]["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| {
-                    ["before", "after"]
+    for equation in ["y=1;", "[name='Y'] y=1;", "// comment\ny=1;"] {
+        let source = format!("var y; model; {equation} end;");
+        let plain = source.as_str();
+        for option in ["model(cutoff=1e-12)", "model(mfs=1)", "model(linear)"] {
+            let block = option.split('(').next().unwrap();
+            let changed = plain.replace(&format!("{block};"), &format!("{option};"));
+            for (before, after) in [(plain, changed.as_str()), (changed.as_str(), plain)] {
+                let result = dynare_compare_models(before, after, None, None, None, None, None);
+                let rows: Vec<_> = result["semantic"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| {
+                        ["before", "after"]
+                            .iter()
+                            .any(|side| row[side]["context"]["name"] == block)
+                    })
+                    .collect();
+                assert_eq!(rows.len(), 1, "{before} -> {after}: {rows:?}");
+                assert_eq!(rows[0]["change"], "changed", "{rows:?}");
+                // Linear is owned by a retained boolean, including the implicit
+                // false side. Other options belong to the full instruction.
+                if option == "model(linear)" {
+                    let field = rows[0]["fields"]
+                        .as_array()
+                        .unwrap()
                         .iter()
-                        .any(|side| row[side]["context"]["name"] == block)
-                })
-                .collect();
-            assert_eq!(rows.len(), 1, "{before} -> {after}: {rows:?}");
-            assert_eq!(rows[0]["change"], "changed", "{rows:?}");
-            let text = rows[0]["expressions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|expression| expression["field"] == "statement_text")
-                .unwrap();
-            assert!(text["before"]["text"].as_str().unwrap().contains("y=1;"));
-            assert!(text["after"]["text"].as_str().unwrap().contains("y=1;"));
+                        .find(|f| f["name"] == "is_linear")
+                        .unwrap();
+                    for (side, source) in [("before", before), ("after", after)] {
+                        assert_eq!(
+                            field[side]["value"]["value"],
+                            source.contains(option),
+                            "{rows:?}"
+                        );
+                    }
+                    continue;
+                }
+                let text = rows[0]["expressions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|expression| expression["field"] == "statement_text")
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing statement text for {before} -> {after}: {}",
+                            rows[0]
+                        )
+                    });
+                assert!(text["before"]["text"].as_str().unwrap().contains("y=1;"));
+                assert!(text["after"]["text"].as_str().unwrap().contains("y=1;"));
+            }
         }
     }
 }
@@ -487,37 +550,40 @@ fn estimation_lists_share_the_complete_command_owner() {
             "irf_shocks",
         ),
     ] {
-        let before = format!("{BASE}{instruction}");
-        let after = format!("{BASE}{}", instruction.replace(from, to));
-        let result = dynare_compare_models(&before, &after, None, None, None, None, None);
-        let rows: Vec<_> = result["semantic"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| {
-                ["before", "after"]
-                    .iter()
-                    .any(|side| row[side]["context"]["name"] == "estimation")
-            })
-            .collect();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["change"], "changed");
-        assert!(
-            rows[0]["fields"]
+        for order in [1, 2, 3] {
+            let instruction = instruction.replace("order=1", &format!("order={order}"));
+            let before = format!("{BASE}{instruction}");
+            let after = format!("{BASE}{}", instruction.replace(from, to));
+            let result = dynare_compare_models(&before, &after, None, None, None, None, None);
+            let rows: Vec<_> = result["semantic"]["rows"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|field| field["name"] == named_field && field["changed"] == true),
-            "{rows:?}"
-        );
-        let text = rows[0]["expressions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|expression| expression["field"] == "statement_text")
-            .unwrap();
-        assert_eq!(text["before"]["text"], instruction);
-        assert_eq!(text["after"]["text"], instruction.replace(from, to));
+                .filter(|row| {
+                    ["before", "after"]
+                        .iter()
+                        .any(|side| row[side]["context"]["name"] == "estimation")
+                })
+                .collect();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["change"], "changed");
+            assert!(
+                rows[0]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field["name"] == named_field && field["changed"] == true),
+                "{rows:?}"
+            );
+            let text = rows[0]["expressions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|expression| expression["field"] == "statement_text")
+                .unwrap();
+            assert_eq!(text["before"]["text"], instruction);
+            assert_eq!(text["after"]["text"], instruction.replace(from, to));
+        }
     }
 }
 

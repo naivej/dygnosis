@@ -401,3 +401,35 @@ fn ambiguous_heterogeneous_rows_stay_added_and_removed() {
         1
     );
 }
+
+#[test]
+fn a_shock_matches_only_its_own_dimension_in_both_directions() {
+    // Identically named shocks in different dimensions (or aggregate) must
+    // survive as a removal and an addition, never one changed value.
+    let model = |dim: Option<&str>, value: u32| {
+        let option = dim
+            .map(|d| format!("(heterogeneity={d})"))
+            .unwrap_or_default();
+        format!(
+            "heterogeneity_dimension d, households;\nvarexo{option} eps;\nshocks{option};\nvar eps = {value};\nend;\n"
+        )
+    };
+    let dimensions = [None, Some("d"), Some("households")];
+    for old in dimensions {
+        for new in dimensions {
+            for (a, b) in [(1, 2), (2, 1)] {
+                let diff = compare(&model(old, a), &model(new, b));
+                let changes = rows(&diff);
+                assert_eq!(changes.len(), if old == new { 1 } else { 2 }, "{diff}");
+                for (side, name, value, dim) in
+                    [("before", "removed", a, old), ("after", "added", b, new)]
+                {
+                    let action = if old == new { "changed" } else { name };
+                    let row = changes.iter().find(|row| row["change"] == action).unwrap();
+                    assert_eq!(side_dimension(row, side).as_deref(), dim, "{diff}");
+                    assert_eq!(row[side]["values"][0], value.to_string(), "{diff}");
+                }
+            }
+        }
+    }
+}

@@ -199,3 +199,78 @@ async fn historical_capture_uses_the_model_roots_current_work_setting() {
     assert_eq!(completed["state"], "result", "{completed}");
     assert_eq!(completed["inputs"]["before"]["macro_work_limit"], 100000);
 }
+
+async fn comparison_with_trees(server: &Backend, request: Value, reuse: Value) -> Value {
+    server
+        .execute_command(ExecuteCommandParams {
+            command: "dynare/compareModelSnapshots".into(),
+            arguments: vec![request, json!({"reuse_manifests":reuse})],
+            work_done_progress_params: Default::default(),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tree_reuse_has_the_same_results_as_resending_every_file_and_never_crosses_inputs() {
+    // One manifest can serve many active include rounds. Reuse must never
+    // accept the other side's spelling, suppress a source failure, or change
+    // the response a client using the original full request would receive.
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let mut complete = json!({"schema_version":1, "before":historical("before",1,true),
+                              "after":historical("after",2,true)});
+    let initial = json!({"schema_version":1, "before":historical("before",1,false),
+                         "after":historical("after",2,false)});
+    let expected = command(server, "dynare/compareModelSnapshots", complete.clone()).await;
+    assert_eq!(expected["state"], "result");
+    let plain = command(server, "dynare/compareModelSnapshots", initial.clone()).await;
+    assert_eq!(plain["state"], "needs_sources");
+    assert!(plain.get("manifest_id").is_none());
+    for side in ["before", "after"] {
+        complete[side]["manifest"] = json!({});
+    }
+    for side in ["before", "after"] {
+        for field in [
+            "input_id",
+            "repository_uri",
+            "commit",
+            "root_file",
+            "manifest",
+        ] {
+            let pending = comparison_with_trees(server, initial.clone(), json!(true)).await;
+            assert_eq!(pending["requests"], plain["requests"]);
+            let id = pending["manifest_id"].as_str().expect("tree was retained");
+            let mut wrong = complete.clone();
+            wrong[side][field] = match field {
+                "manifest" => initial[side]["manifest"].clone(),
+                "commit" => json!("9".repeat(40)),
+                _ => json!("different"),
+            };
+            let miss = comparison_with_trees(server, wrong, json!(id)).await;
+            assert_eq!(miss["state"], "needs_manifests", "{side} {field}: {miss}");
+            assert!(miss.get("diff").is_none());
+        }
+        let first = comparison_with_trees(server, initial.clone(), json!(true)).await;
+        let second = comparison_with_trees(server, initial.clone(), json!(true)).await;
+        let miss =
+            comparison_with_trees(server, complete.clone(), first["manifest_id"].clone()).await;
+        assert_eq!(miss["state"], "needs_manifests");
+        let current =
+            comparison_with_trees(server, complete.clone(), second["manifest_id"].clone()).await;
+        assert_eq!(current, expected);
+        let expired =
+            comparison_with_trees(server, complete.clone(), second["manifest_id"].clone()).await;
+        assert_eq!(expired["state"], "needs_manifests");
+
+        let pending = comparison_with_trees(server, initial.clone(), json!(true)).await;
+        let mut refused = complete.clone();
+        refused[side]["sources"]["part"] =
+            json!({"kind":"failure","code":"missing_object","message":"Object is unavailable."});
+        let result = comparison_with_trees(server, refused, pending["manifest_id"].clone()).await;
+        assert_eq!(result["state"], "failure");
+        assert_eq!(result["side"], side);
+        assert_eq!(result["code"], "missing_object");
+    }
+}

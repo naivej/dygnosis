@@ -169,3 +169,52 @@ fn kind_change_keeps_legacy_add_remove_compatibility() {
     assert!(diff["added_equations"].as_array().unwrap().is_empty());
     assert!(diff["removed_equations"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn reversing_a_declaration_change_swaps_kind_and_metadata_together() {
+    // A kind change lost metadata, or counted a switch between two exogenous
+    // kinds as both a removal and an addition in the legacy lists.
+    for from in ["var", "varexo", "varexo_det"] {
+        for to in ["var", "varexo", "varexo_det"] {
+            for (before, after) in [("Output", "Production"), ("Output", "Output")] {
+                let left = parse(&format!("{from} x (long_name='{before}');\nvar keep;\n"));
+                let right = parse(&format!("var keep;\n{to} x (long_name='{after}');\n"));
+                let forward = compare_models(&left, &right).to_json();
+                let back = compare_models(&right, &left).to_json();
+                if from == to && before == after {
+                    assert!(
+                        forward["symbols_changed"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                    );
+                    continue;
+                }
+                let [row] = forward["symbols_changed"].as_array().unwrap().as_slice() else {
+                    panic!("expected only x to change: {forward}");
+                };
+                assert_eq!(row["name"], "x");
+                for (side, kind, label, opposite) in [
+                    ("before", from, before, "after"),
+                    ("after", to, after, "before"),
+                ] {
+                    assert_eq!(row[side]["kind"], kind);
+                    assert_eq!(row[side]["long_name"], label);
+                    assert_eq!(row[side], back["symbols_changed"][0][opposite]);
+                }
+                for (key, expected) in [
+                    ("removed_endogenous", from == "var" && to != "var"),
+                    ("added_endogenous", from != "var" && to == "var"),
+                    ("removed_exogenous", from != "var" && to == "var"),
+                    ("added_exogenous", from == "var" && to != "var"),
+                    ("common_exogenous", from != "var" && to != "var"),
+                ] {
+                    assert_eq!(
+                        forward[key].as_array().unwrap().iter().any(|v| v == "x"),
+                        expected,
+                        "{key} {forward}"
+                    );
+                }
+            }
+        }
+    }
+}

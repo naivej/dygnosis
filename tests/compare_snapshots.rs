@@ -773,3 +773,58 @@ fn git_working_source_aliases_pair_repository_relative_includes_lexically() {
             })
     );
 }
+
+#[test]
+fn tree_guards_use_exact_prefixes_and_original_bytes_at_every_directory_depth() {
+    // A lexically adjacent path cannot supply a folder, hide a real symlink
+    // or change the original byte digest when bare CR is normalized.
+    use sha2::{Digest, Sha256};
+    for depth in [1, 2, 6] {
+        let folder = vec!["common"; depth].join("/");
+        let target = format!("{folder}/part.inc");
+        let decoy = format!("{folder}0/part.inc");
+        let body = "// α\rvar y;\rmodel; y=1; end;\r";
+        let source = format!("@#includepath \"{folder}\"\n@#include \"part.inc\"\n");
+        let mut snapshot = input(
+            "before",
+            "root.mod",
+            &[("root.mod", &source), (&target, body), (&decoy, "wrong")],
+        );
+        let captured = ready(&snapshot);
+        let guards = captured.inputs["guards"].as_array().unwrap();
+        let guard = |key: &str| guards.iter().find(|g| g["file"] == key).unwrap();
+        assert_eq!(guard(&folder)["directory"], true);
+        assert_eq!(guard("part.inc")["exists"], false);
+        assert_eq!(
+            guard(&target)["text_sha256"],
+            format!("{:x}", Sha256::digest(body.as_bytes()))
+        );
+        assert_eq!(guard(&target)["length"], body.len());
+        assert_eq!(captured.sources[&target], body.replace('\r', "\n"));
+        snapshot.manifest.remove(&target);
+        snapshot.sources.remove(&target);
+        assert!(matches!(
+            capture_git_snapshot(&snapshot),
+            SnapshotCapture::Failure(_)
+        ));
+
+        let source = format!("@#include \"{target}\"\n");
+        for mode in ["120000", "160000"] {
+            for ancestor in 1..=depth {
+                let key = vec!["common"; ancestor].join("/");
+                let mut tree = input("before", "root.mod", &[("root.mod", &source)]);
+                tree.manifest.insert(
+                    key,
+                    ManifestEntry {
+                        mode: mode.to_string(),
+                        object_id: "d".repeat(40),
+                    },
+                );
+                assert!(
+                    matches!(capture_git_snapshot(&tree), SnapshotCapture::Failure(failure)
+                    if failure.code == "UNSUPPORTED_SOURCE" && failure.file_key.as_deref() == Some(target.as_str()))
+                );
+            }
+        }
+    }
+}
