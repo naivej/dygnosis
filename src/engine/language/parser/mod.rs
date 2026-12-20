@@ -49,6 +49,8 @@ thread_local! {
     #[cfg(test)]
     static LOCAL_NAME_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
+    static DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
     static PARAMETER_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -341,7 +343,7 @@ fn parse_execution(
         model_function_context: false,
         model_expression_command: "",
         in_model_call_args: false,
-        implicit_function_names: Vec::new(),
+        supplemental_names: HashMap::new(),
     };
     p.model.history.local_reads = Some(Vec::new());
     p.model.history.dimensions = Some(HashMap::new());
@@ -1195,6 +1197,17 @@ struct LocalMentions {
     pending: Vec<ExprId>,
 }
 
+/// The symbol history covers all declarations with a type. These few
+/// additional facts matter even when the type is absent, or when an
+/// external call appeared before its declaration. Discard them after parsing.
+#[derive(Default)]
+struct SupplementalName {
+    predetermined: bool,
+    external: bool,
+    implicit_call: bool,
+    untyped_locals: usize,
+}
+
 struct Parser<'a> {
     cancellation: Option<Arc<AtomicBool>>,
     src: &'a str,
@@ -1260,7 +1273,7 @@ struct Parser<'a> {
     model_expression_command: &'static str,
     /// Validate complete expressions in every model-call argument slot.
     in_model_call_args: bool,
-    implicit_function_names: Vec<Name>,
+    supplemental_names: HashMap<Name, SupplementalName>,
 }
 
 impl Parser<'_> {
@@ -2013,8 +2026,7 @@ impl Parser<'_> {
 
     fn removal_role(&self, name: Name) -> EstimatedNameRole {
         self.symbol_roles.get(&name).copied().unwrap_or_else(|| {
-            if self.model.trend_vars.iter().any(|row| row.name == name)
-                || self.model.external_function_names.contains(&name)
+            if self.model.trend_vars.iter().any(|row| row.name == name) || self.external_name(name)
             {
                 EstimatedNameRole::Other
             } else {
@@ -2226,6 +2238,12 @@ impl Parser<'_> {
                         tok.span,
                         crate::engine::language::model::SymbolKind::declaration_keyword(kind),
                     );
+                } else if keyword == "predetermined_variables"
+                    && self.model.final_symbol_kind(id).is_none()
+                {
+                    // A premature predetermined_variables statement has
+                    // no type event, but still claims the assignment head.
+                    self.supplemental_names.entry(id).or_default().predetermined = true;
                 }
                 decls.push(Decl {
                     parse_order: self.i,
@@ -3005,6 +3023,16 @@ impl Parser<'_> {
             if rhs_completed {
                 self.record_local_write(equation, range);
             }
+            if dimension.is_none()
+                && let Some(name) = self.untyped_local(equation)
+            {
+                // An incomplete or rejected pound row can reserve a name
+                // without declaring it. Only live aggregate rows count.
+                self.supplemental_names
+                    .entry(name)
+                    .or_default()
+                    .untyped_locals += 1;
+            }
             if let (Some(lhs), Some(rhs)) = (equation.lhs_expr, equation.rhs_expr)
                 && let ExprKind::Ident { name, .. } = self.model.exprs.get(lhs).kind
             {
@@ -3036,6 +3064,13 @@ impl Parser<'_> {
                 name,
                 token_range: token..token + 1,
             });
+    }
+
+    fn untyped_local(&self, equation: &Equation) -> Option<Name> {
+        let ExprKind::Ident { name, .. } = self.model.exprs.get(equation.lhs_expr?).kind else {
+            return None;
+        };
+        self.model.final_symbol_kind(name).is_none().then_some(name)
     }
 
     fn record_local_write(&mut self, equation: &Equation, range: &Range<usize>) {
@@ -3364,6 +3399,12 @@ impl Parser<'_> {
             .enumerate()
         {
             if selected[i] {
+                if eq.is_local
+                    && let Some(name) = self.untyped_local(&eq)
+                    && let Some(entry) = self.supplemental_names.get_mut(&name)
+                {
+                    entry.untyped_locals -= 1;
+                }
                 removed.push(RemovedEquation {
                     number: i + 1,
                     endogenous: self.equation_named_endogenous(&eq, &endogenous),
@@ -4636,9 +4677,23 @@ impl Parser<'_> {
     }
 
     fn push_external_function_name(&mut self, id: Name) {
-        if !self.model.external_function_names.contains(&id) {
+        let info = self.supplemental_names.entry(id).or_default();
+        if !info.external {
+            info.external = true;
             self.model.external_function_names.push(id);
         }
+    }
+
+    fn external_name(&self, name: Name) -> bool {
+        self.supplemental_names
+            .get(&name)
+            .is_some_and(|n| n.external)
+    }
+
+    fn implicit_call(&self, name: Name) -> bool {
+        self.supplemental_names
+            .get(&name)
+            .is_some_and(|n| n.implicit_call)
     }
 
     /// `init2shocks(name=group); endo exo; ? end;`
@@ -5645,7 +5700,7 @@ impl Parser<'_> {
             let known = self
                 .intern
                 .lookup(&name)
-                .is_some_and(|id| self.model.external_function_names.contains(&id));
+                .is_some_and(|id| self.external_name(id));
             if known {
                 let span = Span {
                     start,
@@ -7479,11 +7534,8 @@ impl Parser<'_> {
         None
     }
 
-    /// The declaration of `name`, when the parser has one: `var` / `varexo` /
-    /// `varexo_det` / `parameters` / `predetermined_variables`.
-    ///
-    /// Shared by the two questions below, so a declaration class added here
-    /// reaches both.
+    /// Written-position fallback for partially declared or retyped names.
+    /// Live parsing uses the execution history instead.
     fn declaration_of(&self, name: Name) -> Option<&Decl> {
         self.model
             .endogenous
@@ -7494,7 +7546,11 @@ impl Parser<'_> {
             .chain(&self.model.predetermined)
             .chain(&self.model.retyped_trend_decls)
             .chain(&self.model.model_local_variables)
-            .find(|d| d.name == name)
+            .find(|d| {
+                #[cfg(test)]
+                DECLARATION_VISITS.set(DECLARATION_VISITS.get() + 1);
+                d.name == name
+            })
     }
 
     /// Read the symbol kind at the current parser execution point.
@@ -7518,8 +7574,6 @@ impl Parser<'_> {
         self.is_statement_head_at(name, Some(at))
     }
 
-    /// `declaration_of` plus the local / external exclusions and the optional
-    /// as-of position.
     fn is_statement_head_at(&self, name: Name, before: Option<u32>) -> bool {
         let kind = match before {
             Some(at) => self.model.symbol_kind_before(name, at),
@@ -7528,8 +7582,17 @@ impl Parser<'_> {
         if let Some(kind) = kind {
             return !matches!(kind, "mod_file_local" | "external_function");
         }
-        self.declaration_of(name)
-            .is_some_and(|d| before.is_none_or(|at| d.span.start < at))
+        let predetermined = self
+            .supplemental_names
+            .get(&name)
+            .is_some_and(|n| n.predetermined);
+        match before {
+            None => predetermined,
+            Some(at) => {
+                (predetermined || self.model.final_symbol_kind(name).is_some())
+                    && self.declaration_of(name).is_some_and(|d| d.span.start < at)
+            }
+        }
     }
 
     /// One dotted statement. A `prior` body is read; an `options` / `subsamples`
@@ -10643,22 +10706,14 @@ impl Parser<'_> {
     /// Dynare `NATIVE` is an unknown name, a mod-file local, or an external
     /// function. A `#` local and `model_local_variable` stay Dynare expressions.
     fn assignment_head_is_native(&self, name: Name) -> bool {
-        if self.generated_policy_discount == Some(name) {
-            return false;
-        }
-        match self.model.final_symbol_kind(name) {
-            Some("mod_file_local" | "external_function") => true,
-            Some(_) => false,
-            None => self.declaration_of(name).is_none(),
-        }
+        self.generated_policy_discount != Some(name) && !self.is_statement_head_symbol(name)
     }
 
     fn parse_top_assignment(&mut self, checked: Option<Name>) {
         let name =
             checked.unwrap_or_else(|| self.intern.intern(self.tokens[self.i].text(self.src)));
-        self.in_native_assignment =
-            !self.is_statement_head_symbol(name) && self.generated_policy_discount != Some(name);
-        let assignment = if checked.is_none() && self.assignment_head_is_native(name) {
+        self.in_native_assignment = checked.is_none() && self.assignment_head_is_native(name);
+        let assignment = if self.in_native_assignment {
             self.parse_native_line_assignment()
         } else {
             self.parse_named_assignment(checked)
@@ -12762,7 +12817,7 @@ impl Parser<'_> {
             self.model.epilogue_undeclared_calls.push((callee, kw));
         }
         if self.model_function_context
-            && self.implicit_function_names.contains(&callee)
+            && self.implicit_call(callee)
             && !self
                 .model
                 .external_functions
@@ -12782,7 +12837,10 @@ impl Parser<'_> {
                         .all(|id| !self.refused_constructors.contains(id)))
         {
             self.push_external_function_name(callee);
-            self.implicit_function_names.push(callee);
+            self.supplemental_names
+                .entry(callee)
+                .or_default()
+                .implicit_call = true;
             self.record_symbol_declaration(
                 callee,
                 kw,
@@ -12903,13 +12961,11 @@ impl Parser<'_> {
             (declaration.nargs.unwrap_or(1) as usize != nargs).then(|| {
                 format!("The number of arguments passed to {name}() does not match those of a previous call or declaration of this function.")
             })
-        } else if self.implicit_function_names.contains(&callee)
-            || self.in_epilogue && !self.is_known_symbol(callee)
-        {
+        } else if self.implicit_call(callee) || self.in_epilogue && !self.is_known_symbol(callee) {
             // Existing implicit-call and epilogue checks own their distinct
             // official sentences.
             None
-        } else if self.model.external_function_names.contains(&callee) {
+        } else if self.external_name(callee) {
             Some(format!(
                 "Using a derivative of an external function ({name}) in the model block is currently not allowed."
             ))
@@ -12967,24 +13023,9 @@ impl Parser<'_> {
         self.generated_policy_discount == Some(name)
             || kind.is_some()
             || self
-                .model
-                .endogenous
-                .iter()
-                .chain(&self.model.exogenous)
-                .chain(&self.model.deterministic_exogenous)
-                .chain(&self.model.parameters)
-                .chain(&self.model.predetermined)
-                .any(|d| d.name == name)
-            || self.model.mod_file_locals.contains(&name)
-            || self.model.trend_vars.iter().any(|trend| trend.name == name)
-            || self.model.external_function_names.contains(&name)
-            || self.model.equations.iter().any(|eq| {
-                eq.is_local
-                    && matches!(
-                        eq.lhs_expr.map(|id| &self.model.exprs.get(id).kind),
-                        Some(ExprKind::Ident { name: local, .. }) if *local == name
-                    )
-            })
+                .supplemental_names
+                .get(&name)
+                .is_some_and(|n| n.predetermined || n.external || n.untyped_locals != 0)
     }
 
     fn looks_like_timing(&self) -> bool {
@@ -13780,9 +13821,7 @@ impl Parser<'_> {
                 && !opt.value_lex.is_empty()
             {
                 let id = self.intern.intern(&opt.value_lex);
-                if !self.model.external_function_names.contains(&id) {
-                    self.model.external_function_names.push(id);
-                }
+                self.push_external_function_name(id);
             }
             if opt.ident.eq_ignore_ascii_case("restriction_fname")
                 && self.model.restriction_fname_span.is_none()
@@ -15729,6 +15768,61 @@ mod tests {
             let model = parse(&source);
             assert_eq!(model.equations.len(), 1, "{source}");
             assert_eq!(COMMENT_INDEX_BUILDS.get(), usize::from(count != 0));
+        }
+    }
+
+    #[test]
+    fn reserving_an_expression_name_does_not_always_claim_the_assignment_head() {
+        // Losing an untyped pound target would create a mod-file local on
+        // the next read. Treating all known names as typed would send a later
+        // MATLAB assignment through Dynare's expression grammar instead.
+        for name in ["h", "helper_12"] {
+            for (prefix, becomes_local, native) in [
+                ("", true, true),
+                ("model; #NAME=NAME; end;", false, true),
+                ("model; #NAME=1; end;", false, false),
+                ("predetermined_variables NAME;", false, false),
+                ("external_function(name=NAME);", false, true),
+                ("external_function(name=other);", true, true),
+            ] {
+                let source = format!(
+                    "parameters p;\n{}\np={name};\n{name}=1;\n",
+                    prefix.replace("NAME", name)
+                );
+                let model = parse(&source);
+                let local = model
+                    .mod_file_locals
+                    .iter()
+                    .any(|&id| model.name(id) == name);
+                assert_eq!(local, becomes_local, "{source}");
+                let assignment = model
+                    .helper_assignments
+                    .iter()
+                    .find(|a| model.name(a.name) == name)
+                    .unwrap_or_else(|| panic!("missing assignment: {source}"));
+                assert_eq!(assignment.native, native, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn unfamiliar_assignment_heads_do_not_walk_prior_declarations() {
+        // Each fresh MATLAB name used to search the entire parameter list
+        // repeatedly, even when no Dynare type had ever been recorded.
+        for n in [1, 19, 257] {
+            let mut source = String::from("parameters");
+            for i in 0..n {
+                source.push_str(&format!(" p{i}"));
+            }
+            source.push_str(";\n");
+            for i in 0..n {
+                source.push_str(&format!("helper{i}=p{i};\n"));
+            }
+            DECLARATION_VISITS.set(0);
+            let model = parse(&source);
+            assert_eq!(model.helper_assignments.len(), n);
+            assert!(model.helper_assignments.iter().all(|a| a.native));
+            assert_eq!(DECLARATION_VISITS.get(), 0, "{n} assignments");
         }
     }
 
