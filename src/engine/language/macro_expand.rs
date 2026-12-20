@@ -5174,7 +5174,9 @@ fn format_macrovars(
             text.push('\n');
         }
     }
-    Ok((text, prepaid))
+    // Rendering paid for the values and spend_output paid for the rest.
+    // A saved assignment passes through emit_generated as well.
+    Ok((text, total))
 }
 
 enum MacrovarLine {
@@ -5550,6 +5552,53 @@ fn is_simple_ident(s: &str) -> bool {
 #[cfg(test)]
 mod budget_regressions {
     use super::*;
+
+    #[test]
+    fn saved_macro_variables_pay_once_for_the_entire_assignment() {
+        // The formatter and the token emitter used to charge the MATLAB
+        // wrapper twice. Replaying a trace must respect the same boundary.
+        for count in [1, 9, 12] {
+            let mut source = String::new();
+            let mut bytes = 0;
+            for i in 0..count {
+                source.push_str(&format!("@#define name{i} = {i}\n"));
+                bytes += format!("options_.macrovars_line_{}.name{i} = {i};\n", count + 1).len();
+            }
+            source.push_str("@#echomacrovars(save)\n");
+            let allowance = |size| {
+                let mut budget = MacroBudget::new();
+                budget
+                    .spend_output(budget.remaining_output() - size)
+                    .unwrap();
+                budget
+            };
+            for limit in [bytes, bytes - 1] {
+                let mut budget = allowance(limit);
+                let mut capture = None;
+                let (_, errors, incomplete, reasons, _) = expand_macros_with_status_configured(
+                    &source,
+                    &[],
+                    &[],
+                    &mut budget,
+                    None,
+                    None,
+                    Some(&mut capture),
+                );
+                if limit == bytes {
+                    assert!(errors.is_empty() && incomplete.is_none(), "{reasons:?}");
+                    assert_eq!(budget.remaining_output(), 0);
+                    let trace = capture.unwrap();
+                    assert!(trace.checked_tokens(&mut allowance(bytes - 1)).is_none());
+                    let mut replay = allowance(bytes);
+                    assert!(trace.replay(&mut replay).is_some());
+                    assert_eq!(replay.remaining_output(), 0);
+                } else {
+                    assert!(incomplete.is_some() && capture.is_none());
+                    assert!(reasons.iter().any(|r| r.limit_name == Some("output size")));
+                }
+            }
+        }
+    }
 
     #[test]
     fn exhausted_work_allowance_only_suggests_an_increase_below_the_maximum() {
