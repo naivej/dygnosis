@@ -43,42 +43,47 @@ async function checkTintTable(extension) {
     await waitFor(() => read(`Boolean(${row}?.querySelector('.setting-list-addButton'))`), `${setting} native table`);
     return row;
   };
-  const addItem = row => read(`${row}.querySelector('.setting-list-addButton').click()`);
-  const choicesOf = row => read(`Array.from(${row}.querySelectorAll('select'), select => Array.from(select.options, option => option.label))`);
+  // A settings search can replace the whole row between two calls to the
+  // workbench. Inspect the controls and save in one turn on the same live row.
+  const setStyle = (row, name, style, freeText) => waitFor(() => read(`(() => {
+    const table = ${row};
+    if (!table) return;
+    if (!table.querySelector('.setting-list-ok-button')) table.querySelector('.setting-list-addButton')?.click();
+    const freeText = ${freeText};
+    const key = table.querySelector(freeText ? '.setting-list-object-input-key input' : 'select');
+    if (!key || !key.isConnected) return;
+    const name = ${JSON.stringify(name)};
+    const options = select => Array.from(select.options, option => option.label);
+    const names = freeText ? [] : options(key);
+    if (key.value !== name) {
+      key.value = name;
+      key.dispatchEvent(new Event(freeText ? 'input' : 'change', { bubbles: true }));
+    }
+    const values = Array.from(table.querySelectorAll('select')).slice(freeText ? 0 : 1);
+    const [value] = values;
+    if (!value || !value.isConnected) return;
+    const styleChoices = values.map(options);
+    value.value = ${JSON.stringify(style)};
+    value.dispatchEvent(new Event('change', { bubbles: true }));
+    const save = table.querySelector('.setting-list-ok-button');
+    if (!save || !save.isConnected || save.disabled) return;
+    save.click();
+    return { names, styleChoices };
+  })()`), `native tint table for ${name}`);
   const styles = ["Off", "Subtle", "Standard"];
   const row = await openTable(id);
-  await addItem(row);
-  const choices = await choicesOf(row);
-  assert.deepEqual(choices[0]?.slice().sort(), names.slice().sort());
-  assert.deepEqual(choices[1], styles);
   const block = names.find(name => name.includes("."));
   assert.ok(block, "the tint table needs a dotted key to check its persistence");
-  await read(`(() => {
-    const row = ${row};
-    const key = row.querySelector('select');
-    key.value = ${JSON.stringify(block)}; key.dispatchEvent(new Event('change', { bubbles: true }));
-    const value = row.querySelectorAll('select')[1];
-    value.value = 'Standard'; value.dispatchEvent(new Event('change', { bubbles: true }));
-    row.querySelector('.setting-list-ok-button').click();
-  })()`);
+  const choices = await setStyle(row, block, "Standard", false);
+  assert.deepEqual(choices.names.slice().sort(), names.slice().sort());
+  assert.deepEqual(choices.styleChoices, [styles]);
   const config = uri => vscode.workspace.getConfiguration("dynare", uri);
   await waitFor(() => config().inspect("blockTint.styles")?.globalValue?.[block] === "Standard", "native tint table saves a dotted key");
   const dimensionKey = "blockTint.heterogeneousModels";
   const dimensionId = `dynare.${dimensionKey}`;
   const dimension = await openTable(dimensionId);
-  await addItem(dimension);
-  await read(`(() => {
-    const key = ${dimension}.querySelector('.setting-list-object-input-key input');
-    key.value = 'households'; key.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
-  await waitFor(async () => (await choicesOf(dimension)).length, "native dimension style dropdown");
-  assert.deepEqual(await choicesOf(dimension), [styles]);
-  await read(`(() => {
-    const row = ${dimension};
-    const value = row.querySelector('select');
-    value.value = 'Subtle'; value.dispatchEvent(new Event('change', { bubbles: true }));
-    row.querySelector('.setting-list-ok-button').click();
-  })()`);
+  const override = await setStyle(dimension, "households", "Subtle", true);
+  assert.deepEqual(override.styleChoices, [styles]);
   await waitFor(() => config().inspect(dimensionKey)?.globalValue?.households === "Subtle", "native table saves a dimension override");
   await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
   const reopened = await openTable(dimensionId);
