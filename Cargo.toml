@@ -29,6 +29,8 @@ mcp-perf = ["mcp-reuse"]
 # Musl libm, pure Rust. Used for `tgamma` / `lgamma` / `erf` / `erfc` so those
 # builtins are not local series. https://github.com/rust-lang/libm
 libm = "0.2.16"
+indexmap = "2"
+miniz_oxide = "0.8.9"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 rmcp = { version = "3.2.0", default-features = false, features = ["macros", "server", "transport-io"] }
@@ -36,6 +38,7 @@ schemars = "1.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+smallvec = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net", "time"] }
 tower-lsp = "0.20"
 tower = { version = "0.4", default-features = false }
@@ -43,6 +46,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]
+miniz_oxide = "0.8.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 
 # Line numbers for backtraces. Full symbols made each test program about 270 MB.
@@ -61,5 +67,11 @@ inherits = "dev"
 debug = "full"
 
 [profile.release]
+# Keep dependency inlining on the editor and MCP hot paths.
+opt-level = "s"
 codegen-units = 1
 lto = true
+
+# The two independently runnable servers each link the shared engine.
+[profile.release.package.dygnosis]
+opt-level = "z"

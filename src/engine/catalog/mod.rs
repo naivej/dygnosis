@@ -4,26 +4,19 @@
 //! descriptions retain command-specific meanings, including the legacy option
 //! reference adapter's historical block-instruction projection.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde::Serialize;
 
 mod catalog_data;
+mod manual;
 mod option_names;
 pub mod syntax;
 
-pub(crate) use catalog_data::{
-    FAMILY_COMMAND_HELP, FAMILY_OPERATOR_HELP, HET_SHOCKS_OVERWRITE, HETEROGENEITY_OPTION,
-};
-
-/// Short help for the semi-structural command, block, and operator names.
-pub(crate) fn family_help(name: &str) -> Option<&'static str> {
-    FAMILY_COMMAND_HELP
-        .iter()
-        .chain(FAMILY_OPERATOR_HELP)
-        .find_map(|(key, help)| key.eq_ignore_ascii_case(name).then_some(*help))
-}
+pub(crate) use catalog_data::{HET_SHOCKS_OVERWRITE, HETEROGENEITY_OPTION};
+use manual::command_map;
+pub(crate) use manual::family_help;
+pub use manual::{command_options, option_doc};
 
 /// One command option as serialized in the known-command `list_options` payload.
 #[derive(Clone, Debug, Serialize)]
@@ -54,53 +47,11 @@ pub enum ListOptions {
     },
 }
 
-fn command_map() -> &'static HashMap<&'static str, Vec<(&'static str, &'static str)>> {
-    static MAP: OnceLock<HashMap<&'static str, Vec<(&'static str, &'static str)>>> =
-        OnceLock::new();
-    MAP.get_or_init(|| {
-        let mut map: HashMap<_, Vec<_>> = catalog_data::COMMAND_OPTIONS
-            .iter()
-            .map(|(head, entries)| (*head, entries.to_vec()))
-            .collect();
-        for &(head, names) in option_names::COMMAND_OPTION_NAMES {
-            let old = map.remove(head).unwrap_or_default();
-            let options = names
-                .iter()
-                .filter(|name| {
-                    !matches!(
-                        (head, **name),
-                        ("var" | "varexo" | "varexo_det" | "parameters", "name")
-                    )
-                })
-                .map(|&name| {
-                    let doc = old
-                        .iter()
-                        .find(|(old_name, _)| old_name.eq_ignore_ascii_case(name))
-                        .map(|(_, doc)| *doc)
-                        .unwrap_or_else(|| option_doc(name));
-                    (name, doc)
-                })
-                .collect();
-            map.insert(head, options);
-        }
-        // Fixed heads with no opener options still have a known empty catalog.
-        for &head in option_names::COMMAND_HEADS {
-            map.entry(head).or_default();
-        }
-        map
-    })
-}
-
 /// Parser whitelist from the same generated grammar routes as reference data.
 pub(crate) fn pinned_option_names(command: &str) -> Option<&'static [&'static str]> {
     option_names::COMMAND_OPTION_NAMES
         .iter()
         .find_map(|(head, names)| head.eq_ignore_ascii_case(command).then_some(*names))
-}
-
-fn option_doc_map() -> &'static HashMap<&'static str, &'static str> {
-    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| catalog_data::OPTION_DOCS.iter().copied().collect())
 }
 
 fn sorted_commands() -> &'static [&'static str] {
@@ -110,24 +61,6 @@ fn sorted_commands() -> &'static [&'static str] {
         keys.sort_unstable();
         keys
     })
-}
-
-/// `(option, description)` pairs for `command` (empty if unknown).
-///
-/// The name is lowercased. `command_options("")` is empty.
-pub fn command_options(command: &str) -> &'static [(&'static str, &'static str)] {
-    command_map()
-        .get(command.to_lowercase().as_str())
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-/// One-line manual description for an option name (empty if none).
-///
-/// Does not case-fold: `option_doc("Nsam")` has the sensitivity doc;
-/// `option_doc("nsam")` is `""`.
-pub fn option_doc(option: &str) -> &'static str {
-    option_doc_map().get(option).copied().unwrap_or("")
 }
 
 /// Whether `command` is a catalogued Dynare command (name is lowercased).

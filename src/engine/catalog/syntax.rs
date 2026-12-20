@@ -4,11 +4,72 @@
 //! without exposing a second enum inventory. The generated records retain
 //! spelling roles separately: `log` in a model and `var(log)` are not one form.
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::OnceLock,
+};
 
 use serde::{Deserialize, Serialize};
 
-const SYNTAX_DATA: &str = include_str!("syntax_data.json");
+use super::manual::option_description;
+
+mod directory;
+mod heading;
+pub(crate) use heading::Heading;
+
+const SYNTAX_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syntax.deflate"));
+
+/// Keep first hover and ordinary completions independent of the detailed
+/// option, value and grammar tables. Names cover the entire catalog,
+/// including the entries whose details use the full lookup.
+#[derive(Deserialize)]
+pub(crate) struct EditorReference {
+    names: Vec<String>,
+    top_level: Vec<String>,
+    pub headings: Vec<Heading>,
+}
+
+pub(crate) fn editor_reference() -> &'static EditorReference {
+    static REFERENCE: OnceLock<EditorReference> = OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        let bytes = miniz_oxide::inflate::decompress_to_vec(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/headings.deflate"
+        )))
+        .expect("bundled syntax headings must decompress");
+        let mut index: EditorReference =
+            serde_json::from_slice(&bytes).expect("bundled syntax headings must deserialize");
+        for row in &mut index.headings {
+            if let Some(help) = super::family_help(&row.name) {
+                row.summary = help.to_owned();
+            }
+        }
+        index
+    })
+}
+
+impl EditorReference {
+    pub(crate) fn known(&self, name: &str) -> bool {
+        self.names.binary_search(&name.to_ascii_lowercase()).is_ok()
+    }
+
+    pub(crate) fn top_level_prefix(&self, text: &str) -> bool {
+        let prefix = text.to_ascii_lowercase();
+        let at = self.top_level.partition_point(|name| name < &prefix);
+        self.top_level
+            .get(at)
+            .is_some_and(|name| name.starts_with(&prefix))
+    }
+
+    pub(crate) fn directive(&self, word: &str) -> Option<&Heading> {
+        self.headings.iter().find(|row| {
+            row.kind == "macro_directive"
+                && heading::spellings(&row.name, &row.aliases, &row.kind)
+                    .any(|name| word.eq_ignore_ascii_case(name))
+        })
+    }
+}
 
 /// A documented choice is distinct from the grammar domain that accepts it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -184,114 +245,324 @@ pub struct SyntaxQueryResult {
 
 /// Complete finite reference inventory. It contains no source-model analysis.
 pub fn records() -> &'static [SyntaxRecord] {
-    static RECORDS: OnceLock<Vec<SyntaxRecord>> = OnceLock::new();
-    RECORDS.get_or_init(|| {
-        let mut rows: Vec<SyntaxRecord> = serde_json::from_str(SYNTAX_DATA)
-            .expect("bundled pinned syntax records must deserialize");
-        for row in &mut rows {
-            if !matches!(
-                row.kind.as_str(),
-                "option_value" | "syntax_value" | "nested_setting"
-            ) && let Some(help) = super::family_help(&row.name)
-            {
-                row.summary = help.to_owned();
-            }
-            for option in &mut row.options {
-                if let Some((_, description)) = super::command_options(&row.name)
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&option.name))
-                    && !description.is_empty()
-                    && !description_is_fragment(description)
-                {
-                    option.description = (*description).to_owned();
+    let rows = catalog().all_records();
+    #[cfg(test)]
+    DETAIL_ROWS.update(|count| count + rows.len());
+    rows
+}
+
+/// Borrowed view of one role. Neither listing nor filtering clones its strings.
+struct Entry<'a> {
+    name: &'a str,
+    kind: &'a str,
+    parent: Option<&'a str>,
+    summary: &'a str,
+    contexts: &'a [String],
+    aliases: &'a [String],
+    option: Option<&'a str>,
+    slot: Option<&'a str>,
+}
+
+impl directory::Directory {
+    fn len(&self) -> usize {
+        self.name.len()
+    }
+
+    fn entry(&self, i: usize) -> Entry<'_> {
+        let word = |id: u16| self.words[id as usize].as_str();
+        Entry {
+            name: word(self.name[i]),
+            kind: word(self.kind[i]),
+            summary: word(self.summary[i]),
+            parent: self.parent[i].map(word),
+            contexts: &self.lists[self.contexts[i] as usize],
+            aliases: &self.lists[self.aliases[i] as usize],
+            option: self.option[i].map(word),
+            slot: self.slot[i].map(word),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Entry<'_>> {
+        (0..self.len()).map(|i| self.entry(i))
+    }
+}
+
+#[derive(Default)]
+struct Catalog {
+    rows: directory::Directory,
+    blocks: Vec<OnceLock<Vec<SyntaxRecord>>>,
+    all: OnceLock<Vec<SyntaxRecord>>,
+    order: Vec<Form>,
+    names: HashMap<String, Vec<Form>>,
+    parents: HashMap<String, Vec<Form>>,
+    contexts: BTreeSet<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DETAIL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FULL_CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn catalog() -> &'static Catalog {
+    #[cfg(test)]
+    FULL_CATALOG_READS.set(FULL_CATALOG_READS.get() + 1);
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(Catalog::load)
+}
+
+impl Catalog {
+    fn load() -> Self {
+        let bytes = miniz_oxide::inflate::decompress_to_vec(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/directory.deflate"
+        )))
+        .expect("bundled syntax directory must decompress");
+        let rows: directory::Directory =
+            serde_json::from_slice(&bytes).expect("bundled syntax directory must deserialize");
+        drop(bytes);
+        let mut catalog = Catalog {
+            order: (0..rows.len()).map(Form).collect(),
+            blocks: (1..rows.offsets.len()).map(|_| OnceLock::new()).collect(),
+            rows,
+            ..Default::default()
+        };
+        for (index, row) in catalog.rows.iter().enumerate() {
+            // Index the existing reference in publication order. Aliases can
+            // differ only by case, so each spelling gets this role once.
+            for spelling in heading::spellings(row.name, row.aliases, row.kind) {
+                let roles = catalog
+                    .names
+                    .entry(spelling.to_ascii_lowercase())
+                    .or_default();
+                if roles.last() != Some(&Form(index)) {
+                    roles.push(Form(index));
                 }
             }
-            if matches!(row.kind.as_str(), "option" | "open_slot")
-                && let Some(parent) = &row.parent
-                && let Some((_, description)) = super::command_options(parent)
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&row.name))
-                && !description.is_empty()
-                && !description_is_fragment(description)
-            {
-                row.summary = (*description).to_owned();
+            if let Some(parent) = row.parent {
+                catalog
+                    .parents
+                    .entry(parent.to_ascii_lowercase())
+                    .or_default()
+                    .push(Form(index));
+            }
+            for context in row.contexts {
+                if !catalog.contexts.contains(context) {
+                    catalog.contexts.insert(context.clone());
+                }
+            }
+        }
+        catalog
+    }
+
+    fn decode(&self, block: usize) -> Vec<SyntaxRecord> {
+        let compressed = &SYNTAX_DATA[self.rows.offsets[block]..self.rows.offsets[block + 1]];
+        let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
+            .expect("bundled syntax block must decompress");
+        let mut rows: Vec<SyntaxRecord> =
+            serde_json::from_slice(&bytes).expect("bundled syntax records must deserialize");
+        let first = block * directory::BLOCK;
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.summary = self.rows.entry(first + i).summary.to_owned();
+            for option in &mut row.options {
+                if let Some(description) = option_description(&row.name, &option.name) {
+                    option.description = description.to_owned();
+                }
             }
         }
         rows
-    })
+    }
+
+    fn record(&self, index: usize) -> &SyntaxRecord {
+        #[cfg(test)]
+        DETAIL_ROWS.update(|count| count + 1);
+        if let Some(all) = self.all.get() {
+            return &all[index];
+        }
+        let block = index / directory::BLOCK;
+        &self.blocks[block].get_or_init(|| self.decode(block))[index % directory::BLOCK]
+    }
+
+    // Keep the public contiguous slice available without putting it on
+    // the path of a single editor or MCP lookup.
+    fn all_records(&self) -> &[SyntaxRecord] {
+        self.all.get_or_init(|| {
+            let mut all = Vec::with_capacity(self.rows.len());
+            for (block, loaded) in self.blocks.iter().enumerate() {
+                if let Some(group) = loaded.get() {
+                    all.extend_from_slice(group);
+                } else {
+                    all.extend(self.decode(block));
+                }
+            }
+            all
+        })
+    }
 }
 
-fn description_is_fragment(description: &str) -> bool {
-    let text = description.trim();
-    text.ends_with('(')
-        || text.ends_with("see")
-        || text.ends_with("...")
-        || text.ends_with("i.e.")
-        || text.ends_with("e.g.")
-        || text.contains("<first_obs =")
-        || text.contains(":noindex:")
-        || text.matches('(').count() != text.matches(')').count()
+fn matching(index: &'static HashMap<String, Vec<Form>>, key: &str) -> &'static [Form] {
+    index
+        .get(&key.to_ascii_lowercase())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(crate) fn named(name: &str) -> impl Iterator<Item = &'static SyntaxRecord> + use<> {
+    matching(&catalog().names, name)
+        .iter()
+        .copied()
+        .map(Form::record)
+}
+
+pub(crate) struct OptionHelp {
+    pub name: &'static str,
+    pub summary: &'static str,
+}
+
+/// Completion, signature help and option-name hovers need no grammar trees.
+pub(crate) fn options(parent: &str) -> impl Iterator<Item = OptionHelp> + use<> {
+    let catalog = catalog();
+    matching(&catalog.parents, parent)
+        .iter()
+        .map(|form| catalog.rows.entry(form.0))
+        .filter(|row| row.kind == "option")
+        .map(|row| OptionHelp {
+            name: row.name,
+            summary: row.summary,
+        })
 }
 
 /// Query exact names/aliases case-insensitively; keep spelling roles separate.
 pub fn query(query: &SyntaxQuery) -> SyntaxQueryResult {
-    let name_matches = |row: &&SyntaxRecord| {
-        query.name.as_ref().is_none_or(|name| {
-            row.name.eq_ignore_ascii_case(name)
-                || row
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(name))
-                || (row.kind == "macro_directive"
-                    && row.name.trim_start_matches("@#").eq_ignore_ascii_case(name))
-        })
-    };
-    let candidates: Vec<_> = records().iter().filter(name_matches).collect();
-    let mut available_contexts: Vec<_> = candidates
-        .iter()
-        .flat_map(|row| row.contexts.iter().cloned())
-        .collect();
-    available_contexts.sort();
-    available_contexts.dedup();
-    let known_name = query.name.is_none() || !candidates.is_empty();
-    let search = query.search.as_ref().map(|s| s.to_ascii_lowercase());
-    let records = candidates
-        .into_iter()
-        .filter(|row| {
-            query
-                .kind
-                .as_ref()
-                .is_none_or(|kind| row.kind.eq_ignore_ascii_case(kind))
-                && query.context.as_ref().is_none_or(|context| {
-                    row.contexts.iter().any(|c| c.eq_ignore_ascii_case(context))
-                })
-                && query.parent.as_ref().is_none_or(|parent| {
-                    row.parent
-                        .as_ref()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(parent))
-                })
-                && query.option.as_ref().is_none_or(|option| {
-                    row.kind == "option_value"
-                        && row
-                            .option
-                            .as_ref()
-                            .is_some_and(|owner| owner.eq_ignore_ascii_case(option))
-                })
-                && query.slot.as_deref().is_none_or(|slot| {
-                    row.kind == "syntax_value" && row.slot.as_deref() == Some(slot)
-                })
-                && search.as_ref().is_none_or(|search| {
-                    row.name.to_ascii_lowercase().contains(search)
-                        || row.summary.to_ascii_lowercase().contains(search)
-                        || row
-                            .aliases
-                            .iter()
-                            .any(|a| a.to_ascii_lowercase().contains(search))
-                })
-        })
-        .cloned()
-        .collect();
+    let found = select(query);
     SyntaxQueryResult {
+        records: found
+            .records
+            .iter()
+            .copied()
+            .map(Form::record)
+            .cloned()
+            .collect(),
+        known_name: found.known_name,
+        available_contexts: found.available_contexts,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Form(usize);
+
+impl Form {
+    pub(crate) fn record(self) -> &'static SyntaxRecord {
+        catalog().record(self.0)
+    }
+}
+
+pub(crate) struct Selection {
+    pub records: Cow<'static, [Form]>,
+    pub known_name: bool,
+    pub available_contexts: Vec<String>,
+}
+
+impl Selection {
+    /// Missing meanings outside the page still affect coverage. Both lists
+    /// are in publication order irrespective of spelling or filter.
+    pub(crate) fn missing_meanings(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        let rows = &catalog().rows;
+        rows.missing_descriptions
+            .iter()
+            .copied()
+            .filter(|&i| self.records.binary_search(&Form(i)).is_ok())
+            .map(|i| {
+                let row = rows.entry(i);
+                (
+                    row.parent.unwrap_or_default(),
+                    row.option.unwrap_or_default(),
+                    row.name,
+                )
+            })
+    }
+}
+
+/// Keep publication positions until the transport selects its page.
+pub(crate) fn select(query: &SyntaxQuery) -> Selection {
+    let catalog = catalog();
+    let candidates = if let Some(name) = &query.name {
+        matching(&catalog.names, name)
+    } else if let Some(parent) = &query.parent {
+        matching(&catalog.parents, parent)
+    } else {
+        &catalog.order
+    };
+    let known_name = query.name.is_none() || !candidates.is_empty();
+    // Contexts describe the spelling before applying any secondary filter.
+    let available_contexts = if query.name.is_some() {
+        let mut values: Vec<_> = candidates
+            .iter()
+            .flat_map(|form| catalog.rows.entry(form.0).contexts.iter().cloned())
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        values
+    } else {
+        catalog.contexts.iter().cloned().collect()
+    };
+    let search = query.search.as_ref().map(|s| s.to_ascii_lowercase());
+    // Name and parent indices are already ordered, including every alias.
+    // Only a secondary filter needs to allocate a new list.
+    let records = if query.kind.is_none()
+        && query.context.is_none()
+        && (query.name.is_none() || query.parent.is_none())
+        && query.option.is_none()
+        && query.slot.is_none()
+        && search.is_none()
+    {
+        Cow::Borrowed(candidates)
+    } else {
+        let mut folded = String::new();
+        let mut contains = |text: &str, search: &str| {
+            folded.clear();
+            folded.push_str(text);
+            folded.make_ascii_lowercase();
+            folded.contains(search)
+        };
+        Cow::Owned(
+            candidates
+                .iter()
+                .copied()
+                .filter(|form| {
+                    let row = catalog.rows.entry(form.0);
+                    query
+                        .kind
+                        .as_ref()
+                        .is_none_or(|kind| row.kind.eq_ignore_ascii_case(kind))
+                        && query.context.as_ref().is_none_or(|context| {
+                            row.contexts.iter().any(|c| c.eq_ignore_ascii_case(context))
+                        })
+                        && query.parent.as_ref().is_none_or(|parent| {
+                            row.parent.is_some_and(|p| p.eq_ignore_ascii_case(parent))
+                        })
+                        && query.option.as_ref().is_none_or(|option| {
+                            row.kind == "option_value"
+                                && row
+                                    .option
+                                    .is_some_and(|owner| owner.eq_ignore_ascii_case(option))
+                        })
+                        && query
+                            .slot
+                            .as_deref()
+                            .is_none_or(|slot| row.kind == "syntax_value" && row.slot == Some(slot))
+                        && search.as_ref().is_none_or(|search| {
+                            contains(row.name, search)
+                                || row.aliases.iter().any(|a| contains(a, search))
+                                || contains(row.summary, search)
+                        })
+                })
+                .collect(),
+        )
+    };
+    Selection {
         records,
         known_name,
         available_contexts,
@@ -300,13 +571,32 @@ pub fn query(query: &SyntaxQuery) -> SyntaxQueryResult {
 
 /// Option facts are shared by written-source consumers and source-free lookup.
 pub(crate) fn option_record(command: &str, option: &str) -> Option<&'static SyntaxRecord> {
-    in_context("command_option", Some("option"), Some(command))
-        .chain(in_context(
-            "declaration_metadata",
-            Some("option"),
-            Some(command),
-        ))
-        .find(|row| row.name.eq_ignore_ascii_case(option))
+    catalog().option_record(command, option)
+}
+
+impl Catalog {
+    fn option_record(&self, command: &str, option: &str) -> Option<&SyntaxRecord> {
+        ["command_option", "declaration_metadata"]
+            .into_iter()
+            .find_map(|context| {
+                self.names
+                    .get(&option.to_ascii_lowercase())?
+                    .iter()
+                    .find(|form| {
+                        let row = self.rows.entry(form.0);
+                        row.kind == "option"
+                            && row.name.eq_ignore_ascii_case(option)
+                            && row
+                                .parent
+                                .is_some_and(|owner| owner.eq_ignore_ascii_case(command))
+                            && row
+                                .contexts
+                                .iter()
+                                .any(|value| value.eq_ignore_ascii_case(context))
+                    })
+                    .map(|form| self.record(form.0))
+            })
+    }
 }
 
 /// Choices belonging to a proven written position.
@@ -325,43 +615,67 @@ pub(crate) struct WrittenSlot {
     values: Vec<&'static SyntaxRecord>,
 }
 
-/// Index the bundled paths once. Nested keys retain their case.
+pub(crate) fn known_slot(slot: &str) -> bool {
+    catalog().rows.iter().any(|row| row.slot == Some(slot))
+}
+
+/// Index the bundled paths once. Nested keys retain their case. Selection
+/// reads just the matching group's records and keeps their published order.
 pub(crate) fn written_slot(parent: Option<&str>, slot: &str) -> Option<&'static WrittenSlot> {
-    type Paths = BTreeMap<&'static str, WrittenSlot>;
+    #[derive(Default)]
+    struct Slot {
+        rows: Vec<usize>,
+        detail: OnceLock<WrittenSlot>,
+    }
+    type Paths = BTreeMap<&'static str, Slot>;
     static SLOTS: OnceLock<BTreeMap<&'static str, Paths>> = OnceLock::new();
+    let catalog = catalog();
     let slots = SLOTS.get_or_init(|| {
         let mut slots = BTreeMap::<_, Paths>::new();
-        for row in records() {
-            let Some(slot) = row.slot.as_deref() else {
-                continue;
-            };
-            let entry = slots
-                .entry(row.parent.as_deref().unwrap_or_default())
-                .or_default()
-                .entry(slot)
-                .or_default();
-            match row.kind.as_str() {
-                "syntax_value" => entry.values.push(row),
-                "nested_setting" => entry.settings.push(row),
-                _ => {}
+        for (i, row) in catalog.rows.iter().enumerate() {
+            if let Some(slot) = row.slot {
+                slots
+                    .entry(row.parent.unwrap_or_default())
+                    .or_default()
+                    .entry(slot)
+                    .or_default()
+                    .rows
+                    .push(i);
             }
         }
         slots
     });
     let parent = parent.unwrap_or_default();
-    slots
+    let group = slots
         .get(parent)
         .or_else(|| slots.get(parent.to_ascii_lowercase().as_str()))?
-        .get(slot)
+        .get(slot)?;
+    Some(group.detail.get_or_init(|| {
+        let mut entry = WrittenSlot::default();
+        for &index in &group.rows {
+            match catalog.rows.entry(index).kind {
+                "syntax_value" => entry.values.push(catalog.record(index)),
+                "nested_setting" => entry.settings.push(catalog.record(index)),
+                _ => {}
+            }
+        }
+        entry
+    }))
 }
 
 /// Block spelling and aliases from the same records used by syntax lookup.
 pub fn is_block(name: &str) -> bool {
-    records().iter().any(|row| {
-        row.kind == "block"
-            && (row.name.eq_ignore_ascii_case(name)
-                || row.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
-    })
+    static BLOCKS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let blocks = BLOCKS.get_or_init(|| {
+        editor_reference()
+            .headings
+            .iter()
+            .filter(|row| row.kind == "block")
+            .flat_map(|row| heading::spellings(&row.name, &row.aliases, &row.kind))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    });
+    blocks.contains(&name.to_ascii_lowercase())
 }
 
 /// Finite names in a context, optionally restricted to a role and owning head.
@@ -370,20 +684,361 @@ pub fn in_context<'a>(
     kind: Option<&'a str>,
     parent: Option<&'a str>,
 ) -> impl Iterator<Item = &'static SyntaxRecord> + 'a {
-    records().iter().filter(move |row| {
-        row.contexts.iter().any(|c| c.eq_ignore_ascii_case(context))
-            && kind.is_none_or(|kind| row.kind.eq_ignore_ascii_case(kind))
-            && parent.is_none_or(|parent| {
-                row.parent
-                    .as_ref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(parent))
-            })
-    })
+    let catalog = catalog();
+    catalog
+        .rows
+        .iter()
+        .enumerate()
+        .filter(move |(_, row)| {
+            row.contexts.iter().any(|c| c.eq_ignore_ascii_case(context))
+                && kind.is_none_or(|kind| row.kind.eq_ignore_ascii_case(kind))
+                && parent
+                    .is_none_or(|parent| row.parent.is_some_and(|p| p.eq_ignore_ascii_case(parent)))
+        })
+        .map(|(i, _)| catalog.record(i))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::manual::description_is_fragment;
     use super::*;
+
+    #[test]
+    fn paged_records_round_trip_every_published_role_and_manual_override() {
+        // A misplaced boundary or a selector lost during packing can make
+        // a valid spelling return another role's values, sources or help.
+        let original = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/engine/catalog/syntax_data.json"),
+        )
+        .unwrap();
+        let published: Vec<SyntaxRecord> = serde_json::from_slice(&original).unwrap();
+        let cold = Catalog::load();
+        assert_eq!(cold.rows.len(), published.len());
+        // Resolve out of order before a client requests the entire slice.
+        for (i, mut expected) in published.into_iter().enumerate().rev() {
+            let entry = cold.rows.entry(i);
+            assert_eq!(entry.name, expected.name);
+            assert_eq!(entry.kind, expected.kind);
+            assert_eq!(entry.parent, expected.parent.as_deref());
+            assert_eq!(entry.contexts, expected.contexts);
+            assert_eq!(entry.aliases, expected.aliases);
+            assert_eq!(entry.slot, expected.slot.as_deref());
+            assert_eq!(entry.option, expected.option.as_deref());
+            assert_eq!(
+                cold.rows.missing_descriptions.binary_search(&i).is_ok(),
+                expected
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| value.description.is_empty())
+            );
+
+            if !matches!(
+                expected.kind.as_str(),
+                "option_value" | "syntax_value" | "nested_setting"
+            ) && let Some(help) = super::super::family_help(&expected.name)
+            {
+                expected.summary = help.to_owned();
+            }
+            if matches!(expected.kind.as_str(), "option" | "open_slot")
+                && let Some(parent) = &expected.parent
+                && let Some(doc) = option_description(parent, &expected.name)
+            {
+                expected.summary = doc.to_owned();
+            }
+            for option in &mut expected.options {
+                if let Some(doc) = option_description(&expected.name, &option.name) {
+                    option.description = doc.to_owned();
+                }
+            }
+            let row = cold.record(i);
+            assert_eq!(entry.summary, expected.summary, "{}", expected.id);
+            assert_eq!(
+                serde_json::to_value(row).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "{}",
+                expected.id
+            );
+        }
+        assert!(
+            cold.all_records()
+                .iter()
+                .map(|r| &r.id)
+                .eq(records().iter().map(|r| &r.id))
+        );
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn broad_index_lookups_allocate_for_matches_and_keep_search_roles() {
+        // Paging unfiltered results used to copy one position per published
+        // record. An unsuccessful text search allocated the same full list.
+        use crate::retained_memory::{Owner, Scope};
+        for search in [
+            None,
+            Some("unknown token in a Dynare reference"),
+            Some("FORECAST"),
+            Some("VAR"),
+            Some("@#"),
+            Some("ρ"),
+        ] {
+            let query = SyntaxQuery {
+                search: search.map(str::to_owned),
+                ..Default::default()
+            };
+            let expected: Vec<_> = records()
+                .iter()
+                .filter(|row| {
+                    search.is_none_or(|q| {
+                        let q = q.to_ascii_lowercase();
+                        std::iter::once(&row.name)
+                            .chain(&row.aliases)
+                            .chain([&row.summary])
+                            .any(|text| text.to_ascii_lowercase().contains(&q))
+                    })
+                })
+                .map(|r| &r.id)
+                .collect();
+            let owner = Owner::new();
+            let found = {
+                let _scope = Scope::enter(owner.clone());
+                select(&query)
+            };
+            assert!(
+                found
+                    .records
+                    .iter()
+                    .map(|f| &f.record().id)
+                    .eq(expected.iter().copied()),
+                "{query:?}"
+            );
+            if search.is_none() || expected.is_empty() {
+                assert!(
+                    owner.peak_bytes() <= 8192,
+                    "{} bytes for {query:?}",
+                    owner.peak_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn in_context_only_loads_requested_values() {
+        // Taking a prefix in Rust must not initialize the rest of the catalog.
+        for (context, kind, parent) in [
+            ("command_option", Some("option"), Some("ESTIMATION")),
+            ("declaration_metadata", None, None),
+            ("top_level", Some("command"), None),
+        ] {
+            let expected: Vec<_> = records()
+                .iter()
+                .filter(|r| {
+                    r.contexts.iter().any(|c| c == context)
+                        && kind.is_none_or(|k| r.kind == k)
+                        && parent.is_none_or(|p| {
+                            r.parent
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                        })
+                })
+                .map(|r| &r.id)
+                .collect();
+            assert!(!expected.is_empty());
+            for n in [0, 1, 3, expected.len()] {
+                DETAIL_ROWS.set(0);
+                let actual: Vec<_> = in_context(&context.to_ascii_uppercase(), kind, parent)
+                    .take(n)
+                    .map(|r| &r.id)
+                    .collect();
+                assert_eq!(actual, &expected[..n.min(expected.len())], "{context}");
+                assert_eq!(DETAIL_ROWS.get(), actual.len(), "{context} prefix of {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn written_slot_loads_only_its_own_settings_and_values() {
+        // One nested setting used to initialize every detailed schema.
+        // Parent spelling folds ASCII case, but nested paths stay exact.
+        let mut slots = BTreeMap::new();
+        for row in records() {
+            if let Some(key) = row.slot.as_deref() {
+                let parent = row.parent.as_deref().unwrap_or_default();
+                slots
+                    .entry((parent, key))
+                    .or_insert_with(Vec::new)
+                    .push(row);
+            }
+        }
+        assert!(!slots.is_empty());
+        for ((parent, key), expected) in slots {
+            DETAIL_ROWS.set(0);
+            let actual = written_slot(Some(&parent.to_ascii_uppercase()), key).unwrap();
+            let reads = DETAIL_ROWS.get();
+            assert!(
+                reads <= expected.len(),
+                "{reads} records loaded for {parent}.{key}"
+            );
+            for (kind, rows) in [
+                ("syntax_value", &actual.values),
+                ("nested_setting", &actual.settings),
+            ] {
+                assert!(
+                    rows.iter()
+                        .map(|r| &r.id)
+                        .eq(expected.iter().filter(|r| r.kind == kind).map(|r| &r.id)),
+                    "{parent}.{key} {kind}"
+                );
+            }
+            assert!(std::ptr::eq(
+                actual,
+                written_slot(Some(parent), key).unwrap()
+            ));
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn first_option_lookup_keeps_unrelated_details_out_of_memory() {
+        // Hover and dynare_syntax used to decode every option domain for
+        // one spelling. Exercise a fresh owner even in a warm test process.
+        use crate::retained_memory::{Owner, Scope};
+        for (parent, key) in [
+            ("estimation", "graph_format"),
+            ("pac_model", "kind"),
+            ("stoch_simul", "order"),
+        ] {
+            let owner = Owner::new();
+            let _scope = Scope::enter(owner.clone());
+            let cold = Catalog::load();
+            let row = cold.option_record(parent, key).unwrap();
+            assert_eq!(row.parent.as_deref(), Some(parent));
+            assert_eq!(row.name, key);
+            let again = cold
+                .option_record(&parent.to_ascii_uppercase(), &key.to_ascii_uppercase())
+                .unwrap();
+            assert!(std::ptr::eq(row, again));
+            assert!(
+                owner.peak_bytes() <= 2 * 1024 * 1024,
+                "{} bytes for {parent}.{key}",
+                owner.peak_bytes()
+            );
+        }
+    }
+
+    // Case folding, alias expansion and optional @# must not hide another
+    // role with the same spelling or change the order seen on later pages.
+    #[test]
+    fn every_spelling_selects_its_roles_in_reference_order() {
+        let mut expected = BTreeMap::<String, Vec<&SyntaxRecord>>::new();
+        for row in records() {
+            let mut spellings = row.aliases.clone();
+            spellings.push(row.name.clone());
+            if row.kind == "macro_directive" {
+                spellings.push(row.name.trim_start_matches("@#").into());
+            }
+            for spelling in spellings {
+                let roles = expected.entry(spelling.to_ascii_uppercase()).or_default();
+                if roles.last().is_none_or(|last| last.id != row.id) {
+                    roles.push(row);
+                }
+            }
+        }
+        let editor = editor_reference();
+        assert!(
+            editor
+                .names
+                .iter()
+                .map(|s| s.to_ascii_uppercase())
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .eq(expected.keys())
+        );
+        for (name, roles) in expected {
+            assert!(editor.known(&name), "{name}");
+            assert_eq!(
+                is_block(&name),
+                roles.iter().any(|r| r.kind == "block"),
+                "{name}"
+            );
+            assert_eq!(
+                editor.directive(&name).map(|heading| &heading.name),
+                roles
+                    .iter()
+                    .find(|r| r.kind == "macro_directive")
+                    .map(|r| &r.name),
+                "{name}"
+            );
+            let result = query(&SyntaxQuery {
+                name: Some(name.clone()),
+                ..Default::default()
+            });
+            assert!(result.known_name, "{name}");
+            assert!(
+                result
+                    .records
+                    .iter()
+                    .map(|row| &row.id)
+                    .eq(roles.iter().map(|row| &row.id)),
+                "{name}"
+            );
+            let contexts: std::collections::BTreeSet<_> =
+                roles.iter().flat_map(|row| &row.contexts).collect();
+            assert!(result.available_contexts.iter().eq(contexts), "{name}");
+        }
+    }
+
+    #[test]
+    fn editor_headings_keep_published_roles_help_and_recoverable_prefixes() {
+        // A compact first lookup must preserve the actual display order,
+        // help overrides and every partial spelling accepted by recovery.
+        let editor = editor_reference();
+        let mut expected = records().iter().filter(|r| {
+            matches!(
+                r.kind.as_str(),
+                "command"
+                    | "block"
+                    | "declaration"
+                    | "body_keyword"
+                    | "function"
+                    | "operator"
+                    | "macro_function"
+                    | "macro_directive"
+            )
+        });
+        for heading in &editor.headings {
+            let row = expected
+                .next()
+                .unwrap_or_else(|| panic!("extra heading {}", heading.name));
+            assert_eq!(heading.name, row.name);
+            assert_eq!(heading.aliases, row.aliases, "{}", row.id);
+            assert_eq!(heading.kind, row.kind, "{}", row.id);
+            assert_eq!(heading.parent, row.parent, "{}", row.id);
+            assert_eq!(heading.contexts, row.contexts, "{}", row.id);
+            assert_eq!(heading.signatures, row.signatures, "{}", row.id);
+            assert_eq!(heading.summary, row.summary, "{}", row.id);
+        }
+        assert!(expected.next().is_none());
+        let names: BTreeSet<_> = in_context("top_level", None, None)
+            .map(|row| row.name.to_ascii_lowercase())
+            .collect();
+        assert!(names.iter().eq(editor.top_level.iter()));
+        for name in &names {
+            for (end, _) in name.char_indices().chain([(name.len(), ' ')]) {
+                let prefix = &name[..end];
+                assert!(
+                    editor.top_level_prefix(&prefix.to_ascii_uppercase()),
+                    "{prefix}"
+                );
+                let extended = format!("{prefix} ");
+                assert_eq!(
+                    editor.top_level_prefix(&extended),
+                    names.iter().any(|name| name.starts_with(&extended)),
+                    "{extended:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn option_help_keeps_complete_standalone_descriptions() {
