@@ -101,6 +101,41 @@ test("the second decision cannot change targets, edit ranges or source text", as
   }
 });
 
+test("changing any captured source while loading or converting withholds the entire rename", async () => {
+  // A recapture must protect every target, including a file with the same text
+  // but a newer version. A partial edit must never reach the consumer.
+  for (const count of [1, 3, 6]) {
+    const extra = Array.from({ length: count }, (_, i) => "file:///workspace/helper" + i + ".inc");
+    for (const target of [root, child, ...extra]) {
+      for (const stage of ["load", "convert"]) {
+        const { run, envelope } = setup();
+        for (const name of extra) host.disk.set(name, "p");
+        host.capture = () => {
+          const value = envelope();
+          for (const uri of extra) {
+            const version = host.documents.get(uri)?.version ?? null;
+            value.sources.push({ uri, version, text: "p" });
+            value.edit.documentChanges.push({ textDocument: { uri, version }, edits: [{ range, newText: "rho" }] });
+          }
+          return value;
+        };
+        let touched = false, consumed = false;
+        host[stage] = () => {
+          const doc = host.documents.get(target);
+          if (!doc || touched) return;
+          touched = true;
+          doc.version++;
+          events.edit.fire({ document: doc, contentChanges: [{ text: "p" }] });
+        };
+        await assert.rejects(run(() => { consumed = true; }), /Rename|changed|edit/, target + " " + stage);
+        assert.equal(touched, true, "the chosen stage must be reached");
+        assert.equal(consumed, false);
+        for (const event of Object.values(events)) assert.equal(event.listeners.size, 0);
+      }
+    }
+  }
+});
+
 test("document changes during asynchronous conversion cannot escape the final version guard", async () => {
   const { run } = setup();
   const pending = deferred(); host.convert = () => pending.promise;

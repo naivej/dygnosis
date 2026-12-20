@@ -83,6 +83,60 @@ test("source and expanded selectors use one root and never apply saved startup c
   env.registration.dispose();
 });
 
+test("model-local presets preserve ordered inputs in both pickers across storage scopes", async () => {
+  // Guards an optional binding list becoming mandatory, or settings for an
+  // unrelated model/scope being offered as choices for the current editor.
+  for (const scope of ["folder", "single", "multi"]) {
+    for (const count of [0, 1, 4]) {
+      for (const bindings of [undefined, []]) {
+        const env = setup();
+        try {
+          const defines = Array.from({ length: count }, (_, i) =>
+            ({ name: "X" + i, expression: i ? "X" + (i - 1) + "+1" : "2" }));
+          const entry = { root: "main.mod", name: "Run", analysis: { defines },
+            ...(bindings ? { bindings } : {}) };
+          const saved = [{ ...entry, root: "other.mod", name: "Other" }, entry];
+          if (scope === "multi") host.workspaceFile = uri("file:///workspace/a.code-workspace");
+          host.saved = scope === "single" ? undefined : saved;
+          host.workspaceSaved = scope === "single" ? saved : [{ ...entry, name: "Shared" }];
+          host.globalSaved = [{ ...entry, name: "Global" }];
+          const pick = items => {
+            assert.ok(!items.some(item => ["Global", "Other", "Shared"].includes(item.label)), scope);
+            return items.find(item => item.label === "Run");
+          };
+          host.answers.push(pick, pick);
+          await env.run("selectAnalysisConfiguration");
+          const baseline = await chooseAnalysisBaseline(env.document.uri, { isCancellationRequested: false });
+          assert.equal(env.service.calls.length, 1);
+          assert.deepEqual(env.service.calls[0][1].defines ?? [], defines);
+          assert.deepEqual(baseline.analysis.defines ?? [], defines);
+          assert.deepEqual(baseline.preset_bindings, []);
+          assert.deepEqual(host.updates, []);
+        } finally { env.registration.dispose(); }
+      }
+    }
+  }
+});
+
+test("macro assignments and quoted tag lists round-trip embedded separators", () => {
+  // A comma inside a tag or an equality in a macro used to truncate the input.
+  for (const ws of ["", " ", "\t"]) {
+    for (const name of ["N", "filter_3", "_switch"]) {
+      for (const expression of ["1", "N == 2", '"left=right,more"', "[1, 2, 3]"]) {
+        const raw = ws + name + ws + "=" + ws + expression + ws;
+        assert.deepEqual(parseMacroInput(raw), { name, expression }, raw);
+        assert.equal(parseMacroInput(name + "==" + expression), undefined);
+      }
+      for (const value of ["a,b", "a=b", "x (y)", "a, b=c", "π"]) {
+        const list = ["first", value, "last"];
+        const encode = entries => "[" + name + ws + "=" + ws + "('" + entries.join("','") + "')]";
+        assert.deepEqual(parseEquationSelection(encode(list)), { tag: name, values: list });
+        assert.equal(parseEquationSelection(encode([...list, value])), undefined);
+      }
+    }
+  }
+});
+
 test("simple saved presets need no source bindings in selection or comparison", async () => {
   // Guards a schema-valid hand-written preset disappearing unless internal binding data is added.
   const env = setup();

@@ -236,17 +236,29 @@ test("a server revision notification preserves its new push and invalidates only
   registration.dispose();
 });
 
-test("shared includes retain a current owner's rows when another owner becomes stale", async () => {
-  const service = reset(), registration = registerDiagnosticActions(service), doc = document("shared.inc");
-  const left = note("W010", "file:///workspace/left.mod"), right = note("W010", "file:///workspace/right.mod");
-  const displayed = push(service, doc, [left, right]);
-  await hide(service, doc, left);
-  host.invalidated.fire({ reason: "input", root: "file:///workspace/left.mod", inputRevision: "changed" }); host.changed.fire();
-  await command("dygnosis.showAllDiagnostics");
-  assert.deepEqual(displayed.at(-1), [right]);
-  registration.dispose();
+test("shared includes retain exactly the current roots after any sequence of input notices", async () => {
+  // One owner's new revision used to discard another's valid diagnostics
+  // or replay the retired contribution when hidden checks were restored.
+  const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (let stale = 0; stale < 8; ++stale) {
+    for (const order of orders) {
+      const service = reset(), registration = registerDiagnosticActions(service), doc = document("shared.inc");
+      const roots = ["left", "middle", "right"].map(name => "file:///workspace/" + name + ".mod");
+      const rows = roots.map(root => note("W010", root));
+      const displayed = push(service, doc, rows);
+      await hide(service, doc, rows[0]);
+      for (const index of order) {
+        const inputRevision = stale & (1 << index) ? "changed" : "checked-1";
+        host.invalidated.fire({ reason: "input", root: roots[index], inputRevision });
+        host.changed.fire();
+      }
+      await command("dygnosis.showAllDiagnostics");
+      const expected = rows.filter((_, index) => !(stale & (1 << index)));
+      assert.deepEqual(displayed.at(-1), expected, JSON.stringify({ stale, order }));
+      registration.dispose();
+    }
+  }
 });
-
 test("legacy metadata-less pushes survive their notification but expire on local input changes", async () => {
   const service = reset(), registration = registerDiagnosticActions(service), doc = document();
   const value = wire(); delete value.data;
@@ -665,4 +677,42 @@ test("revision, withdrawal, ignore, and owner changes retire unproved captured e
   const currentOwner = await sealedFix(service, doc, rooted, "Current owner semicolon");
   assert.equal(await command(currentOwner.command.command, ...currentOwner.command.arguments), true);
   registration.dispose();
+});
+
+test("late document pulls cannot repaint or replace a newer push or withdrawal", async () => {
+  // A document can have two pull requests outstanding while edited.
+  // Resolve them on either side of a push and check Show and action ownership.
+  for (const order of [[0, 1], [1, 0]]) {
+    for (let at = 0; at <= order.length; ++at) {
+      for (const withdraw of [false, true]) {
+        const service = reset(), registration = registerDiagnosticActions(service), doc = document();
+        const early = note(), replacement = note("I208", undefined, 3);
+        const previous = push(service, doc, [early]);
+        await hide(service, doc, early);
+        const pending = order.map(() => deferred());
+        const results = pending.map(request =>
+          service.middleware.provideDiagnostics(doc, undefined, token, () => request.promise));
+        const expected = withdraw ? [] : [replacement];
+        let current;
+        for (let index = 0; index <= order.length; ++index) {
+          if (index === at) current = push(service, doc, expected);
+          if (index === order.length) break;
+          const id = order[index];
+          pending[id].resolve({ kind: "full", resultId: String(id), items: [note("E001", undefined, 1)] });
+          const report = await results[id];
+          assert.equal(report.resultId, String(id));
+          assert.deepEqual(report.items, []);
+        }
+        await command("dygnosis.showAllDiagnostics");
+        assert.deepEqual(previous.at(-1), []);
+        assert.deepEqual(current.at(-1), expected);
+        if (withdraw) assert.deepEqual(await offers(service, doc, []), []);
+        else {
+          await offers(service, doc, expected);
+          assert.equal(host.actionContext.diagnostics[0], replacement);
+        }
+        registration.dispose();
+      }
+    }
+  }
 });

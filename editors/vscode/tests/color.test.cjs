@@ -372,6 +372,33 @@ test("inactive dimming uses exact proved ranges independently of block backgroun
   assert.equal(env.ranges("model").length, 1); env.registration.dispose();
 });
 
+test("inactive coordinates are checked against both actual UTF-16 line lengths", () => {
+  // Same-line reversals and overlong ends must not be clamped onto nearby
+  // source. An exclusive end at column zero remains a valid boundary.
+  for (const first of ["", "a", "π🚀", "a".repeat(50)]) {
+    for (const last of ["", "🚀", "abc"]) {
+      const lines = [first, last];
+      const doc = document(undefined, { lineCount: lines.length, lineAt: i => ({ text: lines[i] }) });
+      for (const start of [0, first.length, first.length + 1]) {
+        for (const end of [0, first.length, first.length + 1]) {
+          const range = location(undefined, 0, 0, start, end).range;
+          const valid = start < end && end <= first.length;
+          assert.deepEqual(inactiveRanges(facts(doc, { inactive_ranges: [range] }), doc),
+            valid ? [new Range(0, start, 0, end)] : []);
+        }
+        for (const end of [0, last.length, last.length + 1]) {
+          const valid = start <= first.length && end <= last.length;
+          const range = location(undefined, 0, 1, start, end).range;
+          const info = facts(doc, { inactive_ranges: [range] });
+          assert.deepEqual(inactiveRanges(info, doc), valid ? [new Range(0, start, 1, end)] : []);
+          const reversed = { start: range.end, end: range.start };
+          assert.deepEqual(inactiveRanges(facts(doc, { inactive_ranges: [reversed] }), doc), []);
+        }
+      }
+    }
+  }
+});
+
 test("inactive dimming rejects unproved coordinates and supports older engines without ranges", () => {
   // Guards out-of-file and malformed ranges being applied to unrelated text.
   const doc = document(), valid = location(undefined, 2, 5, 3, 0).range;
@@ -526,25 +553,45 @@ test("typing retains tint through the 200 ms pause and the pending model respons
   env.registration.dispose();
 });
 
-test("successive edits coalesce and reject a response that arrives during the next pause", async () => {
-  const env = setup(); await flush();
-  const old = deferred(), next = deferred(); env.service.info = () => old.promise;
-  env.changed.fire(); await flush();
-  const calls = env.host.editors[0].calls.length, requests = env.service.requests.length;
-  env.service.info = () => next.promise;
-  ++env.doc.version; env.host.edited.fire({ document: env.doc, contentChanges: [{ text: "x" }] });
-  timers.tick(100);
-  ++env.doc.version; env.host.edited.fire({ document: env.doc, contentChanges: [{ text: "y" }] }); env.changed.fire();
-  old.resolve(facts(env.doc, { statements: [] })); await drain();
-  assert.ok(env.host.editors[0].calls.slice(calls).every(call => call.type.id === "inactiveCode" && call.ranges.length === 0));
-  timers.tick(199); await drain(); assert.equal(env.service.requests.length, requests);
-  timers.tick(1); await drain(); assert.equal(env.service.requests.length, requests + 1);
-  assert.equal(env.ranges("model").length, 1);
-  next.resolve(facts(env.doc, { statements: [] })); await drain();
-  assert.equal(env.ranges("model").length, 0, "a current result removes a deleted block");
-  env.registration.dispose();
+test("edit bursts coalesce and obsolete responses cannot repaint at any stage", async () => {
+  // Typing used to remove the background. A late answer must never clear the
+  // retained block or overwrite the current answer, even at the debounce edge.
+  for (const delays of [[0], [100, 100], [199, 1, 199], [30, 70, 101, 0, 5]]) {
+    for (const arrival of ["pause", "pending", "complete"]) {
+      const env = setup();
+      try {
+        await flush();
+        const old = deferred(), next = deferred();
+        env.service.info = () => old.promise;
+        env.changed.fire(); await flush();
+        const calls = env.host.editors[0].calls.length, requests = env.service.requests.length;
+        const stale = facts(env.doc, { statements: [block({ segments: [location(undefined, 4, 8)] })] });
+        env.service.info = () => next.promise;
+        for (const delay of delays) {
+          timers.tick(delay);
+          ++env.doc.version;
+          env.host.edited.fire({ document: env.doc, contentChanges: [{ text: "x" }] });
+          env.changed.fire(); await drain();
+        }
+        if (arrival === "pause") old.resolve(stale);
+        timers.tick(199); await drain();
+        assert.equal(env.service.requests.length, requests);
+        timers.tick(1); await drain();
+        assert.equal(env.service.requests.length, requests + 1);
+        if (arrival === "pending") old.resolve(stale);
+        await drain();
+        assert.ok(env.host.editors[0].calls.slice(calls).every(call => call.type.id === "inactiveCode" && call.ranges.length === 0));
+        assert.equal(env.ranges("model").length, 1);
+        next.resolve(facts(env.doc, { statements: [] })); await drain();
+        if (arrival === "complete") old.resolve(stale);
+        await drain();
+        assert.equal(env.ranges("model").length, 0, "only a current result removes the block");
+      } finally {
+        env.registration.dispose();
+      }
+    }
+  }
 });
-
 test("focus changes preserve visible tint and empty document changes make no requests", async () => {
   const env = setup(undefined, [document("file:///workspace/other.mod")]); await flush();
   const editors = [...env.host.editors], offsets = editors.map(item => item.calls.length);

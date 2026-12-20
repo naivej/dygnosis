@@ -23,7 +23,14 @@ const vscode = {
   window: {
     get activeTextEditor() { return host.editor; },
     tabGroups: { get activeTabGroup() { return { activeTab: host.tab }; } },
-    createWebviewPanel: (viewType, title, column, options) => { const panel = makePanel(); panel.column = column; panel.options = options; host.panels.push(panel); return panel; },
+    createWebviewPanel: (viewType, title, column, options) => {
+      // Native Find must work from every topic, deep link and explanation.
+      assert.equal(options.enableFindWidget, true, viewType);
+      const panel = makePanel();
+      panel.column = column;
+      host.panels.push(panel);
+      return panel;
+    },
     registerWebviewPanelSerializer: (_name, serializer) => { host.serializer = serializer; return new Disposable(); },
     registerUriHandler: handler => { host.links = handler; return new Disposable(); },
     showInformationMessage: () => { ++host.invitations; return Promise.resolve(undefined); },
@@ -52,7 +59,6 @@ test('Help opens and restores without a model, engine or startup invitation', as
   assert.equal(env.host.invitations, 0);
   env.open('diagnostics'); const panel = env.host.panels[0];
   assert.equal(panel.column, vscode.ViewColumn.Active);
-  assert.equal(panel.options.enableFindWidget, true);
   assert.match(panel.webview.html, /default-src 'none'/); assert.match(panel.webview.html, /Copy topic link/);
   await panel.receive({ type: 'ready' });
   assert.equal(panel.messages[0].type, 'bundle'); assert.equal(panel.messages[1].destination, 'diagnostics');

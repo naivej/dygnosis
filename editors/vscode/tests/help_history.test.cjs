@@ -33,24 +33,58 @@ function reader(saved, isNarrow = false) {
 }
 const topics = ['get-started', 'reference', 'diagnostics'].map(id => ({ id, title: id, html: id, text: id, body: id, keywords: [] }));
 
-test('reading history preserves each active-engine explanation and edition across other topics and restore', () => {
-  const live = reader(); live.receive({ type: 'bundle', topics });
-  const explanation = { code: 'E999', markdown: '# Engine-specific text', engineVersion: '0.10.0' };
-  const extra = { id: 'check:E999', title: 'E999', html: '<h1>Engine-specific text</h1>', edition: 'Explanation from engine 0.10.0', explanation };
-  live.receive({ type: 'open', destination: 'check:E999', extra });
-  live.receive({ type: 'open', destination: 'diagnostics' }); live.back();
-  assert.equal(live.controls.get('article').innerHTML, extra.html);
-  assert.equal(live.controls.get('edition').textContent, extra.edition);
-  assert.equal(live.controls.get('permalink').disabled, true, 'an unknown active-engine code has no bundled topic link');
-  const saved = live.state();
-  assert.equal(saved.history[1].extra, undefined, 'persist source Markdown, never rendered HTML');
-  const restored = reader(saved), historyDetails = saved.history.map(({ destination, explanation }) => ({ destination, extra: explanation ? extra : undefined }));
-  assert.equal(restored.messages[0].history[1].explanation.markdown, explanation.markdown);
-  restored.receive({ type: 'bundle', topics, historyDetails });
-  assert.equal(restored.controls.get('article').innerHTML, extra.html);
-  assert.equal(restored.controls.get('edition').textContent, extra.edition);
+test('Help retains the explanation, edition and scroll of each visit after Back, Forward and restore', () => {
+  // Reopening a code with another engine used to overwrite the earlier
+  // explanation. The rendered HTML must also stay out of persisted state.
+  const explanation = (code, engineVersion) => ({
+    id: 'check:' + code, title: code, html: '<h1>' + code + ' ' + engineVersion + '</h1>',
+    edition: 'Explanation from engine ' + engineVersion,
+    explanation: { code, markdown: '# ' + code + ' ' + engineVersion, engineVersion },
+  });
+  for (const otherCode of ['E999', 'W999']) {
+    for (const version of ['0.10.0', '0.11.0']) {
+      for (const interleave of [false, true]) {
+        const visits = [explanation('E999', '0.10.0')];
+        if (interleave) visits.push({ id: 'diagnostics', html: 'diagnostics' });
+        visits.push(explanation(otherCode, version));
+        const live = reader();
+        live.receive({ type: 'bundle', topics });
+        const history = [{ id: 'get-started', html: 'get-started' }];
+        for (const visit of visits) {
+          live.receive({ type: 'open', destination: visit.id, extra: visit.explanation ? visit : undefined });
+          if (history.at(-1).html !== visit.html) history.push(visit);
+          live.controls.get('main').scrollTop = history.length * 37;
+          live.controls.get('main').handlers.scroll();
+        }
+        const check = (panel, index) => {
+          const entry = history[index];
+          assert.equal(panel.controls.get('article').innerHTML, entry.html);
+          assert.equal(panel.controls.get('edition').textContent, entry.edition ?? '');
+          assert.equal(panel.controls.get('permalink').disabled, !!entry.explanation);
+          assert.equal(panel.controls.get('main').scrollTop, index === 0 ? 0 : (index + 1) * 37);
+        };
+        for (let index = history.length - 1; index >= 0; --index) {
+          check(live, index);
+          const saved = live.state();
+          assert.deepEqual(saved.history.map(row => row.destination), history.map(row => row.id));
+          assert.ok(saved.history.every(row => !('extra' in row) && !('html' in row)));
+          const restored = reader(saved);
+          const details = restored.messages[0].history.map(({ destination, explanation: source }, i) => {
+            assert.deepEqual(source, history[i].explanation);
+            return { destination, extra: source ? history[i] : undefined };
+          });
+          restored.receive({ type: 'bundle', topics, historyDetails: details });
+          check(restored, index);
+          for (let next = index + 1; next < history.length; next++) {
+            restored.controls.get('forward').handlers.click();
+            check(restored, next);
+          }
+          if (index) live.back();
+        }
+      }
+    }
+  }
 });
-
 test('restoring the old Support topic applies its new destination and resets the old scroll position', () => {
   const restored = reader({ history: [{ destination: 'troubleshoot', scroll: 500 }], index: 0 });
   restored.receive({ type: 'bundle', topics: [...topics, { id: 'about', title: 'About and support', keywords: [], html: 'Merged topic', body: '' }],

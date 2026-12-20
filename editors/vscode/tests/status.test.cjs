@@ -150,6 +150,27 @@ test("total counts include every dimension and fall back to aggregate when none 
     "Source: $(symbol-variable) 4  $(symbol-field) 2  $(symbol-operator) 3");
 });
 
+test("status totals follow each dimension and selection with no residual counts", () => {
+  // Changing the active equation filter used to leave a previous count in
+  // status. A dimension should contribute once, independent of its position.
+  for (const count of [0, 1, 4, 12]) {
+    const dimensions = Array.from({ length: count }, (_, index) => ({
+      ...facts().heterogeneity_dimensions[0], dimension: "d" + index,
+      n_endogenous: index, n_exogenous: 2 * index, n_equations: index + 1,
+    }));
+    for (const current of [0, 17, 2, 0]) {
+      for (const rows of [dimensions, [...dimensions].reverse()]) {
+        const info = facts(document(), { n_equations: current, heterogeneity_dimensions: rows });
+        const expected = [4 + count * (count - 1) / 2, 2 + count * (count - 1), current + count * (count + 1) / 2];
+        const value = modelStatus(info, ["endogenous", "exogenous", "equations"]);
+        assert.deepEqual(value.text.match(/\d+/g).map(Number), expected);
+        assert.ok(value.accessibilityLabel.includes("Total: " + expected[0] + " endogenous, " + expected[1] +
+          " exogenous, " + expected[2] + " equations"));
+      }
+    }
+  }
+});
+
 test("configuration hover shows selected expressions and links to the shared selector", () => {
   // Guards showing only a preset name, or losing the selector when macro choices change.
   const metadata = analysis({ defines: [{ name: "N", expression: "2" }, { name: "M", expression: "N+1" }],
@@ -228,6 +249,34 @@ test("preview outcomes stay next to their own configuration when several branche
   ]);
   assert.doesNotMatch(text, /Branch preview:/);
   assert.equal(text.split(cause).length - 1, 1);
+});
+
+test("definition names and values stay paired across preview edits and stale results", () => {
+  // Losing the accepted operations must not erase, reorder or relabel the
+  // captured replacements. Generic preset names must stay out of the tooltip.
+  for (const names of [["A"], [null], ["outer", "N", "FLAG"], ["FLAG", "N", "outer"], [null, "N", null]]) {
+    const operations = names.map((_, i) => ({
+      kind: "definition", expression: String(i + 2) + "+1",
+      target: { site_id: `site-${i}`, file: null, source_revision: "v1" },
+    }));
+    for (const state of ["selected", "stale"]) {
+      for (const name of ["Macro inputs", "Analysis preview (modified)"]) {
+        const metadata = analysis({ overrides: operations }, {
+          state, selection: { configuration_id: "definition", name, preview: true, invocation_scope: "preview" },
+          override_names: names,
+          overrides: state === "stale" ? [] : operations.map((operation, i) => ({
+            operation, name: names[i], application: "applied", known_execution_count: 1, execution_count: 1, cause: null,
+          })),
+        });
+        const tooltip = modelStatus(facts(document(), { analysis: metadata }), ["equations"]).tooltip;
+        const text = tooltipText(tooltip);
+        assert.deepEqual(text.split("\n").filter(row => row.startsWith("Macro: ")),
+          operations.map((operation, i) => "Macro: " + (names[i] ? names[i] + "=" : "") + operation.expression));
+        assert.doesNotMatch(text, /Macro inputs|Analysis preview/);
+        assert.equal(text.includes("(stale)"), state === "stale");
+      }
+    }
+  }
 });
 
 test("repeated macro names retain each captured definition location", () => {

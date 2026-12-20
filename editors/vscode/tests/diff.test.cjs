@@ -96,11 +96,19 @@ test("current snapshot receipts require complete inputs and preserve no-change r
   assert.throws(() => parseCurrent(result), /unsupported comparison/);
 });
 test("control state normalizes kinds and ignores retired section and scope filters", () => {
-  const choices = normalizeChoices({ layout: "stacked", expansion: "none", sections: [], changeKinds: ["changed", "changed", "bad"], search: "<img>", scope: "firms", expanded: { x: true, y: 3 }, group: "symbols:Symbols" }, defaults);
-  assert.equal(Object.hasOwn(choices, "sections"), false); assert.deepEqual(choices.changeKinds, ["changed"]); assert.equal(choices.group, "symbols:Symbols");
-  assert.equal(Object.hasOwn(choices, "expanded"), false); assert.equal(Object.hasOwn(choices, "expansion"), false);
-  assert.equal(Object.hasOwn(choices, "layout"), false); assert.equal(Object.hasOwn(choices, "scope"), false); assert.equal(choices.search, "<img>");
-  assert.equal(normalizeChoices({ group: "aggregateEquations:Aggregate equations" }, defaults).group, "aggregateEquations:Aggregate equations");
+  // Persisted filters must round-trip through a reload, including an
+  // intentional empty selection and custom filters different from the default.
+  for (let mask = 0; mask < (1 << changeKinds.length); ++mask) {
+    const current = changeKinds.filter((_, i) => mask & (1 << i)).reverse();
+    const custom = changeKinds.filter(kind => !current.includes(kind));
+    for (const group of ["symbols:Symbols", "aggregateEquations:Aggregate equations", null]) {
+      const stale = { layout: "stacked", expansion: "none", sections: [], scope: "firms", selected: "/old", expanded: { x: true, y: 3 } };
+      const saved = { ...stale, changeKinds: [...current, "bad", ...current], customChangeKinds: ["unpaired", ...custom, null], search: "<img>", group };
+      const choices = normalizeChoices(saved, defaults);
+      assert.deepEqual(choices, { changeKinds: current, customChangeKinds: custom, search: saved.search, group });
+      assert.deepEqual(normalizeChoices(JSON.parse(JSON.stringify(choices)), defaults), choices);
+    }
+  }
 });
 
 const preferenceScopes = [], preferenceLogs = [];
@@ -219,6 +227,36 @@ test("incomplete comparison headers keep both choices and explain unavailable co
   assert.doesNotMatch(text, /Complete|Completeness unavailable|Initial macro inputs|Analysis preview|Macro inputs/);
   assert.doesNotMatch(text, /0 equations|0 endogenous/);
 });
+test("definition replacements keep their own macro label and application result", () => {
+  // An unavailable side must not borrow the other side's macro name or
+  // make its expression look like a successful replacement.
+  const env = webview();
+  for (const received of ["before", "after"]) {
+    for (const name of [null, "FLAG"]) {
+      for (const file of [null, "project/inputs/options.inc"]) {
+        const summaries = {}, expected = [];
+        for (const [i, side] of ["before", "after"].entries()) {
+          const expression = `${i + 2}+1`;
+          const operation = { kind: "definition", target: { file, site_id: side, source_revision: side }, expression };
+          const configuration = { overrides: [operation] };
+          if (side === received) {
+            summaries[side] = { analysis: { configuration, overrides: [{ operation, name, application: "applied" }] } };
+            expected.push("Macro: " + (name ? name + "=" : "") + expression);
+          } else {
+            summaries[side] = { requested_analysis: configuration };
+            expected.push("Macro: " + expression + " · " + (file ? "options.inc" : "unnamed model") + " · application unavailable");
+          }
+        }
+        env.render({ rows: [], status: "incomplete", analysisSummaries: summaries });
+        const labels = [...env.elements.models.children].map(card => descendants(card)
+          .filter(node => node.tag === "p" && node.textContent.startsWith("Macro: "))
+          .map(node => node.textContent));
+        assert.deepEqual(labels, expected.map(label => [label]));
+      }
+    }
+  }
+});
+
 test("compact rows keep Before and After details and source targets open together", () => {
   const env = webview(), rows = parseCurrent(fixture()).rows; env.render();
   const groups = descendants(env.elements.results).filter(element => element.attributes["data-group"]).map(element => element.attributes["data-group"]);

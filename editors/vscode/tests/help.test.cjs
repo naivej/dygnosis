@@ -33,6 +33,20 @@ test('Help uses every current command, check, option and setting feature owner w
   }
 });
 
+test('every rendered internal link lands on a real page and heading, including generated references', () => {
+  // Hand-authored aliases and generated CodeLens links used to pass the build
+  // but lose the target heading when Markdown was rendered for the webview.
+  const rendered = new Map(helpPages(bundle).map(page => [page.id, helpMarkdown(page.markdown, () => undefined)]));
+  for (const [source, html] of rendered) {
+    for (const [, link] of html.matchAll(/data-link="((?:help:|check:|tool:|option:|#)[^"]+)"/g)) {
+      const [page, anchor] = link.replace(/^help:/, '').split('#');
+      const target = rendered.get(page || source);
+      assert.ok(target, source + ' -> ' + link);
+      if (anchor) assert.ok(target.includes('id="' + anchor + '"'), source + ' -> ' + link);
+    }
+  }
+});
+
 test('untrusted engine explanations cannot execute HTML, links or remote images', () => {
   for (const target of ['command:evil', 'command%3Aevil', 'javascript:evil', 'data:text/html,x', 'vscode:evil']) {
     const html = helpMarkdown(`[Run](${target})\n\n<img src=x onerror=evil()>\n<script>evil()</script>`, () => 'local-image');

@@ -162,6 +162,53 @@ test("cancellation releases unanswered activity and a late reply cannot hide new
   next.resolve(); await current; assert.equal(activity.forDocument(root), undefined);
 });
 
+// A late result or rejection after cancellation must not end any other request.
+test("activity counts the live request set in every completion order", async context => {
+  const { activity, middleware, clock } = setup(context);
+  const tasks = [["workspace/executeCommand", expansion], ["textDocument/hover", document], ["textDocument/definition", document]];
+  for (const first of [0, 1, 2]) {
+    for (const second of [0, 1, 2].filter(i => i !== first)) {
+      const order = [first, second, 3 - first - second];
+      for (let mask = 0; mask < 8; mask++) {
+        const running = tasks.map(([method, params]) => {
+          const token = cancellation(), reply = deferred();
+          const done = middleware.sendRequest(method, params, token, () => reply.promise);
+          return { token, reply, done };
+        });
+        clock.tick(250);
+        const live = new Set(order);
+        const check = () => {
+          const label = JSON.stringify({ mask, order, live: [...live] });
+          const current = activity.forDocument(root);
+          if (live.size === 0) assert.equal(current, undefined, label);
+          else assert.equal(current.pending, live.size, label);
+          running.forEach(({ token }, i) => assert.equal(token.listeners.size, live.has(i) ? 1 : 0, label));
+        };
+        check();
+        for (const i of order) {
+          if ((mask & (1 << i)) === 0) continue;
+          running[i].token.cancel();
+          live.delete(i);
+          check();
+        }
+        for (const i of order) {
+          const { reply, done } = running[i];
+          if (i === second) {
+            const rejected = assert.rejects(done, /connection closed/);
+            reply.reject(new Error("connection closed"));
+            await rejected;
+          } else {
+            reply.resolve(i);
+            assert.equal(await done, i);
+          }
+          live.delete(i);
+          check();
+        }
+      }
+    }
+  }
+});
+
 test("replacement scopes reject retired activity and preserve live feature middleware", async context => {
   // Guards old server replies clearing a replacement's activity and a wrapper hiding later feature middleware.
   const { activity, clock } = setup(context), pending = deferred(), next = deferred();

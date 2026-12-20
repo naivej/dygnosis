@@ -59,20 +59,22 @@ test('Help projects every paged canonical code and option into the existing read
   assert.ok(calls.some(call => call.args.parent === 'stoch_simul' && call.args.continuation === '2'));
 });
 
-test('Help fingerprint changes when consumed syntax JSON or the exporter changes', async () => {
+test('Help fingerprint follows the catalog, build inputs and exporter across checkout line endings', async () => {
   const base = path.resolve(os.tmpdir());
   const root = await fs.mkdtemp(path.join(base, 'dygnosis-help-fingerprint-'));
   try {
     for (const folder of ['src/engine/diagnostics', 'src/engine/catalog', 'src/mcp', 'editors/vscode/scripts']) await fs.mkdir(path.join(root, folder), { recursive: true });
-    for (const file of ['src/engine/diagnostics/explain.rs', 'src/mcp/mod.rs', 'Cargo.toml', 'Cargo.lock', 'editors/vscode/scripts/help.cjs']) await fs.writeFile(path.join(root, file), 'unchanged\n');
-    const syntax = path.join(root, 'src/engine/catalog/syntax_data.json');
-    await fs.writeFile(syntax, '{"name":"diff"}\n');
-    const before = await engineFingerprint(root);
-    await fs.writeFile(syntax, '{"name":"log"}\n');
-    assert.notEqual(await engineFingerprint(root), before);
-    const syntaxChanged = await engineFingerprint(root);
-    await fs.appendFile(path.join(root, 'editors/vscode/scripts/help.cjs'), '// Export changed\n');
-    assert.notEqual(await engineFingerprint(root), syntaxChanged);
+    const inputs = ['src/engine/diagnostics/explain.rs', 'src/mcp/mod.rs', 'Cargo.toml', 'Cargo.lock',
+      'editors/vscode/scripts/help.cjs', 'src/engine/catalog/syntax_data.json', 'build.rs'];
+    for (const file of inputs) await fs.writeFile(path.join(root, file), 'original\n');
+    for (const file of inputs) {
+      const before = await engineFingerprint(root);
+      await fs.writeFile(path.join(root, file), 'changed\n');
+      const changed = await engineFingerprint(root);
+      assert.notEqual(changed, before, file);
+      await fs.writeFile(path.join(root, file), 'changed\r\n');
+      assert.equal(await engineFingerprint(root), changed, file);
+    }
   } finally {
     assert.equal(path.dirname(path.resolve(root)), base);
     await fs.rm(root, { recursive: true, force: true });

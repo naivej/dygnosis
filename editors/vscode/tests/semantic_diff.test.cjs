@@ -386,24 +386,27 @@ test("added symbol cards show one declaration and omit repeated or empty metadat
 });
 // Guards repeated uses of a name becoming repeated links to the same equation.
 test("direct references list each scoped equation once per card side", () => {
-  const r = response(), template = r.diff.semantic.references[0], navigation = r.navigation.rows.pop();
-  r.diff.semantic.references = []; r.diff.semantic.rows[0].references = [];
-  for (const side of ["before", "after"]) {
-    for (const [index, label, offset, dimension] of [[1, "Production", -1, null], [3, "Capital accumulation", 0, null], [3, "Capital accumulation", -1, null], [4, "Capital accumulation", 0, null], [3, "Capital accumulation", 0, "firms"]]) {
-      const occurrence = r.diff.semantic.references.length, pointer = `/semantic/references/${occurrence}`;
-      const ref = { ...template, pointer, side, equation_pointer: pointer, equation_index: index, label, scope: { domain: dimension ? "heterogeneous" : "aggregate", dimension, block: null }, occurrence, timing: { ...template.timing, written_offset: offset, converted_offset: offset, occurrence } };
-      r.diff.semantic.references.push(ref); r.diff.semantic.rows[0].references.push(pointer);
-      const target = { ...navigation.after, occurrence_id: side + ":" + index, domain: ref.scope.domain, dimension, written_locations: [{ ...navigation.after.written_locations[0], input_id: side, file_key: roots[side] }] };
-      r.navigation.rows.push({ ...navigation, id: pointer, equation_pointer: pointer, before: side === "before" ? target : null, after: side === "after" ? target : null });
+  for (const copies of [1, 2, 5]) for (const sides of [["before", "after"], ["after", "before"]]) {
+    const r = response(), template = r.diff.semantic.references[0], navigation = r.navigation.rows.pop();
+    r.diff.semantic.references = []; r.diff.semantic.rows[0].references = [];
+    const repeated = Array.from({ length: copies }, (_, index) => [3, "Capital accumulation", -index, null]);
+    for (const side of sides) {
+      for (const [index, label, offset, dimension] of [[1, "Production", -1, null], ...repeated, [4, "Capital accumulation", 0, null], [3, "Capital accumulation", 0, "firms"]]) {
+        const occurrence = r.diff.semantic.references.length, pointer = `/semantic/references/${occurrence}`;
+        const ref = { ...template, pointer, side, equation_pointer: pointer, equation_index: index, label, scope: { domain: dimension ? "heterogeneous" : "aggregate", dimension, block: null }, occurrence, timing: { ...template.timing, written_offset: offset, converted_offset: offset, occurrence } };
+        r.diff.semantic.references.push(ref); r.diff.semantic.rows[0].references.push(pointer);
+        const target = { ...navigation.after, occurrence_id: side + ":" + index, domain: ref.scope.domain, dimension, written_locations: [{ ...navigation.after.written_locations[0], input_id: side, file_key: roots[side] }] };
+        r.navigation.rows.push({ ...navigation, id: pointer, equation_pointer: pointer, before: side === "before" ? target : null, after: side === "after" ? target : null });
+      }
     }
-  }
-  const env = webview(); env.renderDetail(parseCurrent(r));
-  const panels = descendants(env.elements.results).filter(element => ["side before", "side after"].includes(element.className));
-  for (const [index, side] of ["before", "after"].entries()) {
-    const links = descendants(panels[index]).filter(element => element.attributes["aria-label"]?.startsWith(`Open ${index ? "After" : "Before"} reference:`));
-    assert.deepEqual(links.map(link => link.textContent), ["Production", "Capital accumulation", "Capital accumulation", "Capital accumulation"]);
-    for (const [i, occurrence] of [0, 1, 3, 4].entries()) {
-      links[i].fire("click"); assert.equal(env.posted.at(-1).pointer, `/semantic/references/${index * 5 + occurrence}`); assert.equal(env.posted.at(-1).side, side);
+    const env = webview(); env.renderDetail(parseCurrent(r));
+    const panels = descendants(env.elements.results).filter(element => ["side before", "side after"].includes(element.className));
+    for (const [index, side] of ["before", "after"].entries()) {
+      const links = descendants(panels[index]).filter(element => element.attributes["aria-label"]?.startsWith(`Open ${index ? "After" : "Before"} reference:`));
+      assert.deepEqual(links.map(link => link.textContent), ["Production", "Capital accumulation", "Capital accumulation", "Capital accumulation"]);
+      for (const [i, occurrence] of [0, 1, 1 + copies, 2 + copies].entries()) {
+        links[i].fire("click"); assert.equal(env.posted.at(-1).pointer, `/semantic/references/${sides.indexOf(side) * (3 + copies) + occurrence}`); assert.equal(env.posted.at(-1).side, side);
+      }
     }
   }
 });
@@ -969,15 +972,17 @@ test("diff calculation notes require a missing calculated value", () => {
 
 // Guards per-use omission counts being presented as missing equations, and raw future reasons leaking into the view.
 test("diff notes keep useful missing-detail warnings and a plain fallback", () => {
-  const env = webview(), snapshot = parseCurrent(response()), row = snapshot.rows[0];
-  row.semantic.limits = [{ code: "references_partial", reason: "Direct local references were omitted by the comparison-wide reference limit.", omitted: 12, owner: "semantic_equations" }];
-  env.renderDetail(snapshot);
-  assert.equal(descendants(env.elements.results).find(element => element.className === "group-notes").textContent, "Some equation references were omitted to limit the comparison size. 12 omitted.");
-  row.semantic.limits.push({ code: "future_limit", reason: "Unknown retained producer correspondence.", omitted: 5, owner: "future" }); env.renderDetail(snapshot);
-  assert.match(env.elements.results.textContent, /Some details could not be compared\. Use Text diff to review the files\./);
-  assert.doesNotMatch(env.elements.results.textContent, /producer|correspondence/);
-  env.elements.search.value = "not a matching name"; env.elements.search.fire("input");
-  assert.equal(descendants(env.elements.results).some(element => element.className === "group-notes"), false);
+  for (const omitted of [1, 12, 2_495]) {
+    const env = webview(), snapshot = parseCurrent(response()), row = snapshot.rows[0];
+    row.semantic.limits = [{ code: "references_partial", reason: "Direct local references were omitted by the comparison-wide reference limit.", omitted, owner: "semantic_equations" }];
+    env.renderDetail(snapshot);
+    assert.equal(descendants(env.elements.results).find(element => element.className === "group-notes").textContent, `Some equation references were omitted to limit the comparison size. ${omitted} omitted.`);
+    row.semantic.limits.push({ code: "future_limit", reason: "Unknown retained producer correspondence.", omitted: 5, owner: "future" }); env.renderDetail(snapshot);
+    assert.match(env.elements.results.textContent, /Some details could not be compared\. Use Text diff to review the files\./);
+    assert.doesNotMatch(env.elements.results.textContent, /producer|correspondence/);
+    env.elements.search.value = "not a matching name"; env.elements.search.fire("input");
+    assert.equal(descendants(env.elements.results).some(element => element.className === "group-notes"), false);
+  }
 });
 
 test("row limitations stay with each affected change", () => {
@@ -1167,6 +1172,29 @@ test("change cards omit comments across runs and retain code highlights and sour
   button.fire("click"); assert.equal(env.posted.at(-1).rowId, row.id); assert.equal(env.posted.at(-1).side, "after");
   assert.ok(button.textContent.endsWith(":" + (row.navigation.after.written_locations[0].range.start.line + 1)));
   assert.deepEqual(row.semantic.expressions, original);
+});
+
+test("comment boundaries and transpose survive every split of a highlighted statement", () => {
+  // A comment marker split across token runs used to leak into Changes.
+  // Preserve literal markers, transpose and the exact changed text.
+  const env = webview(), snapshot = parseCurrent(response()), row = snapshot.rows[0];
+  row.semantic.family = "commands"; row.semantic.fields = []; row.semantic.references = [];
+  for (const value of ["'https://example/%file'", '"/*value*/"', "old'"]) {
+    for (const comment of ["% hidden", "// hidden", "/* hidden */"]) {
+      const prefix = "a=" + value + "; " + comment + "\n";
+      const text = prefix + "b=2;";
+      for (let split = 1; split < prefix.length; split++) {
+        const runs = [prefix.slice(0, split), prefix.slice(split)].map(text => ({ text, role: "unchanged" }));
+        runs.push({ text: "b=2;", role: "added" });
+        row.semantic.expressions = [{ field: "statement_text", before: null, after: { text, runs },
+          highlight_basis: "paired_expression", availability: "complete", reason: null }];
+        env.renderDetail({ ...snapshot, rows: [row] });
+        const code = descendants(env.elements.results).find(element => element.className === "expression");
+        assert.equal(code.textContent, "a=" + value + ";\nb=2;", text + " split at " + split);
+        assert.equal(descendants(code).filter(element => element.className === "token added").map(t => t.textContent).join(""), "b=2;");
+      }
+    }
+  }
 });
 
 test("displayed code removes MATLAB comments but keeps strings, transpose and separated names", () => {

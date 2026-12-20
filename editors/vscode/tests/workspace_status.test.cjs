@@ -229,15 +229,21 @@ test("coverage is independent of diagnostics and distinguishes failure, incomple
 });
 test("workspace hover combines incomplete and failed without counting queued work as a failure", () => {
   // Guards the grouped total including queued work or counting diagnostic errors as failed checks.
-  const entries = ["checked", "checked", "incomplete", "failed", "pending", "checking", "excluded"]
-    .map((state, index) => root(state, { root_uri: `${workspace}/${index}.mod`, errors: state === "checked" ? 2 : 0 }));
-  const content = workspaceStatusContent(parseWorkspaceStatus(facts(entries)));
-  assert.match(content.text, /4\/6 finished/);
-  assert.match(content.tooltip.value, /<td align="left">Checked<\/td><td align="right">2<\/td>/);
-  assert.match(content.tooltip.value, /<td align="left">Not fully checked<\/td><td align="right">2<\/td>/);
-  assert.match(content.tooltip.value, /<td align="left">Excluded<\/td><td align="right">1<\/td>/);
-  assert.doesNotMatch(content.tooltip.value, /Pending|Checking/);
-  assert.match(content.accessibilityLabel, /Checked: 2\. Not fully checked: 2\. Incomplete: 1\. Failed: 1\. Excluded: 1\./);
+  for (const checked of [1, 2]) for (const incomplete of [1, 3]) for (const failed of [1, 4]) {
+    for (const pending of [1, 5]) for (const excluded of [1, 6]) {
+      const states = { checked, incomplete, failed, pending, checking: 1, excluded };
+      const entries = Object.entries(states).flatMap(([state, count]) => Array.from({ length: count }, (_, i) =>
+        root(state, { root_uri: `${workspace}/${state}-${i}.mod`, errors: state === "checked" ? i + 2 : 0 })));
+      const content = workspaceStatusContent(parseWorkspaceStatus(facts(entries)));
+      const finished = checked + incomplete + failed;
+      assert.ok(content.text.includes(`${finished}/${entries.length - excluded} finished`), content.text);
+      for (const [label, count] of [["Checked", checked], ["Not fully checked", incomplete + failed], ["Excluded", excluded]]) {
+        assert.ok(content.tooltip.value.includes(`<td align="left">${label}</td><td align="right">${count}</td>`));
+      }
+      assert.doesNotMatch(content.tooltip.value, /Pending|Checking/);
+      assert.ok(content.accessibilityLabel.includes(`Checked: ${checked}. Not fully checked: ${incomplete + failed}. Incomplete: ${incomplete}. Failed: ${failed}. Excluded: ${excluded}.`));
+    }
+  }
 });
 
 test("workspace hover retains cancellation, discovery and disabled outcomes beside the summary", () => {
@@ -431,16 +437,29 @@ test("a workspace reason opens only its verified written range", async () => {
     await flush();
     const row = child(rows(env)[0], "main.mod").children[0];
     const click = () => env.host.commands.get(row.command.command)(...row.command.arguments);
-    await click();
-    assert.deepEqual(proofs[0], [{ root_uri: entry.root_uri, revision: entry.revision }]);
-    assert.deepEqual(opened, [location]);
-    assert.deepEqual(env.host.notifications, []);
+    const accepted = [];
+    for (const ending of ["\n", "\r\n", "\r"]) {
+      target.getText = () => source.replaceAll("\n", ending);
+      await click();
+      accepted.push(location);
+      assert.deepEqual(proofs.at(-1), [{ root_uri: entry.root_uri, revision: entry.revision }]);
+      assert.deepEqual(opened, accepted);
+      assert.deepEqual(env.host.notifications, []);
+    }
 
+    // A moved directive and a same-length edit must both invalidate the
+    // text proof, including when only the comment or final line changed.
     const unchanged = target.getText;
-    target.getText = () => "\n" + unchanged();
-    await click();
-    assert.match(env.host.notifications.at(-1), /Could not open missing.inc\.[\s\S]*written source changed/);
-    assert.deepEqual(env.host.notificationOptions.at(-1), ["Recheck workspace"]);
+    for (const changed of ["\n" + source, source.replace("missing", "another"),
+      source.replace("Calibration", "calibration"), source + "// λ 🚀"]) {
+      target.getText = () => changed;
+      const notices = env.host.notifications.length;
+      await click();
+      assert.equal(env.host.notifications.length, notices + 1);
+      assert.match(env.host.notifications.at(-1), /Could not open missing.inc\.[\s\S]*written source changed/);
+      assert.deepEqual(env.host.notificationOptions.at(-1), ["Recheck workspace"]);
+      assert.deepEqual(opened, accepted);
+    }
 
     target.getText = unchanged;
     env.host.missing = location.uri;
@@ -466,10 +485,11 @@ test("a workspace reason opens only its verified written range", async () => {
     await opening;
     assert.match(env.host.notifications.at(-1), /Could not open missing.inc\.[\s\S]*check result changed/);
 
+    const priorProofs = proofs.length;
     await click();
     assert.match(env.host.notifications.at(-1), /Could not open missing.inc\.[\s\S]*check result changed/);
-    assert.equal(proofs.length, 5, "a stale row never requests a new location");
-    assert.deepEqual(opened, [location], "unavailable targets never reveal an editor range");
+    assert.equal(proofs.length, priorProofs, "a stale row never requests a new location");
+    assert.deepEqual(opened, accepted, "unavailable targets never reveal an editor range");
   } finally { registration.dispose(); }
 });
 
