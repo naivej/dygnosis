@@ -20,7 +20,6 @@ pub(crate) const FOR_END_ORIGIN_PREFIX: &str = "\0for-origin-end:";
 
 type MacroTypeError = (Span, &'static str, String);
 type SubstitutionOrigins = Vec<(Span, Arc<[usize]>)>;
-type Interpolation = (String, Vec<Token>, Option<Arc<[usize]>>);
 type ConfiguredStatus = (
     Arc<Vec<Token>>,
     Vec<MacroTypeError>,
@@ -3308,7 +3307,7 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                                         &mut out,
                                         &mut traces,
                                         tok.span,
-                                        &text,
+                                        text,
                                         prepaid,
                                     );
                                 }
@@ -3449,23 +3448,20 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
             || (tok.kind == TokenKind::String && tok.text(state.src).contains("@{"))
         {
             if emitting(&stack) {
+                let record = state.source.is_some();
                 let replacements = if tok.kind == TokenKind::String {
-                    subst_quoted(state.src, tok, state.defines, state.budget).map(|expansion| {
-                        (expansion.tokens, expansion.substitutions, expansion.origins)
-                    })
+                    subst_quoted(state.src, tok, state.defines, state.budget, record)
                 } else {
-                    subst_interp(state.src, tok, state.defines, state.budget)
+                    subst_interp(state.src, tok, state.defines, state.budget, record)
                         .map_err(|error| (tok.span, error))
-                        .map(|(display, tokens, origins)| {
-                            (
-                                tokens,
-                                vec![(tok.span, display)],
-                                origins.map_or_else(Vec::new, |origins| vec![(tok.span, origins)]),
-                            )
-                        })
                 };
                 match replacements {
-                    Ok((replacements, substitutions, origins)) => {
+                    Ok(Substitution {
+                        tokens,
+                        substitutions,
+                        origins,
+                        mut prepaid,
+                    }) => {
                         let macro_active = !state.origin_stack.is_empty() || !origins.is_empty();
                         if let Some(recorder) = state.source.as_deref_mut() {
                             for (span, display) in substitutions {
@@ -3483,7 +3479,7 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                         // An empty value still proves that this written
                         // substitution executed. No emitted token can retain
                         // that fact for the shared availability trace.
-                        if replacements.is_empty()
+                        if tokens.is_empty()
                             && !state.stopped
                             && let Some(visitor) = state.file_visitor.as_deref_mut()
                             && let Err(error) = visitor.region(
@@ -3497,8 +3493,10 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                         {
                             note_eval_failure(state, tok.span, error, "");
                         }
-                        for replacement in replacements {
-                            emit(state, &mut out, &mut traces, replacement);
+                        for token in tokens {
+                            let paid = prepaid.min(token.text(state.src).len());
+                            prepaid -= paid;
+                            emit_prepaid(state, &mut out, &mut traces, token, paid);
                         }
                         state.origin_stack.truncate(depth);
                         if let Some(recorder) = state.source.as_deref_mut() {
@@ -3573,7 +3571,7 @@ fn emit_generated(
     out: &mut Vec<Token>,
     traces: &mut Vec<TokenTrace>,
     span: Span,
-    text: &str,
+    text: String,
     prepaid: usize,
 ) {
     if text.is_empty() {
@@ -3583,8 +3581,7 @@ fn emit_generated(
     // spacing instead of inventing spaces around `.` and `;`.
     let mut token = Token::with_lexeme(TokenKind::Ident, span, text);
     token.glue_left = true;
-    token.output_prepaid = prepaid;
-    emit(state, out, traces, token);
+    emit_prepaid(state, out, traces, token, prepaid);
 }
 
 fn push_substitution_origins(
@@ -3629,20 +3626,23 @@ fn interpolation_text(
     crate::engine::language::macro_expr::render_interpolation_budget(value, budget)
 }
 
-fn note_prepaid(tokens: &mut [Token], mut prepaid: usize) {
-    for token in tokens {
-        let len = token.lexeme.as_ref().map(String::len).unwrap_or(0);
-        let take = prepaid.min(len);
-        token.output_prepaid = take;
-        prepaid -= take;
-    }
-}
-
 fn emit(
     state: &mut ExpandState<'_, '_>,
     out: &mut Vec<Token>,
     traces: &mut Vec<TokenTrace>,
     tok: Token,
+) {
+    emit_prepaid(state, out, traces, tok, 0);
+}
+
+// The output charge belongs to this emission. No parser or replay needs
+// a per-token copy of it after the execution budget has been debited.
+fn emit_prepaid(
+    state: &mut ExpandState<'_, '_>,
+    out: &mut Vec<Token>,
+    traces: &mut Vec<TokenTrace>,
+    tok: Token,
+    prepaid: usize,
 ) {
     if state.stopped && tok.kind != TokenKind::Eof {
         return;
@@ -3657,7 +3657,7 @@ fn emit(
             note_eval_failure(state, tok.span, error, "");
             return;
         }
-        let bytes = tok.text(state.src).len().saturating_sub(tok.output_prepaid);
+        let bytes = tok.text(state.src).len().saturating_sub(prepaid);
         if let Err(error) = state.budget.spend_output(bytes) {
             note_eval_failure(state, tok.span, error, "");
             return;
@@ -4165,7 +4165,8 @@ fn subst_interp(
     tok: &Token,
     defines: &mut HashMap<String, MacroVal>,
     budget: &mut MacroBudget,
-) -> Result<Interpolation, MacroEvalError> {
+    record: bool,
+) -> Result<Substitution, MacroEvalError> {
     let text = tok.text(src);
     let inner = text
         .strip_prefix("@{")
@@ -4183,30 +4184,46 @@ fn subst_interp(
     // later, so a value may open a comment, close a quote, or join a name.
     // Generated `@#` and `@{` stay characters; that later lexer does not run
     // the macro processor again. Rendering already charged these bytes.
-    if repl.is_empty() {
-        return Ok((repl, Vec::new(), origins));
-    }
-    let mut token = Token::with_lexeme(TokenKind::Ident, tok.span, repl.clone());
-    token.glue_left = true;
-    token.output_prepaid = repl.len();
-    Ok((repl, vec![token], origins))
+    let prepaid = repl.len();
+    let substitutions = if record {
+        vec![(tok.span, repl.clone())]
+    } else {
+        Vec::new()
+    };
+    let tokens = if repl.is_empty() {
+        Vec::new()
+    } else {
+        let mut token = Token::with_lexeme(TokenKind::Ident, tok.span, repl);
+        token.glue_left = true;
+        vec![token]
+    };
+    Ok(Substitution {
+        tokens,
+        substitutions,
+        origins: origins
+            .into_iter()
+            .map(|origins| (tok.span, origins))
+            .collect(),
+        prepaid,
+    })
 }
 
-/// Substitute inside a quoted .mod value without changing its string boundary.
-/// Dynare expands before string lexing. A replacement that closes the quote or
-/// adds a line needs a surrounding-source lexer pass and stays incomplete here.
-struct QuotedExpansion {
+struct Substitution {
     tokens: Vec<Token>,
+    prepaid: usize,
     substitutions: Vec<(Span, String)>,
     origins: SubstitutionOrigins,
 }
 
+/// Substitute inside a quoted .mod value. A replacement can close the
+/// quote and may contribute more than one emitted token.
 fn subst_quoted(
     src: &str,
     tok: &Token,
     defines: &mut HashMap<String, MacroVal>,
     budget: &mut MacroBudget,
-) -> Result<QuotedExpansion, (Span, MacroEvalError)> {
+    record: bool,
+) -> Result<Substitution, (Span, MacroEvalError)> {
     let text = tok.text(src);
     let delimiter = text
         .chars()
@@ -4248,7 +4265,9 @@ fn subst_quoted(
                     interpolation_text(&value, budget).map_err(|error| (span, error))?;
                 prepaid = prepaid.saturating_add(replacement.len());
                 output.push_str(&replacement);
-                substitutions.push((span, replacement));
+                if record {
+                    substitutions.push((span, replacement));
+                }
                 if let Some(definitions) =
                     budget.expression_origins().map_err(|error| (span, error))?
                 {
@@ -4268,7 +4287,7 @@ fn subst_quoted(
         .iter()
         .filter(|piece| piece.kind != TokenKind::Eof)
         .collect();
-    let mut tokens = if pieces.len() == 1 && pieces[0].kind == TokenKind::String {
+    let tokens = if pieces.len() == 1 && pieces[0].kind == TokenKind::String {
         vec![Token::with_lexeme(TokenKind::String, tok.span, output)]
     } else {
         pieces
@@ -4276,9 +4295,9 @@ fn subst_quoted(
             .map(|piece| Token::with_lexeme(piece.kind, tok.span, piece.text(&output)))
             .collect()
     };
-    note_prepaid(&mut tokens, prepaid);
-    Ok(QuotedExpansion {
+    Ok(Substitution {
         tokens,
+        prepaid,
         substitutions,
         origins,
     })
@@ -5565,37 +5584,56 @@ mod budget_regressions {
                 bytes += format!("options_.macrovars_line_{}.name{i} = {i};\n", count + 1).len();
             }
             source.push_str("@#echomacrovars(save)\n");
-            let allowance = |size| {
-                let mut budget = MacroBudget::new();
-                budget
-                    .spend_output(budget.remaining_output() - size)
-                    .unwrap();
-                budget
-            };
-            for limit in [bytes, bytes - 1] {
-                let mut budget = allowance(limit);
-                let mut capture = None;
-                let (_, errors, incomplete, reasons, _) = expand_macros_with_status_configured(
-                    &source,
-                    &[],
-                    &[],
-                    &mut budget,
-                    None,
-                    None,
-                    Some(&mut capture),
-                );
-                if limit == bytes {
-                    assert!(errors.is_empty() && incomplete.is_none(), "{reasons:?}");
-                    assert_eq!(budget.remaining_output(), 0);
-                    let trace = capture.unwrap();
-                    assert!(trace.checked_tokens(&mut allowance(bytes - 1)).is_none());
-                    let mut replay = allowance(bytes);
-                    assert!(trace.replay(&mut replay).is_some());
-                    assert_eq!(replay.remaining_output(), 0);
-                } else {
-                    assert!(incomplete.is_some() && capture.is_none());
-                    assert!(reasons.iter().any(|r| r.limit_name == Some("output size")));
-                }
+            assert_output_boundary(&source, bytes);
+        }
+    }
+
+    #[test]
+    fn interpolation_pays_for_values_and_written_bytes_exactly_once() {
+        // A substitution may emit nothing, share a quoted token with
+        // another value or split one written token into several pieces.
+        for value in ["", "x", "abc123", "λ", "a'+z+'b"] {
+            let prefix = format!("@#define s = \"{value}\"\n");
+            for (body, expected) in [
+                ("@{s};", format!("{value};")),
+                ("'x@{s}_@{s}'", format!("'x{value}_{value}'")),
+            ] {
+                assert_output_boundary(&format!("{prefix}{body}"), expected.len());
+            }
+        }
+    }
+
+    fn assert_output_boundary(source: &str, bytes: usize) {
+        let allowance = |size| {
+            let mut budget = MacroBudget::new();
+            budget
+                .spend_output(budget.remaining_output() - size)
+                .unwrap();
+            budget
+        };
+        for limit in [bytes, bytes - 1] {
+            let mut budget = allowance(limit);
+            let mut capture = None;
+            let (_, errors, incomplete, reasons, _) = expand_macros_with_status_configured(
+                source,
+                &[],
+                &[],
+                &mut budget,
+                None,
+                None,
+                Some(&mut capture),
+            );
+            if limit == bytes {
+                assert!(errors.is_empty() && incomplete.is_none(), "{reasons:?}");
+                assert_eq!(budget.remaining_output(), 0);
+                let trace = capture.unwrap();
+                assert!(trace.checked_tokens(&mut allowance(bytes - 1)).is_none());
+                let mut replay = allowance(bytes);
+                assert!(trace.replay(&mut replay).is_some());
+                assert_eq!(replay.remaining_output(), 0);
+            } else {
+                assert!(incomplete.is_some() && capture.is_none());
+                assert!(reasons.iter().any(|r| r.limit_name == Some("output size")));
             }
         }
     }

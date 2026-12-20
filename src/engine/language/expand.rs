@@ -906,7 +906,6 @@ pub(crate) fn same_completed_parser_input(
             || old.expanded_adjacent_next != new.expanded_adjacent_next
             || old.glue_left != new.glue_left
             || old.comment_context != new.comment_context
-            || old.output_prepaid != new.output_prepaid
         {
             return false;
         }

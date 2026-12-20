@@ -11,6 +11,31 @@ use crate::engine::language::macro_expr::MacroBudget;
 use crate::engine::language::span::{LineIndex, SourceLines, Span};
 
 #[test]
+fn dense_plain_files_share_comment_spans_and_tokens_under_the_raw_budget() {
+    // At about 64k tokens a single comment used to tip a whole stream
+    // over 4 MiB. Both readers then lexed the same immutable file again.
+    for (rows, fits) in [(8_000, true), (16_000, true), (32_000, false)] {
+        let text = Arc::new(format!("/* model */\n{}", "x=1;\n".repeat(rows)));
+        let source = MacroSource::build(text.clone(), &mut MacroBudget::new()).unwrap();
+        let first = source.raw_lexed(&text);
+        let second = source.raw_lexed(&text);
+        assert_eq!(first.tokens.len(), rows * 4 + 1);
+        assert_eq!(
+            first.block_comments.as_deref().unwrap(),
+            &[Span::new(0, 11)]
+        );
+        assert_eq!(Arc::ptr_eq(&first.tokens, &second.tokens), fits, "{rows}");
+        assert_eq!(
+            Arc::ptr_eq(
+                first.block_comments.as_ref().unwrap(),
+                second.block_comments.as_ref().unwrap(),
+            ),
+            fits
+        );
+    }
+}
+
+#[test]
 fn normalized_sources_share_unchanged_bytes_and_keep_offsets_and_guards() {
     // An extra CR in a mixed file must not move later UTF-8 byte positions,
     // corrupt the original guard or force a copy in ordinary LF/CRLF files.

@@ -258,10 +258,7 @@ impl ReusableBody {
             {
                 return false;
             }
-            if new.emitted.is_some()
-                || old.emitted.is_some()
-                || new.output_prepaid != old.output_prepaid
-            {
+            if new.emitted.is_some() || old.emitted.is_some() {
                 old.clone_from(new);
             }
         }

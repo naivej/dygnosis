@@ -64,8 +64,6 @@ pub struct Token {
     /// This token was recognized inside a block comment. Its side effects run,
     /// and its replacement text stays out of the model token stream.
     pub(crate) comment_context: bool,
-    /// Bytes already charged to the root output budget by value rendering.
-    pub(crate) output_prepaid: usize,
 }
 
 impl Token {
@@ -78,7 +76,6 @@ impl Token {
             expanded_adjacent_next: None,
             glue_left: false,
             comment_context: false,
-            output_prepaid: 0,
         }
     }
 
@@ -91,7 +88,6 @@ impl Token {
             expanded_adjacent_next: None,
             glue_left: false,
             comment_context: false,
-            output_prepaid: 0,
         }
     }
 
