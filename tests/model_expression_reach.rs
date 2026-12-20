@@ -5,6 +5,9 @@ use dygnosis::{
 };
 use serde::Deserialize;
 
+#[path = "properties/layout.rs"]
+mod layout;
+
 // Exact sources and official sentences from the pinned 644-case reach audit.
 // Keep this fixture portable with the public product repository.
 #[derive(Deserialize)]
@@ -46,58 +49,11 @@ fn exact_model_expression_reach_regressions_and_accepted_controls() {
     );
     assert_eq!(cases.iter().filter(|case| case.accepted).count(), 108);
     let mut failures = Vec::new();
-    for case in cases {
-        let rows = analyze(&parse(&case.source));
-        if case.accepted {
-            if rows.iter().any(|row| row.severity == Severity::Error) {
-                failures.push(format!("{}: accepted control: {rows:?}", case.name));
-            }
-            if !case.family.starts_with('W') {
-                continue;
-            }
-        }
-        let severity = if case.family.starts_with('W') {
-            Severity::Warning
-        } else {
-            Severity::Error
-        };
-        // Existing fire rows retain their documented editor ranges. All owned
-        // gaps and all existing generic role/timing rows lock written ranges.
-        let strict = case.baseline_reach == "gap"
-            || matches!(
-                case.family.as_str(),
-                "E280" | "E281" | "E294" | "E024" | "E182"
-            );
-        if case.baseline_reach == "gap" {
-            assert!(
-                case.range.is_some(),
-                "{}: owned gap has no written range",
-                case.name
-            );
-        }
-        let expected_sentences = if strict && case.family == "E020" {
-            let [start, end] = case.range.unwrap();
-            let name = &case.source[start as usize..end as usize];
-            vec![format!(
-                "Undeclared identifier '{name}' in equation. Fix: add '{name}' to a var, varexo, or parameters declaration."
-            )]
-        } else {
-            case.sentences.clone()
-        };
-        let found = rows.iter().any(|row| {
-            row.code == case.family
-                && row.severity == severity
-                && (!strict || expected_sentences.contains(&row.message))
-                && (!strict
-                    || case
-                        .range
-                        .is_none_or(|[start, end]| row.span.start == start && row.span.end == end))
-        });
-        if !found {
-            failures.push(format!(
-                "{}: missing {} {:?}, expected {:?} at {:?}: {rows:?}",
-                case.name, case.family, severity, expected_sentences, case.range
-            ));
+    // Moving an expression past a comment must move the diagnostic by its
+    // UTF-8 byte length, without changing the refusal or losing a valid call.
+    for case in &cases {
+        for layout in layout::layouts(&case.source) {
+            check_expression(case, &layout, &mut failures);
         }
     }
     assert!(
@@ -106,6 +62,66 @@ fn exact_model_expression_reach_regressions_and_accepted_controls() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+fn check_expression(case: &Case, layout: &layout::Layout<'_>, failures: &mut Vec<String>) {
+    let source = &layout.text;
+    let rows = analyze(&parse(source));
+    if case.accepted {
+        if rows.iter().any(|row| row.severity == Severity::Error) {
+            failures.push(format!(
+                "{}: accepted control {source:?}: {rows:?}",
+                case.name
+            ));
+        }
+        if !case.family.starts_with('W') {
+            return;
+        }
+    }
+    let severity = if case.family.starts_with('W') {
+        Severity::Warning
+    } else {
+        Severity::Error
+    };
+    // Existing fire rows retain their documented editor ranges. All owned
+    // gaps and all existing generic role/timing rows lock written ranges.
+    let strict = case.baseline_reach == "gap"
+        || matches!(
+            case.family.as_str(),
+            "E280" | "E281" | "E294" | "E024" | "E182"
+        );
+    if case.baseline_reach == "gap" {
+        assert!(
+            case.range.is_some(),
+            "{}: owned gap has no written range",
+            case.name
+        );
+    }
+    let expected_sentences = if strict && case.family == "E020" {
+        let [start, end] = case.range.unwrap();
+        let name = &case.source[start as usize..end as usize];
+        vec![format!(
+            "Undeclared identifier '{name}' in equation. Fix: add '{name}' to a var, varexo, or parameters declaration."
+        )]
+    } else {
+        case.sentences.clone()
+    };
+    let range = case
+        .range
+        .map(|range| range.map(|byte| layout.offset(byte)));
+    let found = rows.iter().any(|row| {
+        row.code == case.family
+            && row.severity == severity
+            && (!strict || expected_sentences.contains(&row.message))
+            && (!strict
+                || range.is_none_or(|[start, end]| row.span.start == start && row.span.end == end))
+    });
+    if !found {
+        failures.push(format!(
+            "{}: missing {} {:?}, expected {:?} at {:?} in {source:?}: {rows:?}",
+            case.name, case.family, severity, expected_sentences, range
+        ));
+    }
 }
 
 #[test]

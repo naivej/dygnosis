@@ -5,6 +5,13 @@ use std::time::Duration;
 use dygnosis::preprocessor::find_preprocessor;
 use dygnosis::{Diagnostic, JsonStage, Severity, analyze, check_file, parse, run_preprocessor};
 
+#[path = "properties/fixtures.rs"]
+mod fixtures;
+#[path = "properties/guidance.rs"]
+mod guidance;
+#[path = "properties/layout.rs"]
+mod layout;
+
 const ACCEPT_ARCHIVES: &[&str] = &[
     "trend_rbc_gov_inv",
     "sims_wu_2019",
@@ -6065,6 +6072,43 @@ fn unicode_display_accepted_at_check() {
     assert_no_error(&analyze(&parse(&text)), "unicode display analyze()");
 }
 
+// A diagnostic must survive moving the input past comments or changing its
+// line endings. Use the pinned expectation even when Dynare is not installed.
+#[test]
+fn diagnostic_properties_preserve_refusals_and_quiet_controls() {
+    for row in HONESTY_FIRE {
+        let path = honesty_mod_path(row.fixture);
+        let severity = match row.kind {
+            HonestyKind::Error { .. } => Severity::Error,
+            HonestyKind::Warning => Severity::Warning,
+        };
+        for layout::Layout { text: source, .. } in layout::layouts(&read_path(&path)) {
+            let diagnostics = check_file(&source, path.to_str().unwrap());
+            assert!(
+                diagnostics.iter().any(|d| d.code == row.code
+                    && d.severity == severity
+                    && d.message.contains(row.our_needle)),
+                "{}: expected {} {:?} in {source:?}, got {diagnostics:?}",
+                row.fixture,
+                row.code,
+                row.our_needle
+            );
+        }
+    }
+    for row in HONESTY_CLASH_QUIET {
+        let path = fixture(row.fixture);
+        for layout::Layout { text: source, .. } in layout::layouts(&read_path(&path)) {
+            let diagnostics = check_file(&source, path.to_str().unwrap());
+            assert!(
+                diagnostics.iter().all(|d| d.code != row.code),
+                "{}: unexpected {} in {source:?}, got {diagnostics:?}",
+                row.fixture,
+                row.code
+            );
+        }
+    }
+}
+
 #[test]
 fn honesty_fire_table() {
     let Some(pp) = find_preprocessor(None) else {
@@ -6494,47 +6538,51 @@ fn write_stage_refuses_load_params_epilogue_name() {
     let path = fixture("d_writer/e380_load_params_epilogue.mod");
     let text = read_path(&path);
     let dir = path.parent().expect("fixture parent").to_path_buf();
-    let before: HashSet<PathBuf> = fixture_dir_snapshot(&dir);
+    // Changing newlines or adding comments must neither move the refusal
+    // into an earlier stage nor leave generated files in the source folder.
+    for layout::Layout { text, .. } in layout::layouts(&text) {
+        let before: HashSet<PathBuf> = fixture_dir_snapshot(&dir);
 
-    let checked = spawn(&text, &path, &pp, JsonStage::Check);
-    assert!(
-        checked.success,
-        "d_writer/e380_load_params_epilogue.mod should be accepted at check: stdout {:?} stderr {:?}",
-        checked.raw_stdout, checked.raw_stderr
-    );
-    let transformed = spawn(&text, &path, &pp, JsonStage::Transform);
-    assert!(
-        transformed.success,
-        "d_writer/e380_load_params_epilogue.mod should be accepted at transform: stdout {:?} stderr {:?}",
-        transformed.raw_stdout, transformed.raw_stderr
-    );
+        let checked = spawn(&text, &path, &pp, JsonStage::Check);
+        assert!(
+            checked.success,
+            "d_writer/e380_load_params_epilogue.mod should be accepted at check: stdout {:?} stderr {:?}",
+            checked.raw_stdout, checked.raw_stderr
+        );
+        let transformed = spawn(&text, &path, &pp, JsonStage::Transform);
+        assert!(
+            transformed.success,
+            "d_writer/e380_load_params_epilogue.mod should be accepted at transform: stdout {:?} stderr {:?}",
+            transformed.raw_stdout, transformed.raw_stderr
+        );
 
-    let written = spawn(&text, &path, &pp, JsonStage::Write);
-    assert!(
-        !written.success,
-        "d_writer/e380_load_params_epilogue.mod should be refused on the write run: stdout {:?} stderr {:?} diags {:?}",
-        written.raw_stdout, written.raw_stderr, written.diagnostics
-    );
-    assert!(
-        they_mention(
-            &written,
-            "Unsupported variable type for A in load_params_and_steady_state"
-        ),
-        "write run should print their sentence: stdout {:?} stderr {:?} diags {:?}",
-        written.raw_stdout,
-        written.raw_stderr,
-        written.diagnostics
-    );
+        let written = spawn(&text, &path, &pp, JsonStage::Write);
+        assert!(
+            !written.success,
+            "d_writer/e380_load_params_epilogue.mod should be refused on the write run: stdout {:?} stderr {:?} diags {:?}",
+            written.raw_stdout, written.raw_stderr, written.diagnostics
+        );
+        assert!(
+            they_mention(
+                &written,
+                "Unsupported variable type for A in load_params_and_steady_state"
+            ),
+            "write run should print their sentence: stdout {:?} stderr {:?} diags {:?}",
+            written.raw_stdout,
+            written.raw_stderr,
+            written.diagnostics
+        );
 
-    let after: HashSet<PathBuf> = fixture_dir_snapshot(&dir);
-    let leftovers: Vec<String> = after
-        .difference(&before)
-        .map(|p| p.display().to_string())
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "write run left entries beside the fixture: {leftovers:?}"
-    );
+        let after: HashSet<PathBuf> = fixture_dir_snapshot(&dir);
+        let leftovers: Vec<String> = after
+            .difference(&before)
+            .map(|p| p.display().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "write run left entries beside the fixture: {leftovers:?} for {text:?}"
+        );
+    }
 }
 
 /// Entries of a fixture directory, panicking like `read_path` when unreadable.
