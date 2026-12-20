@@ -6,14 +6,14 @@
 //! heterogeneous rows stay separate even when an index or a name matches.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::engine::diagnostics::check_e060::check_e063;
 use crate::engine::diagnostics::check_writing::model_structure;
-use crate::engine::language::expand::{ExpandReport, expand_report};
+use crate::engine::language::expand::{ExpandReport, parse_and_expand};
 use crate::engine::language::expr::{ExprId, ExprKind, IdentRef};
 use crate::engine::language::intern::Name;
 use crate::engine::language::model::{Decl, Equation, ExternalFunctionStmt, Model, TrendVar};
-use crate::engine::language::parser::parse;
 use crate::engine::language::span::Span;
 use crate::engine::workspace::Workspace;
 
@@ -169,14 +169,18 @@ pub(crate) fn extract_prepared(
     if request.names.is_empty() && request.tags.is_empty() && selector.is_none() {
         return Err(ExtractError::EmptySelector);
     }
-    let mut hits = matching_places(model, report, request);
+    let companions = Companions {
+        model,
+        replacements: Default::default(),
+    };
+    let mut hits = matching_places(&companions, report, request);
     if let Some(selector) = selector {
         hits.retain(|place| match &selector {
             ExtractSelector::Occurrence(id) => eq_at(model, *place).parse_order == *id,
             ExtractSelector::Counted { dimension, index } => {
                 !eq_at(model, *place).static_tag
                     && scope_key(model, *place).map(|name| model.name(name)) == dimension.as_deref()
-                    && public_index(model, *place) == Some(*index)
+                    && public_index(model, report, *place) == Some(*index)
             }
         });
     }
@@ -223,11 +227,11 @@ pub(crate) fn extract_prepared(
         });
     }
 
-    let mut kept = kept_equations(model, report, &hits);
+    let mut kept = kept_equations(&companions, report, &hits);
     let mut named = named::NamedContext::default();
     let (kept_places, constraints, closure) = loop {
         let kept_places: Vec<EqRef> = kept.iter().map(|row| row.place).collect();
-        if let Some(detail) = required_partner_problem(model, &kept_places) {
+        if let Some(detail) = required_partner_problem(&companions, &kept_places) {
             return Ok(unsupported(UnsupportedKind::CompilationUnit, detail));
         }
         let constraints = match required_constraints(model, &kept_places) {
@@ -240,7 +244,8 @@ pub(crate) fn extract_prepared(
             Ok(grew) => grew,
             Err(detail) => return Ok(unsupported(UnsupportedKind::Pac, detail)),
         };
-        let added_equations = add_dependency_equations(model, report, &mut kept, &named.equations);
+        let added_equations =
+            add_dependency_equations(&companions, report, &mut kept, &named.equations);
         if !grew && !added_equations {
             break (kept_places, constraints, closure);
         }
@@ -256,16 +261,17 @@ pub(crate) fn extract_prepared(
 
     let selected_equations = kept
         .iter()
-        .map(|row| selected_row(model, row.place, row.role))
+        .map(|row| selected_row(model, report, row.place, row.role))
         .collect::<Vec<_>>();
     let origins = kept
         .iter()
-        .map(|row| {
+        .zip(&selected_equations)
+        .map(|(row, selected)| {
             origin_row(
                 model,
                 report,
                 row.place,
-                row.role,
+                selected,
                 request.active_file.as_deref(),
             )
         })
@@ -311,8 +317,8 @@ struct EqRef {
 }
 
 struct Unit {
-    model: Model,
-    report: ExpandReport,
+    model: Arc<Model>,
+    report: Arc<ExpandReport>,
     missing_include: bool,
 }
 
@@ -324,11 +330,10 @@ struct Unit {
 /// of the active file in the map.
 fn prepare(request: &ExtractRequest) -> Option<Unit> {
     if request.files.is_empty() {
-        let model = parse(&request.file_content);
-        let report = expand_report(&request.file_content);
+        let (model, report) = parse_and_expand(&request.file_content);
         return Some(Unit {
-            model,
-            report,
+            model: Arc::new(model),
+            report: Arc::new(report),
             missing_include: false,
         });
     }
@@ -338,8 +343,8 @@ fn prepare(request: &ExtractRequest) -> Option<Unit> {
     files.retain(|key, _| key.replace('\\', "/") != active_path);
     files.insert(active.to_string(), request.file_content.clone());
     let mut ws = Workspace::overlay_documents(&files);
-    let model = ws.get_effective_model(active).cloned()?;
-    let report = ws.expand_report(active).cloned()?;
+    let model = ws.effective_model_snapshot(active)?;
+    let report = ws.expand_report_snapshot(active)?;
     let missing_include = !ws.find_unresolved_includes(active).is_empty();
     Some(Unit {
         model,
@@ -352,10 +357,9 @@ fn origin_row(
     model: &Model,
     report: &ExpandReport,
     place: EqRef,
-    role: EquationRole,
+    row: &SelectedEquation,
     active_file: Option<&str>,
 ) -> ExtractOrigin {
-    let row = selected_row(model, place, role);
     let mapped = row_origin(report, place).map(|row| &row.origin);
     let frames = mapped
         .map(|origin| {
@@ -374,7 +378,7 @@ fn origin_row(
         .unwrap_or_default();
     ExtractOrigin {
         domain: row.domain,
-        dimension: row.dimension,
+        dimension: row.dimension.clone(),
         index: row.index,
         role: row.role,
         span: mapped
@@ -421,14 +425,48 @@ fn unsupported(kind: UnsupportedKind, detail: impl Into<String>) -> ExtractResul
 /// Selector hits in source order. A set `dimension` searches only that
 /// heterogeneity dimension. An omitted dimension searches every scope.
 /// An aggregate row and a heterogeneous row are never the same hit.
-fn matching_places(model: &Model, report: &ExpandReport, request: &ExtractRequest) -> Vec<EqRef> {
+fn matching_places(
+    companions: &Companions<'_>,
+    report: &ExpandReport,
+    request: &ExtractRequest,
+) -> Vec<EqRef> {
+    let model = companions.model;
+    let names = (request.names.len() > 1).then(|| {
+        request
+            .names
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+    });
+    let tags: Vec<_> = request
+        .tags
+        .iter()
+        .map(|(key, value)| (key.to_ascii_lowercase(), value))
+        .collect();
+    let matches_selector = |eq: &Equation| {
+        #[cfg(test)]
+        EXTRACT_NAME_LOOKUPS.update(|n| n + 1);
+        let name_matches = match &names {
+            Some(names) => names.contains(eq.name.as_str()),
+            None => request.names.first().is_none_or(|name| name == &eq.name),
+        };
+        name_matches
+            && tags
+                .iter()
+                .all(|(key, value)| eq.tag_map.get(key) == Some(*value))
+    };
     let mut hits = Vec::new();
     if request.dimension.is_none() {
+        #[cfg(test)]
+        PARTNER_SCANS.update(|n| n + 1);
+        let mut pairs = Replacements::default();
         for (index, eq) in model.equations.iter().enumerate() {
-            if !eq.is_local && matches_selector(eq, request) {
+            pairs.record(index, eq);
+            if !eq.is_local && matches_selector(eq) {
                 hits.push(EqRef { block: None, index });
             }
         }
+        let _ = companions.replacements.set(pairs);
     }
     for (block, model_block) in model.heterogeneous_models.iter().enumerate() {
         let name = model.name(model_block.dimension);
@@ -440,7 +478,7 @@ fn matching_places(model: &Model, report: &ExpandReport, request: &ExtractReques
             continue;
         }
         for (index, eq) in model_block.equations.iter().enumerate() {
-            if !eq.is_local && matches_selector(eq, request) {
+            if !eq.is_local && matches_selector(eq) {
                 hits.push(EqRef {
                     block: Some(block),
                     index,
@@ -457,16 +495,6 @@ fn eq_at(model: &Model, place: EqRef) -> &Equation {
         None => &model.equations[place.index],
         Some(block) => &model.heterogeneous_models[block].equations[place.index],
     }
-}
-
-fn matches_selector(eq: &Equation, request: &ExtractRequest) -> bool {
-    let name_ok = request.names.is_empty() || request.names.iter().any(|name| name == &eq.name);
-    let tags_ok = request.tags.iter().all(|(key, value)| {
-        eq.tag_map
-            .get(&key.to_ascii_lowercase())
-            .is_some_and(|got| got == value)
-    });
-    name_ok && tags_ok
 }
 
 struct Closure {
@@ -578,18 +606,29 @@ fn absorb(
             })
         })
         .flatten();
-    let written_index = written_equation_index(model, place);
+    // ModelLocals orders uses by parser position. Written spans alone can
+    // repeat across loop copies. Retain the equation and dimension check.
+    let first = facts
+        .uses
+        .partition_point(|read| read.parse_order < eq.active_tokens.start);
+    let reads = &facts.uses[first..];
+    let reads = &reads[..reads.partition_point(|read| read.parse_order < eq.active_tokens.end)];
+    #[cfg(test)]
+    LOOKED_UP_EQUATIONS.update(|n| n + reads.len());
+    let dimension = scope_key(model, place);
     for reference in idents {
         let text = model.name(reference.name).to_string();
         if defined_span == Some(reference.span) {
             continue;
         }
-        let local_use = written_index.and_then(|written_index| {
-            facts.uses.iter().find(|usage| {
-                usage.equation_index == written_index
-                    && usage.name == reference.name
-                    && usage.span == reference.span
-            })
+        let local_use = reads.iter().find(|usage| {
+            usage.name == reference.name
+                && usage.span == reference.span
+                && usage.dimension == dimension
+                && model.written_equations[usage.equation_index]
+                    .equation
+                    .parse_order
+                    == eq.parse_order
         });
         if let Some(local_use) = local_use {
             closure.locals.insert((
@@ -760,14 +799,6 @@ fn walk(model: &Model, id: ExprId, idents: &mut Vec<IdentRef>, calls: &mut Vec<N
             walk(model, *arg, idents, calls);
         }
     }
-}
-
-fn written_equation_index(model: &Model, place: EqRef) -> Option<usize> {
-    let equation = eq_at(model, place);
-    let dimension = scope_key(model, place);
-    model.written_equations.iter().position(|row| {
-        row.equation.parse_order == equation.parse_order && row.dimension == dimension
-    })
 }
 
 fn local_place_for_definition(
@@ -1021,15 +1052,18 @@ struct KeptEquation {
 }
 
 fn add_dependency_equations(
-    model: &Model,
+    companions: &Companions<'_>,
     report: &ExpandReport,
     kept: &mut Vec<KeptEquation>,
     dependencies: &BTreeSet<EqRef>,
 ) -> bool {
+    if dependencies.is_empty() {
+        return false;
+    }
     let before = kept.len();
     let mut places: HashSet<_> = kept.iter().map(|row| row.place).collect();
     for &place in dependencies {
-        for candidate in std::iter::once(place).chain(related_equations(model, place)) {
+        for candidate in std::iter::once(place).chain(related_equations(companions, place)) {
             if places.insert(candidate) {
                 kept.push(KeptEquation {
                     place: candidate,
@@ -1046,13 +1080,17 @@ fn add_dependency_equations(
 /// regimes of those hits, in source order. Partners stay inside one scope:
 /// the aggregate model, or one heterogeneity dimension. A row that matched
 /// the selector stays `Requested`. Companions are not walked again.
-fn kept_equations(model: &Model, report: &ExpandReport, requested: &[EqRef]) -> Vec<KeptEquation> {
+fn kept_equations(
+    companions: &Companions<'_>,
+    report: &ExpandReport,
+    requested: &[EqRef],
+) -> Vec<KeptEquation> {
     let mut roles = HashMap::new();
     for &place in requested {
         roles.entry(place).or_insert(EquationRole::Requested);
     }
     for &place in requested {
-        for other in related_equations(model, place) {
+        for other in related_equations(companions, place) {
             roles.entry(other).or_insert(EquationRole::Companion);
         }
     }
@@ -1064,20 +1102,27 @@ fn kept_equations(model: &Model, report: &ExpandReport, requested: &[EqRef]) -> 
     kept
 }
 
-fn related_equations(model: &Model, place: EqRef) -> Vec<EqRef> {
+fn related_equations(companions: &Companions<'_>, place: EqRef) -> Vec<EqRef> {
+    let model = companions.model;
     let eq = eq_at(model, place);
     if eq.is_local {
         return Vec::new();
     }
     let scope = scope_key(model, place);
-    let partner = aggregate_partner(model, place);
+    let partner = companions.aggregate_partner(place);
+    if eq.name.is_empty() || !(eq.tag_map.contains_key("bind") || eq.tag_map.contains_key("relax"))
+    {
+        return partner.into_iter().collect();
+    }
     let mut others = Vec::new();
+    #[cfg(test)]
+    REGIME_SCANS.update(|n| n + 1);
     if scope.is_none() {
         for (index, other) in model.equations.iter().enumerate() {
             let other_place = EqRef { block: None, index };
             if other_place != place
                 && !other.is_local
-                && (Some(other_place) == partner || occbin_same_name(eq, other))
+                && (Some(other_place) == partner || eq.name == other.name)
             {
                 others.push(other_place);
             }
@@ -1093,7 +1138,7 @@ fn related_equations(model: &Model, place: EqRef) -> Vec<EqRef> {
                 block: Some(block),
                 index,
             };
-            if other_place != place && !other.is_local && occbin_same_name(eq, other) {
+            if other_place != place && !other.is_local && eq.name == other.name {
                 others.push(other_place);
             }
         }
@@ -1108,49 +1153,64 @@ fn scope_key(model: &Model, place: EqRef) -> Option<crate::engine::language::int
         .map(|block| model.heterogeneous_models[block].dimension)
 }
 
-/// Dynare's static model consumes the next static-only row for each
-/// dynamic-only row, independent of their names or left-hand expressions.
-fn aggregate_partner(model: &Model, place: EqRef) -> Option<EqRef> {
-    if place.block.is_some() {
-        return None;
-    }
-    let row = eq_at(model, place);
-    let own_static = row.static_tag && !row.dynamic_tag;
-    let own_dynamic = row.dynamic_tag && !row.static_tag;
-    if !own_static && !own_dynamic {
-        return None;
-    }
-    let ordinal = model
-        .equations
-        .iter()
-        .take(place.index + 1)
-        .filter(|eq| {
-            !eq.is_local
-                && if own_static {
-                    eq.static_tag && !eq.dynamic_tag
-                } else {
-                    eq.dynamic_tag && !eq.static_tag
-                }
-        })
-        .count()
-        - 1;
-    model
-        .equations
-        .iter()
-        .enumerate()
-        .filter(|(_, eq)| {
-            !eq.is_local
-                && if own_static {
-                    eq.dynamic_tag && !eq.static_tag
-                } else {
-                    eq.static_tag && !eq.dynamic_tag
-                }
-        })
-        .nth(ordinal)
-        .map(|(index, _)| EqRef { block: None, index })
+/// Replacement order is independent of the equation name and left side.
+/// Only tagged rows occupy space. The selector records both sorted lists
+/// while reading the aggregate equations.
+#[derive(Default)]
+struct Replacements {
+    statics: Vec<usize>,
+    dynamics: Vec<usize>,
 }
 
-fn required_partner_problem(model: &Model, kept: &[EqRef]) -> Option<String> {
+impl Replacements {
+    fn record(&mut self, index: usize, row: &Equation) {
+        if !row.is_local && row.static_tag != row.dynamic_tag {
+            if row.static_tag {
+                self.statics.push(index);
+            } else {
+                self.dynamics.push(index);
+            }
+        }
+    }
+}
+
+struct Companions<'a> {
+    model: &'a Model,
+    replacements: std::cell::OnceCell<Replacements>,
+}
+
+impl Companions<'_> {
+    fn aggregate_partner(&self, place: EqRef) -> Option<EqRef> {
+        let row = eq_at(self.model, place);
+        if place.block.is_some() || row.static_tag == row.dynamic_tag || row.is_local {
+            return None;
+        }
+        let pairs = self.replacements.get_or_init(|| {
+            // A dimension-only selector skipped the aggregate model. A
+            // named dependency can still request an aggregate partner.
+            #[cfg(test)]
+            PARTNER_SCANS.update(|n| n + 1);
+            let mut pairs = Replacements::default();
+            for (index, row) in self.model.equations.iter().enumerate() {
+                pairs.record(index, row);
+            }
+            pairs
+        });
+        let (own, other) = if row.static_tag {
+            (&pairs.statics, &pairs.dynamics)
+        } else {
+            (&pairs.dynamics, &pairs.statics)
+        };
+        let ordinal = own.binary_search(&place.index).ok()?;
+        Some(EqRef {
+            block: None,
+            index: *other.get(ordinal)?,
+        })
+    }
+}
+
+fn required_partner_problem(companions: &Companions<'_>, kept: &[EqRef]) -> Option<String> {
+    let model = companions.model;
     for &place in kept {
         let eq = eq_at(model, place);
         if place.block.is_some()
@@ -1173,7 +1233,7 @@ fn required_partner_problem(model: &Model, kept: &[EqRef]) -> Option<String> {
             }
             continue;
         }
-        if aggregate_partner(model, place).is_none() {
+        if companions.aggregate_partner(place).is_none() {
             return Some(format!(
                 "a [{}] equation has no corresponding [{}] equation",
                 if eq.static_tag { "static" } else { "dynamic" },
@@ -1182,13 +1242,6 @@ fn required_partner_problem(model: &Model, kept: &[EqRef]) -> Option<String> {
         }
     }
     None
-}
-
-/// A bind/relax equation keeps every other equation in the same scope with its name.
-fn occbin_same_name(left: &Equation, right: &Equation) -> bool {
-    !left.name.is_empty()
-        && left.name == right.name
-        && (left.tag_map.contains_key("bind") || left.tag_map.contains_key("relax"))
 }
 
 struct OccbinPiece {
@@ -1310,7 +1363,12 @@ fn overlaps(left: Span, right: Span) -> bool {
     left.start < right.end && right.start < left.end
 }
 
-fn selected_row(model: &Model, place: EqRef, role: EquationRole) -> SelectedEquation {
+fn selected_row(
+    model: &Model,
+    report: &ExpandReport,
+    place: EqRef,
+    role: EquationRole,
+) -> SelectedEquation {
     let eq = eq_at(model, place);
     let name = if eq.name.is_empty() {
         None
@@ -1331,19 +1389,35 @@ fn selected_row(model: &Model, place: EqRef, role: EquationRole) -> SelectedEqua
     SelectedEquation {
         domain,
         dimension,
-        index: public_index(model, place),
+        index: public_index(model, report, place),
         name,
         role,
         tags: eq.tag_map.clone(),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXTRACT_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOOKED_UP_EQUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARTNER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGIME_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLIC_INDEX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `[static]` is not a counted equation. Aggregate counted rows keep their
 /// counted index. Heterogeneous counted rows keep the continuing index inside
 /// that dimension.
-fn public_index(model: &Model, place: EqRef) -> Option<usize> {
+fn public_index(model: &Model, report: &ExpandReport, place: EqRef) -> Option<usize> {
     if eq_at(model, place).static_tag {
         return None;
+    }
+    // The complete report already numbers counted rows across blocks of
+    // the same dimension. Reconstruct only for partial or absent origins.
+    if report.model_map.complete
+        && let Some(row) = row_origin(report, place)
+    {
+        return Some(row.origin.scope_index);
     }
     match place.block {
         None => Some(counted_index(model, place.index)),
@@ -1352,6 +1426,8 @@ fn public_index(model: &Model, place: EqRef) -> Option<usize> {
 }
 
 fn counted_index(model: &Model, eq_index: usize) -> usize {
+    #[cfg(test)]
+    PUBLIC_INDEX_SCANS.update(|n| n + 1);
     model
         .equations
         .iter()
@@ -1362,6 +1438,8 @@ fn counted_index(model: &Model, eq_index: usize) -> usize {
 }
 
 fn heterogeneous_counted_index(model: &Model, block: usize, eq_index: usize) -> usize {
+    #[cfg(test)]
+    PUBLIC_INDEX_SCANS.update(|n| n + 1);
     let dimension = model.heterogeneous_models[block].dimension;
     let mut count = 0;
     for (block_index, model_block) in model.heterogeneous_models.iter().enumerate() {
@@ -2372,6 +2450,114 @@ stoch_simul;
 ";
 
     #[test]
+    fn standalone_extraction_reuses_the_model_and_trace_without_changing_navigation() {
+        // The standalone request used to run parsing and macro execution
+        // twice. Keep the separate renderer as an oracle for partial input.
+        use crate::engine::language::macro_expand::MODEL_EXPANSIONS;
+        use crate::engine::language::parser::PARSE_EXPANDED_BUILDS;
+        for newline in ["\n", "\r\n", "\r"] {
+            for (input, complete) in [
+                (CLOSURE, true),
+                (
+                    "@#define k=2\n@#echo k\nvar y;\nmodel;\ny=@{k};\nend;\n",
+                    true,
+                ),
+                (
+                    "@#for i in 1:4\nvar x@{i};\n@#endfor\nmodel;\n@#for i in 1:4\nx@{i}=1;\n@#endfor\nend;\n",
+                    true,
+                ),
+                ("@#if 1\nvar y;\n", false),
+                ("var y;\nmodel;\ny=missing;\nend;\n", false),
+                ("var y;\nmodel;\ny=1\n", false),
+            ] {
+                let text = input.replace('\n', newline);
+                let expected = crate::engine::language::expand::expand_report(&text);
+                PARSE_EXPANDED_BUILDS.set(0);
+                MODEL_EXPANSIONS.set(0);
+                let unit = prepare(&req(&text, &["euler"], &[])).unwrap();
+                assert_eq!(unit.report.as_ref(), &expected, "{text:?}");
+                if complete {
+                    assert_eq!(PARSE_EXPANDED_BUILDS.get(), 1, "{text:?}");
+                    assert_eq!(MODEL_EXPANSIONS.get(), 1, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extracting_many_equations_keeps_scoped_counts_without_revisiting_each_prefix() {
+        // Selection and origin projection both recounted every previous
+        // equation. A local, a static partner or a new block must not reset
+        // the numbering of the next counted equation in the same dimension.
+        for n in [1, 7, 64] {
+            let mut input = String::from(
+                "heterogeneity_dimension h; var y; var(heterogeneity=h) c;\nmodel;\n#local=1;\n",
+            );
+            for i in 0..n {
+                input.push_str(&format!(
+                    "[name='d{i}',dynamic] y=local+y(-1);\n[name='s{i}',static] y=local;\n"
+                ));
+            }
+            input.push_str("end;\n");
+            for i in 0..n {
+                input.push_str(&format!(
+                    "model(heterogeneity=h);\n[name='h{i}'] c=1;\nend;\n"
+                ));
+            }
+            let mut request = req(&input, &[], &[]);
+            request.names = (0..n)
+                .rev()
+                .flat_map(|i| [format!("h{i}"), format!("d{i}")])
+                .collect();
+            PUBLIC_INDEX_SCANS.set(0);
+            PARTNER_SCANS.set(0);
+            EXTRACT_NAME_LOOKUPS.set(0);
+            LOOKED_UP_EQUATIONS.set(0);
+            REGIME_SCANS.set(0);
+            let extracted = extract(&request).unwrap();
+            assert_eq!(
+                extracted.status,
+                ExtractStatus::Ok,
+                "{}",
+                extracted.explanation
+            );
+            assert_eq!(extracted.selected_equations.len(), n * 3);
+            assert_eq!(extracted.origins.len(), n * 3);
+            for (ordinal, (row, origin)) in extracted
+                .selected_equations
+                .iter()
+                .zip(&extracted.origins)
+                .enumerate()
+            {
+                let (name, index, role) = if ordinal >= 2 * n {
+                    let i = ordinal - 2 * n;
+                    (format!("h{i}"), Some(i), EquationRole::Requested)
+                } else if ordinal % 2 == 0 {
+                    (
+                        format!("d{}", ordinal / 2),
+                        Some(ordinal / 2),
+                        EquationRole::Requested,
+                    )
+                } else {
+                    (format!("s{}", ordinal / 2), None, EquationRole::Companion)
+                };
+                assert_eq!(row.name.as_ref(), Some(&name));
+                assert_eq!((row.index, row.role), (index, role));
+                assert_eq!((origin.index, origin.role), (index, role));
+            }
+            assert_eq!(PUBLIC_INDEX_SCANS.get(), 0);
+            // Reuse the ordinal pairing for both selection and validation.
+            // Untagged equations never need a scan for OccBin regimes.
+            assert_eq!(PARTNER_SCANS.get(), 1);
+            assert_eq!(REGIME_SCANS.get(), 0);
+            // Neither selecting many names nor resolving a shared local
+            // should search all of the written equations for each result.
+            assert!(EXTRACT_NAME_LOOKUPS.get() <= 3 * n);
+            assert!(LOOKED_UP_EQUATIONS.get() <= 4 * n);
+        }
+    }
+
+    #[test]
     fn dependency_closure_keeps_locals_and_drops_unused_equations() {
         let result = extract(&req(CLOSURE, &["cap"], &[])).unwrap();
         assert_eq!(result.status, ExtractStatus::Ok);
@@ -3005,86 +3191,60 @@ end;
 
     #[test]
     fn static_loop_rows_keep_effective_order_and_iteration_origins() {
-        let body = "\
-@#define is = 1:2
-@#for j in is
-[name='law', dynamic] y=y(-1);
-[name='ss', static] y=@{j};
-@#endfor
-";
-        let plain = format!("var y;\nmodel;\n{body}end;\n");
-        let mut included = req(
-            "var y;\nmodel;\n@#include \"body.inc\"\nend;\n",
-            &["law"],
-            &[],
-        );
-        included.active_file = Some("root.mod".to_string());
-        included
-            .files
-            .insert("body.inc".to_string(), body.to_string());
-        for (request, expected_file) in [
-            (req(&plain, &["law"], &[]), None),
-            (included, Some("body.inc")),
-        ] {
-            let result = extract(&request).unwrap();
-            assert_eq!(result.status, ExtractStatus::Ok);
-            assert_eq!(result.selected_equations.len(), 4);
-            assert_eq!(
-                result
-                    .selected_equations
-                    .iter()
-                    .map(|row| row.role)
-                    .collect::<Vec<_>>(),
-                [
-                    EquationRole::Requested,
-                    EquationRole::Companion,
-                    EquationRole::Requested,
-                    EquationRole::Companion
-                ]
-            );
-            assert_eq!(
-                result
-                    .origins
-                    .iter()
-                    .map(|row| row.frames[0].value.as_deref())
-                    .collect::<Vec<_>>(),
-                [Some("1"), Some("1"), Some("2"), Some("2")]
-            );
-            assert!(
-                result.origins.iter().all(|row| match expected_file {
-                    Some(file) => row.file.as_deref().is_some_and(|path| path.ends_with(file)),
-                    None => row.file.is_none(),
-                }),
-                "{:?}",
-                result.origins
-            );
-            assert_eq!(
-                result
-                    .origins
-                    .iter()
-                    .map(|row| row.index)
-                    .collect::<Vec<_>>(),
-                [Some(0), None, Some(1), None]
-            );
-            let fragment = result.fragment.unwrap();
-            let first = fragment
-                .find("y = y(-1);")
-                .unwrap_or_else(|| panic!("{fragment}"));
-            let static_one = fragment
-                .find("y = 1;")
-                .unwrap_or_else(|| panic!("{fragment}"));
-            let second = fragment[first + 1..]
-                .find("y = y(-1);")
-                .unwrap_or_else(|| panic!("{fragment}"))
-                + first
-                + 1;
-            let static_two = fragment
-                .find("y = 2;")
-                .unwrap_or_else(|| panic!("{fragment}"));
-            assert!(
-                first < static_one && static_one < second && second < static_two,
-                "{fragment}"
-            );
+        // Dropping a static partner or grouping all copies together changes
+        // both the emitted system and which macro iteration the user visits.
+        for count in [1, 2, 5] {
+            for newline in ["\n", "\r\n", "\r"] {
+                let body = format!("@#define is = 1:{count}\n@#for j in is\n[name='law', dynamic] y=y(-1);\n[name='ss', static] y=@{{j}};\n@#endfor\n").replace('\n', newline);
+                let plain = format!("var y;\nmodel;\n{body}end;\n");
+                let mut included = req(
+                    "var y;\nmodel;\n@#include \"body.inc\"\nend;\n",
+                    &["law"],
+                    &[],
+                );
+                included.active_file = Some("root.mod".into());
+                included.files.insert("body.inc".into(), body.clone());
+                for (request, expected_file) in [
+                    (req(&plain, &["law"], &[]), None),
+                    (included, Some("body.inc")),
+                ] {
+                    let result = extract(&request).unwrap();
+                    assert_eq!(
+                        result.status,
+                        ExtractStatus::Ok,
+                        "{newline:?} {expected_file:?}"
+                    );
+                    let fragment = result.fragment.unwrap();
+                    let model = crate::parse(&fragment);
+                    assert_eq!(model.equations.len(), 2 * count, "{fragment}");
+                    assert_eq!(result.selected_equations.len(), model.equations.len());
+                    assert_eq!(result.origins.len(), model.equations.len());
+                    for (i, eq) in model.equations.iter().enumerate() {
+                        let iteration = (i / 2 + 1).to_string();
+                        let partner = i % 2 == 1;
+                        assert_eq!(eq.static_tag, partner, "{fragment}");
+                        assert_eq!(eq.dynamic_tag, !partner, "{fragment}");
+                        assert_eq!(
+                            eq.rhs.replace(' ', ""),
+                            if partner { iteration.as_str() } else { "y(-1)" }
+                        );
+                        let role = if partner {
+                            EquationRole::Companion
+                        } else {
+                            EquationRole::Requested
+                        };
+                        assert_eq!(result.selected_equations[i].role, role);
+                        let origin = &result.origins[i];
+                        assert_eq!(origin.role, role);
+                        assert_eq!(origin.index, (!partner).then_some(i / 2));
+                        assert_eq!(origin.frames[0].value.as_deref(), Some(iteration.as_str()));
+                        match expected_file {
+                            Some(file) => assert!(origin.file.as_deref().unwrap().ends_with(file)),
+                            None => assert!(origin.file.is_none()),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3259,6 +3419,50 @@ end;
         let model_at = leading_fragment.find("model;").unwrap();
         assert!(setup_at < model_at, "{leading_fragment}");
         assert!(leading_fragment.contains("i = 1;"), "{leading_fragment}");
+    }
+
+    #[test]
+    fn either_selected_regime_closes_over_both_rows_and_only_their_constraint() {
+        // Selecting the other regime must change which row is requested,
+        // without losing its partner or importing an unrelated constraint.
+        for name in ["ELB", "floor"] {
+            for order in [["bind", "relax"], ["relax", "bind"]] {
+                let equations = order
+                    .map(|regime| {
+                        format!(
+                            "[name='policy', {regime}='{name}'] i = {};\n",
+                            u8::from(regime == "relax")
+                        )
+                    })
+                    .concat();
+                let model = format!("var i, y;\nmodel;\n{equations}[name='other'] y=2;\nend;\n");
+                let constraints = format!(
+                    "occbin_constraints;\nname '{name}'; bind i <= 0;\nname 'idle'; bind y < 1;\nend;\n"
+                );
+                for src in [
+                    format!("{model}{constraints}"),
+                    format!("{constraints}{model}"),
+                ] {
+                    for selector in order {
+                        let result = extract(&req(&src, &["policy"], &[(selector, name)])).unwrap();
+                        let fragment = result.fragment.unwrap();
+                        assert_eq!(result.selected_equations.len(), order.len(), "{fragment}");
+                        for (i, regime) in order.iter().enumerate() {
+                            let row = &result.selected_equations[i];
+                            assert_eq!(row.tags.get(*regime).unwrap(), name);
+                            assert_eq!(row.role == EquationRole::Requested, *regime == selector);
+                            assert_eq!(result.origins[i].index, Some(i));
+                        }
+                        assert!(fragment.contains(&format!("name '{name}'")), "{fragment}");
+                        assert!(
+                            !fragment.contains("idle") && !fragment.contains("other"),
+                            "{fragment}"
+                        );
+                        assert_eq!(crate::parse(&fragment).equations.len(), order.len());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

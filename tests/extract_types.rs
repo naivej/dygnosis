@@ -168,3 +168,50 @@ fn repeated_type_changes_with_the_same_span_keep_every_execution() {
     assert_eq!(parse(&text).final_parameters().len(), 1, "{text}");
     check_fragment(&text);
 }
+
+#[test]
+fn extracting_a_retyped_name_preserves_the_order_and_final_role_without_its_siblings() {
+    // Filtering declarations must also filter multi-name changes. Written
+    // order is deliberately the reverse of macro execution order.
+    for first in ["parameters", "varexo", "varexo_det"] {
+        for last in ["parameters", "varexo", "varexo_det"] {
+            if first == last {
+                continue;
+            }
+            for (names, selected) in [
+                ("keep drop", "keep"),
+                ("drop keep", "keep"),
+                ("aa bb cc", "bb"),
+            ] {
+                let source = format!(
+                    "var y; var {names};\n@#for j in 1:2\n@#if j==2\nchange_type({last}) {names};\n@#else\nchange_type({first}) {names};\n@#endif\n@#endfor\nmodel; [name='Y'] y={selected}; end;"
+                );
+                let text = fragment(&source);
+                let model = parse(&text);
+                let declaration = model
+                    .endogenous
+                    .iter()
+                    .find(|d| model.name(d.name) == selected)
+                    .unwrap();
+                assert_eq!(
+                    model.final_symbol_kind(declaration.name),
+                    Some(last),
+                    "{source}\n{text}"
+                );
+                assert!(
+                    model
+                        .endogenous
+                        .iter()
+                        .all(|d| ["y", selected].contains(&model.name(d.name))),
+                    "{text}"
+                );
+                assert_eq!(model.equations.len(), 1, "{text}");
+                assert!(
+                    model.parse_issues.is_empty(),
+                    "{text}: {:?}",
+                    model.parse_issues
+                );
+            }
+        }
+    }
+}

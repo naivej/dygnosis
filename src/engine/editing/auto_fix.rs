@@ -3,6 +3,7 @@
 use crate::engine::diagnostics::check_parse::check_parse;
 use crate::engine::diagnostics::{Diagnostic, TextEdit, analyze};
 use crate::engine::language::lexer::{TokenKind, tokenize};
+use crate::engine::language::span::{LineIndex, Span};
 use crate::engine::macro_work::MacroWorkLimit;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -17,45 +18,66 @@ pub(crate) fn eligible_code(code: &str) -> bool {
 /// Order matches Python `_apply_edits`: later position first; overlapping
 /// ranges skip; `999999` clamps to end-of-line.
 pub fn apply_fix(text: &str, edits: &[TextEdit]) -> String {
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
-    sorted.sort_by(|a, b| {
-        (a.start_line, a.start_char)
-            .cmp(&(b.start_line, b.start_char))
-            .reverse()
-    });
+    if edits.is_empty() {
+        return text.to_owned();
+    }
+    apply_indexed(text, &LineIndex::written(text), edits)
+}
 
-    let mut applied: Vec<&TextEdit> = Vec::new();
+fn apply_indexed(text: &str, index: &LineIndex, edits: &[TextEdit]) -> String {
+    let mut sorted: Vec<_> = edits.iter().collect();
+    sorted.sort_by_key(|edit| std::cmp::Reverse((edit.start_line, edit.start_char)));
+    let mut accepted: Vec<(&TextEdit, Span)> = Vec::with_capacity(sorted.len());
+    let mut sequential = false;
     for edit in sorted {
         if crate::engine::control::cancelled() {
             return text.to_owned();
         }
-        if applied.iter().any(|prior| ranges_overlap(edit, prior)) {
+        let Some(span) = edit.span_in(index, text) else {
             continue;
-        }
-        let sl = edit.start_line as usize;
-        if sl >= lines.len() {
-            continue;
-        }
-        let mut el = edit.end_line as usize;
-        let sc = (edit.start_char as usize).min(char_len(&lines[sl]));
-        let ec = if el >= lines.len() {
-            el = lines.len() - 1;
-            char_len(&lines[el])
-        } else {
-            (edit.end_char as usize).min(char_len(&lines[el]))
         };
-        if sl > el {
+        if accepted
+            .iter()
+            .rev()
+            .take_while(|(prior, _)| {
+                (prior.start_line, prior.start_char) < (edit.end_line, edit.end_char)
+            })
+            .any(|(prior, _)| ranges_overlap(edit, prior))
+        {
             continue;
         }
-        let before = take_chars(&lines[sl], sc);
-        let after = skip_chars(&lines[el], ec);
-        let new_content = format!("{before}{}{after}", edit.new_text);
-        let new_lines: Vec<String> = new_content.split('\n').map(str::to_string).collect();
-        lines.splice(sl..=el, new_lines);
-        applied.push(edit);
+        // An insertion at a replacement's start, or two clamped columns,
+        // can change the meaning of the next edit in stable input order.
+        if let Some((_, earlier)) = accepted.last() {
+            sequential |= span.end > earlier.start
+                || (span.end == earlier.start
+                    && index.position(text, span.end).character < edit.end_char);
+        }
+        accepted.push((edit, span));
     }
-    lines.join("\n")
+    if sequential {
+        let mut result = text.to_owned();
+        for (edit, _) in accepted {
+            if crate::engine::control::cancelled() {
+                return text.to_owned();
+            }
+            if let Some(span) = edit.span_in(&LineIndex::written(&result), &result) {
+                result.replace_range(span.start as usize..span.end as usize, &edit.new_text);
+            }
+        }
+        return result;
+    }
+    // Disjoint edits use one pass over the original bytes. Preserve every
+    // untouched terminator and avoid allocating one String per line.
+    let mut result = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (edit, span) in accepted.into_iter().rev() {
+        result.push_str(&text[cursor..span.start as usize]);
+        result.push_str(&edit.new_text);
+        cursor = span.end as usize;
+    }
+    result.push_str(&text[cursor..]);
+    result
 }
 
 /// Two-pass auto-fix. A stored edit is applied only when that edit, by itself,
@@ -103,41 +125,56 @@ fn auto_fix_worker(
             "Automatic fixes were withheld because macro definitions or loops with identifier interpolation can change the written edit targets.",
         ));
     }
-    let parsed = |text: &str| {
-        crate::engine::language::parser::parse_with_budget(
-            text,
-            &mut crate::engine::language::macro_expr::MacroBudget::with_limit(
-                work_limit,
-                cancelled.cloned(),
-            ),
-        )
-    };
-    let mut text = text.to_string();
+    let mut text = text.to_owned();
+    let mut model = parse_candidate(&text, work_limit, cancelled);
     for _ in 0..3 {
         if crate::engine::control::cancelled() {
             return Err(AutoFixFailure::Cancelled);
         }
-        let diags = check_parse(&parsed(&text));
-        let fixes = repairing_fixes(&text, &diags, true, work_limit, cancelled);
-        if fixes.is_empty() {
+        let diags = check_parse(&model);
+        let Some(repair) = repairing_fixes(&text, &diags, true, work_limit, cancelled) else {
             break;
-        }
-        text = apply_fix(&text, &fixes);
+        };
+        text = repair.text;
+        drop(model);
+        model = repair
+            .model
+            .unwrap_or_else(|| parse_candidate(&text, work_limit, cancelled));
     }
     if crate::engine::control::cancelled() {
         return Err(AutoFixFailure::Cancelled);
     }
-    let model = parsed(&text);
     let diags = match cancelled {
         Some(flag) => crate::engine::diagnostics::analyze_controlled(&model, flag)
             .map_err(|_| AutoFixFailure::Cancelled)?,
         None => analyze(&model),
     };
-    let fixes = repairing_fixes(&text, &diags, false, work_limit, cancelled);
-    if !fixes.is_empty() {
-        text = apply_fix(&text, &fixes);
+    drop(model);
+    if let Some(repair) = repairing_fixes(&text, &diags, false, work_limit, cancelled) {
+        text = repair.text;
     }
     Ok(text)
+}
+
+fn parse_candidate(
+    text: &str,
+    work_limit: MacroWorkLimit,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> Arc<crate::Model> {
+    crate::engine::analysis::snapshot(crate::engine::language::parser::parse_with_budget(
+        text,
+        &mut crate::engine::language::macro_expr::MacroBudget::with_limit(
+            work_limit,
+            cancelled.cloned(),
+        ),
+    ))
+}
+
+struct Repair {
+    text: String,
+    // Only one verified edit can supply the exact next model. A combination
+    // changes the bytes and must be parsed afresh.
+    model: Option<Arc<crate::Model>>,
 }
 
 fn repairing_fixes(
@@ -146,23 +183,58 @@ fn repairing_fixes(
     parse_pass: bool,
     work_limit: MacroWorkLimit,
     cancelled: Option<&Arc<AtomicBool>>,
-) -> Vec<TextEdit> {
-    diags
+) -> Option<Repair> {
+    let mut candidates = diags
         .iter()
-        .filter(|diagnostic| {
+        .filter(|row| {
             if parse_pass {
-                diagnostic.code == "E001"
+                row.code == "E001"
             } else {
-                PASS2_CODES.contains(&diagnostic.code.as_str())
+                PASS2_CODES.contains(&row.code.as_str())
             }
         })
-        .filter(|diagnostic| diagnostic.fix.is_some())
-        .take_while(|_| !crate::engine::control::cancelled())
-        .filter(|diagnostic| {
-            edit_repairs_owner(text, diags, diagnostic, parse_pass, work_limit, cancelled)
-        })
-        .filter_map(|diagnostic| diagnostic.fix.clone())
-        .collect()
+        .filter_map(|owner| Some((owner, owner.fix.as_ref()?)))
+        .peekable();
+    candidates.peek()?;
+    let index = LineIndex::written(text);
+    let mut accepted = Vec::new();
+    while let Some((owner, fix)) = candidates.next() {
+        if crate::engine::control::cancelled() {
+            return None;
+        }
+        let Some(span) = fix.span_in(&index, text) else {
+            continue;
+        };
+        let mut fix = fix.clone();
+        fix.adapt_stored_breaks(&index, text);
+        let mut candidate = String::with_capacity(text.len() + fix.new_text.len());
+        candidate.push_str(&text[..span.start as usize]);
+        candidate.push_str(&fix.new_text);
+        candidate.push_str(&text[span.end as usize..]);
+        if candidate == text || crate::engine::control::cancelled() {
+            continue;
+        }
+        let model = parse_candidate(&candidate, work_limit, cancelled);
+        let after = if parse_pass {
+            check_parse(&model)
+        } else {
+            analyze(&model)
+        };
+        if owner_count(&after, owner) >= owner_count(diags, owner) {
+            continue;
+        }
+        if accepted.is_empty() && candidates.peek().is_none() {
+            return Some(Repair {
+                text: candidate,
+                model: Some(model),
+            });
+        }
+        accepted.push(fix);
+    }
+    (!accepted.is_empty()).then(|| Repair {
+        text: apply_indexed(text, &index, &accepted),
+        model: None,
+    })
 }
 
 fn owner_count(diags: &[Diagnostic], owner: &Diagnostic) -> usize {
@@ -172,41 +244,10 @@ fn owner_count(diags: &[Diagnostic], owner: &Diagnostic) -> usize {
         .count()
 }
 
-fn edit_repairs_owner(
-    text: &str,
-    before_diags: &[Diagnostic],
-    owner: &Diagnostic,
-    parse_pass: bool,
-    work_limit: MacroWorkLimit,
-    cancelled: Option<&Arc<AtomicBool>>,
-) -> bool {
-    if crate::engine::control::cancelled() {
-        return false;
-    }
-    let Some(fix) = owner.fix.clone() else {
-        return false;
-    };
-    let before = owner_count(before_diags, owner);
-    if before == 0 {
-        return false;
-    }
-    let candidate = apply_fix(text, &[fix]);
-    let model = crate::engine::language::parser::parse_with_budget(
-        &candidate,
-        &mut crate::engine::language::macro_expr::MacroBudget::with_limit(
-            work_limit,
-            cancelled.cloned(),
-        ),
-    );
-    let after = if parse_pass {
-        check_parse(&model)
-    } else {
-        analyze(&model)
-    };
-    owner_count(&after, owner) < before
-}
-
 pub(crate) fn refuse_macro_rewrite(text: &str) -> bool {
+    if !text.contains("@{") {
+        return false;
+    }
     let tokens = tokenize(text);
     let mut has_define_or_for = false;
     let mut has_interp = false;
@@ -270,29 +311,30 @@ fn ranges_overlap(a: &TextEdit, b: &TextEdit) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn char_len(s: &str) -> usize {
-    s.chars().count()
-}
-
-fn take_chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
-
-fn skip_chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[i..],
-        None => "",
-    }
-}
-
 #[cfg(test)]
 mod request_cancellation_tests {
     use super::*;
     use crate::engine::language::parser::parse;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn unchanged_auto_fix_input_shares_its_verified_parse() {
+        // Auto Fix reparsed the same bytes between the syntax and semantic
+        // checks. Every unchanged source needs only one parse diagnostic pass.
+        use crate::engine::diagnostics::check_parse::PARSE_CHECKS;
+        for newline in ["\n", "\r", "\r\n"] {
+            for rhs in ["1", "exp(0)", "1+y(-1)"] {
+                let text = ["var y;", "model;", &format!("y={rhs};"), "end;"].join(newline);
+                PARSE_CHECKS.set(0);
+                assert_eq!(auto_fix(&text), text);
+                assert_eq!(PARSE_CHECKS.get(), 1, "{text:?}");
+                let missing = text.replace(&format!("y={rhs};"), &format!("y={rhs}"));
+                PARSE_CHECKS.set(0);
+                assert_eq!(auto_fix(&missing), text);
+                assert_eq!(PARSE_CHECKS.get(), 2, "{missing:?}");
+            }
+        }
+    }
 
     #[test]
     fn cancellation_stops_stored_fix_repair_verification() {
@@ -312,7 +354,7 @@ mod request_cancellation_tests {
                 Some(&flag),
             )
         });
-        assert_eq!(outcome, Err(crate::engine::control::Cancelled));
+        assert!(matches!(outcome, Err(crate::engine::control::Cancelled)));
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(
             auto_fix_outcome_with_limit(text, MacroWorkLimit::default(), Some(&flag)),

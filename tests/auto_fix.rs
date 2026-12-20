@@ -144,6 +144,34 @@ fn apply_fix_table() {
 }
 
 #[test]
+fn fixes_keep_untouched_lines_and_insert_before_the_terminator() {
+    // Splitting on LF skipped stored edits after CR and a clamped insertion
+    // could split CRLF. Reapplying a verified repair should do nothing.
+    for first in ["\n", "\r\n", "\r"] {
+        for last in ["\n", "\r\n", "\r"] {
+            for unicode in ["", " /* 🧮 */", " /* e\u{301}π */"] {
+                let line = format!("{unicode}y=0");
+                let text = format!("var y;{first}model;{first}{line}{last}end;{last}");
+                let expected = text.replace("y=0", "y=0;");
+                let pos = line.chars().count() as u32;
+                for end in [pos, 999_999] {
+                    assert_eq!(apply_fix(&text, &[te(2, end, 2, end, ";")]), expected);
+                }
+                assert_eq!(auto_fix(&text), expected);
+                assert_eq!(auto_fix(&expected), expected);
+                let edits = [te(0, 4, 0, 5, "β"), te(2, pos - 3, 2, pos, "β=1;")];
+                let result = expected.replace("var y;", "var β;").replace("y=0;", "β=1;");
+                assert_eq!(apply_fix(&text, &edits), result);
+                assert_eq!(
+                    apply_fix(&text, &[edits[1].clone(), edits[0].clone()]),
+                    result
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_identity_on_clean_archives() {
     for name in [
         "trend_rbc_gov_inv",
@@ -300,4 +328,91 @@ fn auto_fix_refuse_macro() {
     assert_eq!(auto_fix(&text), text);
     assert!(has_structural_error(&parse(&text)));
     assert!(rust_thin_codes(&text).contains(&"E001".to_string()));
+}
+
+#[test]
+fn inserted_lines_use_the_written_terminator_at_the_edit() {
+    // A missing end or joined equation must not introduce a new line-ending
+    // style. With no final break, use the preceding line as the witness.
+    for nl in ["\r\n", "\r", "\n"] {
+        for trailing in [nl, ""] {
+            let text = format!("var y;{nl}model;{nl}y=1;{trailing}");
+            let want = format!("var y;{nl}model;{nl}y=1;{nl}end;{trailing}");
+            assert_eq!(auto_fix(&text), want);
+            assert_eq!(auto_fix(&want), want);
+        }
+    }
+}
+
+#[test]
+fn batched_edits_match_stable_right_to_left_scalar_replacement() {
+    // A fast forward copy can reverse tied insertions or erase an earlier
+    // replacement when two different coordinates clamp to the same endpoint.
+    fn reference(text: &str, nl: &str, edits: &[TextEdit]) -> String {
+        let mut edits = edits.to_vec();
+        edits.sort_by_key(|e| std::cmp::Reverse((e.start_line, e.start_char)));
+        let mut lines: Vec<String> = text.split(nl).map(String::from).collect();
+        let mut occupied = Vec::new();
+        for e in edits {
+            let start = (e.start_line, e.start_char);
+            let end = (e.end_line, e.end_char);
+            let a = e.start_line as usize;
+            if a >= lines.len()
+                || start > end
+                || occupied
+                    .iter()
+                    .any(|&(left, right)| start < right && left < end)
+            {
+                continue;
+            }
+            let b = (e.end_line as usize).min(lines.len() - 1);
+            let mut next = lines[a]
+                .chars()
+                .take(e.start_char as usize)
+                .collect::<String>();
+            next.push_str(&e.new_text);
+            if b == e.end_line as usize {
+                next.extend(lines[b].chars().skip(e.end_char as usize));
+            }
+            lines.splice(a..=b, next.split(nl).map(String::from));
+            occupied.push((start, end));
+        }
+        lines.join(nl)
+    }
+    for nl in ["\n", "\r\n", "\r"] {
+        for line in ["", "🚲α", "e\u{301}xy"] {
+            let text = format!("{line}{nl}πθ{nl}z");
+            let ends = [
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 4),
+                (0, 999_999),
+                (1, 0),
+                (1, 2),
+                (2, 0),
+                (3, 0),
+            ];
+            let mut ranges = Vec::new();
+            for (i, &(a, b)) in ends.iter().enumerate() {
+                for &(c, d) in &ends[i..] {
+                    ranges.push((a, b, c, d));
+                }
+            }
+            for &(a, b, c, d) in &ranges {
+                for &(e, f, g, h) in &ranges {
+                    let edits = [
+                        te(a, b, c, d, "x"),
+                        te(e, f, g, h, &format!("ζ{nl}β")),
+                        te(1, 1, 1, 1, "!"),
+                    ];
+                    assert_eq!(
+                        apply_fix(&text, &edits),
+                        reference(&text, nl, &edits),
+                        "{text:?} {edits:?}"
+                    );
+                }
+            }
+        }
+    }
 }

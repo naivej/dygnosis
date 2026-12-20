@@ -1,6 +1,7 @@
 //! Named model extraction regressions exercise retained facts and real fragments.
 
 use super::*;
+use crate::parse;
 
 fn request(source: &str, name: &str) -> ExtractRequest {
     ExtractRequest {

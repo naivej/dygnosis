@@ -491,6 +491,29 @@ async fn semicolon_fix_follows_its_owner_and_applies() {
 }
 
 #[tokio::test]
+async fn semicolon_fix_uses_the_written_utf16_insertion_point() {
+    // A diagnostic could name the right token while the edit jumped to EOF
+    // after a bare CR or split a supplementary character earlier on the line.
+    for newline in ["\n", "\r\n", "\r"] {
+        for prefix in ["", "/* π🧮 */ "] {
+            let line = format!("{prefix}y=0");
+            let text = ["var y;", "model;", &line, "end;", ""].join(newline);
+            let uri = Url::parse("file:///tmp/fix-newline.mod").unwrap();
+            let (service, _socket) = new_service();
+            open(&service, uri.clone(), &text).await;
+            let published = items(&service, &uri).await;
+            let error = find_code(&published, "E001").clone();
+            let fixes = semicolons(actions(&service, &uri, error.range, vec![error], None).await);
+            assert_eq!(fixes.len(), 1, "{text:?} {fixes:?}");
+            let edit = &action_edits(&fixes[0])[0].2;
+            let end = Position::new(2, line.encode_utf16().count() as u32);
+            assert_eq!(edit.range, Range::new(end, end), "{text:?}");
+            assert_eq!(edit.new_text, ";");
+        }
+    }
+}
+
+#[tokio::test]
 async fn two_roots_do_not_merge_equal_semicolon_edits() {
     let dir = temp_dir("shared-semi");
     let a = dir.join("a.mod");
