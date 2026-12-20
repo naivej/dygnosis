@@ -47,6 +47,52 @@ fn head() -> &'static str {
     "var y c;\nvarexo e;\nvarexo_det ed;\nparameters a;\na = 0.5;\n\nmodel;\ny = a*y(-1) + e;\nc = y;\nend;\n\n"
 }
 
+#[test]
+fn dotted_moment_calls_resolve_only_the_exact_declared_external_name() {
+    // Parsing the row used to index the unfinished model's empty name table
+    // whenever an external function had already been declared.
+    use tower_lsp::lsp_types::NumberOrString;
+    for function in ["foo.bar", "tools.math.fn1"] {
+        for declared in [function, "other", "bar", "foo.bar2"] {
+            let source = format!(
+                "external_function(name={declared},nargs=1);\n{}matched_moments;\n{function}(y);\nend;\n",
+                head()
+            );
+            let (code, message) = if declared == function {
+                (
+                    "E386",
+                    "Matched moment expression has incorrect format: Unsupported expression"
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "E001",
+                    format!(
+                        "To use an external function ({function}) within the model block, you must first declare it via the external_function() statement."
+                    ),
+                )
+            };
+            let got = analyze(&parse(&source));
+            assert_eq!(find(&got, code).message, message, "{source}");
+            quiet(&got, if code == "E386" { "E001" } else { "E386" });
+
+            let mcp = dygnosis::dynare_diagnose(&source, None, None);
+            let lsp = dygnosis::server::diagnostics_for("file:///moment.mod", &source);
+            assert!(
+                mcp.iter()
+                    .any(|d| d.code == code && d.message.contains(&message)),
+                "{source}"
+            );
+            let id = Some(NumberOrString::String(code.into()));
+            assert!(
+                lsp.iter()
+                    .any(|d| d.code == id && d.message.contains(&message)),
+                "{source}"
+            );
+        }
+    }
+}
+
 /// The four `method_of_moments` sentences, with their text.
 #[test]
 fn the_four_statement_sentences_are_exact() {

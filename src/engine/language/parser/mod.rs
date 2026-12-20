@@ -5414,10 +5414,9 @@ impl Parser<'_> {
         if self.at(TokenKind::LParen) {
             let call = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             let known = self
-                .model
-                .external_function_names
-                .iter()
-                .any(|id| self.model.name(*id) == name);
+                .intern
+                .lookup(&name)
+                .is_some_and(|id| self.model.external_function_names.contains(&id));
             if known {
                 let span = Span {
                     start,
