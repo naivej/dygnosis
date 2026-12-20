@@ -1816,6 +1816,66 @@ async fn chosen_active_root_is_first_and_checks_are_serial() {
 }
 
 #[tokio::test]
+async fn parallel_workspace_checks_keep_priority_bounds_and_published_coverage() {
+    // A long queue must use the opted-in slots, start with the selected
+    // model and wait for every report, regardless of completion order.
+    let slots =
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3));
+    for chosen in [0, 6] {
+        let files = Files::new();
+        for i in 0..7 {
+            let name = format!("root{i}.mod");
+            let prefix = format!("// {i}\n").repeat(25 * (6 - i));
+            files.write(&name, &format!("{prefix}var y; model; y=missing{i}; end;"));
+        }
+        let active = files.uri(&format!("root{chosen}.mod"));
+        let mut wire = Wire::new();
+        wire.request(
+            "initialize",
+            json!({
+                "workspaceFolders":[files.folder("")],
+                "capabilities":{"experimental":{"dygnosis":{
+                    "workspaceStatusChanged":true,"parallelWorkspaceChecks":true
+                }}}
+            }),
+        )
+        .await;
+        wire.notify("dynare/activeModelChanged", json!({"root_uri":active}));
+        wire.notify("initialized", json!({}));
+        let complete = wire.complete().await;
+        let statuses: Vec<_> = wire
+            .seen
+            .iter()
+            .filter(|message| message["method"] == "dynare/workspaceStatusChanged")
+            .map(|message| &message["params"])
+            .filter(|status| status["counts"]["checking"].as_u64().unwrap() > 0)
+            .collect();
+        let first = statuses.first().expect("checking progress");
+        assert_eq!(first["counts"]["checking"], slots);
+        assert_eq!(root(first, &active)["state"], "checking");
+        for status in statuses {
+            assert!(status["counts"]["checking"].as_u64().unwrap() <= slots as u64);
+            assert_eq!(status["complete"], false);
+        }
+        assert_eq!(complete["counts"]["checking"], 0);
+        assert_eq!(complete["metrics"]["completed_jobs"], 7);
+        for i in 0..7 {
+            let uri = files.uri(&format!("root{i}.mod"));
+            let entry = root(&complete, &uri);
+            assert_eq!(entry["state"], "checked");
+            assert!(entry["errors"].as_u64().unwrap() > 0);
+            assert!(wire.pull(&uri).await.iter().any(|d| {
+                d["code"] == "E020"
+                    && d["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("missing{i}"))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
 async fn unopened_root_fixes_retain_context_and_open_document_versions() {
     let files = Files::new();
     files.write("body.inc", "y=0;\n");

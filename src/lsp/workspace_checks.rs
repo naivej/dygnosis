@@ -1,5 +1,4 @@
-//! Folder discovery and one background compilation unit at a time.
-//! Root-file loading and parsing run on the background worker.
+//! Folder discovery and bounded background checks with one publication coordinator.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -40,6 +39,7 @@ pub(super) struct WorkspaceCheckState {
     include_files: BTreeSet<Url>,
     pub notifications: bool,
     pub dependency_notifications: bool,
+    pub(super) parallel: bool,
     pub worker_running: bool,
     pub(super) pending_publication: Option<tokio::sync::watch::Sender<()>>,
     pub(super) initialized: bool,
@@ -740,22 +740,48 @@ impl Backend {
     }
 }
 
+// A job holds only the revision it was issued for. Only the coordinator
+// can accept a result, update workspace state or publish diagnostics.
+struct CheckKey {
+    epoch: u64,
+    generation: u64,
+    root: Url,
+    overlays: HashMap<String, i32>,
+}
+
+struct RunningCheck {
+    key: CheckKey,
+    task: tokio::task::JoinHandle<Result<Checked, String>>,
+}
+
 enum Work {
-    Discover {
-        epoch: u64,
-        settings: SettingsStore,
-    },
-    Check {
-        epoch: u64,
-        pass_revision: u64,
-        generation: u64,
-        root: Url,
-        workspace: Box<Workspace>,
-        overlays: HashMap<String, i32>,
-        prior: Option<CachedReport>,
-    },
+    Discover { epoch: u64, settings: SettingsStore },
+    Started(u64),
+    Finished(CheckKey, Result<Box<Checked>, String>),
     Delay(Duration),
-    Stop,
+    Idle,
+}
+
+// Poll only the small set of running roots. A later root may finish
+// first. Losing a race with a wake-up leaves all handles in the set.
+async fn next_result(running: &mut Vec<RunningCheck>) -> Work {
+    use std::task::Poll;
+    let (index, result) = std::future::poll_fn(|cx| {
+        for (index, job) in running.iter_mut().enumerate() {
+            if let Poll::Ready(result) = std::pin::Pin::new(&mut job.task).poll(cx) {
+                return Poll::Ready((index, result));
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+    // Preserve the relative priority of ready roots when refilling a slot.
+    let key = running.remove(index).key;
+    let result = match result {
+        Ok(checked) => checked.map(Box::new),
+        Err(error) => Err(format!("Check worker failed: {error}")),
+    };
+    Work::Finished(key, result)
 }
 
 async fn run_worker(backend: Backend) {
@@ -765,14 +791,25 @@ async fn run_worker(backend: Backend) {
     let output_gate = Arc::clone(&backend.output_gate);
     let mut last_progress = None;
     let mut announced_check_pass = None;
+    let mut published_check_pass = None;
+    let mut announce = false;
+    // Keep room for foreground requests and bound simultaneous root snapshots.
+    let slots = if backend.lock_inner().workspace_checks.parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3))
+    } else {
+        1
+    };
+    let mut running = Vec::with_capacity(slots);
     loop {
         let work = {
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
-            if !inner.settings.workspace_diagnostics
+            if running.len() == slots
+                || !inner.settings.workspace_diagnostics
                 || inner.workspace_checks.cancelled
                 || inner.workspace_checks.shutdown
+                || (!running.is_empty() && inner.workspace_checks.discovery_requested)
             {
-                Work::Stop
+                Work::Idle
             } else if inner.workspace_checks.discovery_requested {
                 inner.workspace_checks.discovery_requested = false;
                 inner.workspace_checks.discovery = "discovering";
@@ -834,15 +871,20 @@ async fn run_worker(backend: Backend) {
                         .get_mut(&root)
                         .unwrap()
                         .cancellation = Some(cancellation);
-                    Work::Check {
-                        epoch,
-                        pass_revision: inner.workspace_checks.pass_revision,
-                        generation,
-                        root,
-                        workspace,
-                        overlays,
-                        prior,
-                    }
+                    let check_root = root.clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        compute(&check_root, *workspace, prior)
+                    });
+                    running.push(RunningCheck {
+                        key: CheckKey {
+                            epoch,
+                            generation,
+                            root,
+                            overlays,
+                        },
+                        task,
+                    });
+                    Work::Started(inner.workspace_checks.pass_revision)
                 } else if let Some(due) = inner
                     .workspace_checks
                     .roots
@@ -861,11 +903,37 @@ async fn run_worker(backend: Backend) {
                 }) {
                     Work::Delay(Duration::from_secs(60))
                 } else {
-                    Work::Stop
+                    Work::Idle
                 }
             }
         };
-        if matches!(work, Work::Stop) {
+        if let Work::Started(pass) = work {
+            announce |= announced_check_pass.replace(pass) != Some(pass);
+            continue;
+        }
+        if std::mem::take(&mut announce)
+            || matches!(work, Work::Discover { .. })
+            || !running.is_empty() && progress_due(last_progress)
+        {
+            let _output = output_gate.lock().await;
+            send_status(&client, &state).await;
+            last_progress = Some(Instant::now());
+        }
+        // Drain all issued checks before new discovery or retiring this
+        // coordinator. A queued edit can become due while a check runs.
+        let work = match work {
+            Work::Idle if !running.is_empty() => tokio::select! {
+                work = next_result(&mut running) => work,
+                _ = wake.notified(), if running.len() < slots => continue,
+            },
+            Work::Delay(delay) => tokio::select! {
+                work = next_result(&mut running), if !running.is_empty() => work,
+                _ = tokio::time::sleep(delay) => continue,
+                _ = wake.notified() => continue,
+            },
+            work => work,
+        };
+        if matches!(work, Work::Idle) {
             let _output = output_gate.lock().await;
             // Decide and release worker ownership in one critical section, so
             // an event cannot queue work between the decision and this release.
@@ -890,16 +958,6 @@ async fn run_worker(backend: Backend) {
             }
             send_status(&client, &state).await;
             return;
-        }
-        let first_check = if let Work::Check { pass_revision, .. } = &work {
-            announced_check_pass.replace(*pass_revision) != Some(*pass_revision)
-        } else {
-            false
-        };
-        if first_check || matches!(work, Work::Discover { .. }) || progress_due(last_progress) {
-            let _output = output_gate.lock().await;
-            send_status(&client, &state).await;
-            last_progress = Some(Instant::now());
         }
         let full_dependency_update = match work {
             Work::Discover { epoch, settings } => {
@@ -1022,19 +1080,15 @@ async fn run_worker(backend: Backend) {
                 publish(&client, publications).await;
                 false
             }
-            Work::Check {
-                epoch,
-                generation,
-                root,
-                workspace,
-                overlays,
-                prior,
-                ..
-            } => {
-                let check_root = root.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || compute(&check_root, *workspace, prior))
-                        .await;
+            Work::Finished(
+                CheckKey {
+                    epoch,
+                    generation,
+                    root,
+                    overlays,
+                },
+                result,
+            ) => {
                 let _output = output_gate.lock().await;
                 let (publications, dependencies_changed, dependency_update) = {
                     let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1055,7 +1109,7 @@ async fn run_worker(backend: Backend) {
                     let mut dependency_update = None;
                     let mut immediate = true;
                     match result {
-                        Ok(Ok(mut checked)) => {
+                        Ok(mut checked) => {
                             let current = checked.overlays_match(&inner, &overlays);
                             if !checked.current || !current {
                                 inner
@@ -1082,7 +1136,7 @@ async fn run_worker(backend: Backend) {
                             let entry = inner.workspace_checks.roots.get_mut(&root).unwrap();
                             // Include both the old and new owners. Dropping
                             // an open include needs an immediate clear too.
-                            immediate = first_check
+                            immediate = published_check_pass.replace(pass) != Some(pass)
                                 || entry
                                     .dependencies
                                     .iter()
@@ -1131,12 +1185,7 @@ async fn run_worker(backend: Backend) {
                                 inner.reports.remove(&fragment);
                             }
                         }
-                        failure => {
-                            let message = match failure {
-                                Ok(Err(message)) => message,
-                                Err(error) => format!("Check worker failed: {error}"),
-                                _ => unreachable!(),
-                            };
+                        Err(message) => {
                             let entry = inner.workspace_checks.roots.get_mut(&root).unwrap();
                             entry.state = "failed";
                             entry.failure = Some(message);
@@ -1171,11 +1220,7 @@ async fn run_worker(backend: Backend) {
                 backend.kick_document_analysis();
                 full_update
             }
-            Work::Delay(delay) => {
-                tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = wake.notified() => {} }
-                false
-            }
-            Work::Stop => unreachable!(),
+            Work::Started(_) | Work::Delay(_) | Work::Idle => unreachable!(),
         };
         if full_dependency_update || progress_due(last_progress) {
             let _output = output_gate.lock().await;
@@ -1583,6 +1628,126 @@ async fn send_status(client: &Client, state: &Mutex<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A slow root must not block a ready sibling. If several are ready,
+    // an older check must not wait behind each newly filled slot.
+    #[tokio::test]
+    async fn ready_checks_keep_their_original_priority_and_root() {
+        for slow in [None, Some(0), Some(1), Some(2)] {
+            let (resume, wait) = tokio::sync::watch::channel(false);
+            let mut running = Vec::new();
+            for i in 0..3 {
+                let mut gate = wait.clone();
+                let task = tokio::spawn(async move {
+                    if slow == Some(i) {
+                        gate.changed().await.unwrap();
+                    }
+                    Err(format!("root {i}"))
+                });
+                let key = CheckKey {
+                    epoch: 0,
+                    generation: i,
+                    root: Url::parse(&format!("untitled:{i}.mod")).unwrap(),
+                    overlays: HashMap::new(),
+                };
+                running.push(RunningCheck { key, task });
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while running
+                    .iter()
+                    .any(|job| Some(job.key.generation) != slow && !job.task.is_finished())
+                {
+                    tokio::task::yield_now().await;
+                }
+                for expected in (0..3).filter(|&i| Some(i) != slow).chain(slow) {
+                    if Some(expected) == slow {
+                        resume.send(true).unwrap();
+                    }
+                    let Work::Finished(key, Err(message)) = next_result(&mut running).await else {
+                        panic!("missing check result");
+                    };
+                    assert_eq!(key.generation, expected);
+                    assert_eq!(message, format!("root {expected}"));
+                }
+            })
+            .await
+            .expect("a slower root blocked a ready result");
+            assert!(running.is_empty());
+        }
+    }
+
+    // All jobs can finish while publication is blocked. Replacing one
+    // generation must retire only its result, even if others finish first.
+    #[tokio::test]
+    async fn requeued_workspace_checks_cannot_publish_a_superseded_generation() {
+        for mask in [1, 2, 5, 7] {
+            let (service, _socket) = super::super::new_service();
+            let server = service.inner();
+            let output = server.output_gate.lock().await;
+            let roots: Vec<_> = (0..3)
+                .map(|i| Url::parse(&format!("untitled:parallel-{i}.mod")).unwrap())
+                .collect();
+            {
+                let mut inner = server.lock_inner();
+                inner.workspace_checks.parallel = true;
+                inner.workspace_checks.initialized = true;
+                inner.workspace_checks.discovery = "complete";
+                for root in &roots {
+                    inner
+                        .workspace
+                        .update_document(root.as_str(), "var y; model; y=missing; end;");
+                    inner
+                        .workspace_checks
+                        .roots
+                        .insert(root.clone(), RootEntry::pending());
+                }
+            }
+            server.kick_workspace();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !server
+                    .lock_inner()
+                    .workspace_checks
+                    .roots
+                    .values()
+                    .any(|e| e.state == "checking")
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("checks started");
+            {
+                let mut inner = server.lock_inner();
+                for (i, root) in roots.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        inner
+                            .workspace
+                            .update_document(root.as_str(), "var y; model; y=0; end;");
+                        let entry = inner.workspace_checks.roots.get_mut(root).unwrap();
+                        let old = entry.cancellation.clone();
+                        entry.queue(Duration::ZERO);
+                        assert!(old.is_none_or(|flag| flag.load(Ordering::Relaxed)));
+                    }
+                }
+            }
+            drop(output);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.lock_inner().workspace_checks.worker_running {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("checks retired");
+            let inner = server.lock_inner();
+            assert!(inner.workspace_checks.finished());
+            assert_eq!(inner.workspace_checks.completed_jobs, roots.len() as u64);
+            for (i, root) in roots.iter().enumerate() {
+                let entry = &inner.workspace_checks.roots[root];
+                assert_eq!(entry.state, "checked", "{root} {:?}", entry.failure);
+                assert_eq!(entry.errors == 0, mask & (1 << i) != 0, "{mask} {root}");
+            }
+        }
+    }
 
     // A closed-root batch must expose its current diagnostics to every
     // reader even if the next check stalls. A newer result supersedes an

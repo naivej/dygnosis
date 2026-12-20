@@ -3298,6 +3298,8 @@ impl LanguageServer for Backend {
                 dygnosis_capabilities.is_some_and(|value| value["workspaceStatusChanged"] == true);
             inner.workspace_checks.dependency_notifications = dygnosis_capabilities
                 .is_some_and(|value| value["workspaceDependenciesChanged"] == true);
+            inner.workspace_checks.parallel =
+                dygnosis_capabilities.is_some_and(|value| value["parallelWorkspaceChecks"] == true);
             let workspace = params.capabilities.workspace.as_ref();
             inner.token_refresh = workspace
                 .and_then(|cap| cap.semantic_tokens.as_ref())

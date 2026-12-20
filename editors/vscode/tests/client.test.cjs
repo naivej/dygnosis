@@ -910,6 +910,7 @@ test("navigation capabilities advertise snapshot comparisons and effective-previ
   assert.deepEqual(capabilities.experimental.dygnosis.effectivePreview, { navigation_schema_version: 1, dependency_candidates: true });
   assert.equal(capabilities.experimental.dygnosis.modelInfo.schema_version, 1);
   assert.equal(capabilities.experimental.dygnosis.workspaceStatusChanged, true);
+  assert.equal(capabilities.experimental.dygnosis.parallelWorkspaceChecks, true);
 });
 test("owner choices always use the latest completed pass regardless of reply order", async () => {
   // Closed owners removed in a later workspace pass must not reappear when
