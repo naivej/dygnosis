@@ -765,3 +765,43 @@ async fn review_boundary_and_whole_macro_ranges_agree_in_both_transports() {
         pinned_check(&fire, Some(&row.message));
     }
 }
+
+#[test]
+fn co_skewness_identity_is_an_unordered_multiset_with_a_stable_first_site() {
+    // Sorting a pair only, or deduplicating the triple, loses a permutation
+    // or treats (a,a,b) and (a,b,b) as the same shock.
+    let triple = |n: usize| [1, 3, 9].map(|place| ["eh", "fh", "gh"][n / place % 3]);
+    for left in (0..27).map(triple) {
+        for right in (0..27).map(triple) {
+            let body = format!(
+                "skew {}=.1;\n/* 😀 */ skew {}=.2;",
+                left.join(","),
+                right.join(",")
+            );
+            let source = format!("{PREFIX}{}", block(&body));
+            let mut a = left;
+            let mut b = right;
+            a.sort();
+            b.sort();
+            let rows = duplicate_codes(&source);
+            assert_eq!(rows.len(), usize::from(a == b), "{body}: {rows:?}");
+            if let Some(d) = rows.first() {
+                // ParsingDriver uses the second row's arity for the refusal
+                // even when all three names identify the same shock.
+                assert_eq!(d.code, "E394", "{body}");
+                if a[0] == a[2] {
+                    let shorter = format!(
+                        "{PREFIX}{}",
+                        block(&format!("skew {}=.1; skew {}=.2;", left.join(","), a[0]))
+                    );
+                    assert_eq!(duplicate_codes(&shorter)[0].code, "E393", "{shorter}");
+                }
+                let model = parse(&source);
+                assert_eq!(
+                    d.related[0].span, model.shock_blocks[0].stochastic[0].span,
+                    "{body}"
+                );
+            }
+        }
+    }
+}

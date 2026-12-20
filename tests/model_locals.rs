@@ -241,6 +241,47 @@ fn rejected_types_and_early_uses_do_not_create_valid_bindings() {
 }
 
 #[test]
+fn implicit_target_requires_a_fresh_name_even_after_unrelated_definitions() {
+    // An incremental name lookup must include the entire written prefix and
+    // the current RHS, without treating the target itself as an earlier read.
+    for gap in [0, 1, 9] {
+        let between: String = (0..gap).map(|i| format!("#other{i}=y+1; ")).collect();
+        for (earlier, rhs, fresh) in [
+            ("y=1;", "y+1", true),
+            ("y=zz;", "y+1", true),
+            ("y=z;", "y+1", false),
+            ("y=exp(-(z+1));", "y+1", false),
+            ("z=y;", "y+1", false),
+            ("y=1;", "steady_state(z)+y", false),
+            ("y=1;", "exp(z)+1", false),
+        ] {
+            for explicit in [false, true] {
+                let declaration = if explicit {
+                    "model_local_variable z;"
+                } else {
+                    ""
+                };
+                let source =
+                    format!("var y; {declaration} model; {earlier} {between} #z={rhs}; end;");
+                let model = parse(&source);
+                let writes = model
+                    .write_targets
+                    .iter()
+                    .filter(|w| model.name(w.name) == "z")
+                    .count();
+                assert_eq!(writes, usize::from(fresh || explicit), "{source}");
+                let locals = ModelLocals::collect(&model);
+                assert_eq!(
+                    locals.definitions.iter().any(|d| model.name(d.name) == "z"),
+                    fresh || explicit,
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn execution_order_keeps_repeated_written_macro_sites_distinct() {
     let source = "var y; parameters p; p=.9; model;\n@#for n in [\"a\",\"b\"]\n#@{n}=p;\ny=@{n};\n@#endfor\nend;";
     official(source, true, None);

@@ -276,11 +276,19 @@ fn uppercase_dsge_prior_weight_reaches_the_same_checks() {
             JsonStage::Check,
         ),
     ] {
-        let source = fixture(file).replace("dsge_prior_weight", "DSGE_PRIOR_WEIGHT");
-        let diags = analyze(&parse(&source));
-        assert_eq!(find(&diags, code).message, message, "{file}");
-        quiet(&diags, "E093");
-        quiet(&diags, "E222");
+        // Mixed case in any part of this reserved weight must follow the
+        // same Check/Transform path without manufacturing a missing weight.
+        let raw = fixture(file);
+        let weight = "dsge_prior_weight";
+        for i in 0..=weight.len() {
+            let spelling = format!("{}{}", weight[..i].to_ascii_uppercase(), &weight[i..]);
+            let source = raw.replace(weight, &spelling);
+            let diags = analyze(&parse(&source));
+            assert_eq!(find(&diags, code).message, message, "{file}: {spelling}");
+            quiet(&diags, "E093");
+            quiet(&diags, "E222");
+        }
+        let source = raw.replace(weight, "DSGE_PRIOR_WEIGHT");
         if let Some(pp) = &pp {
             if stage == JsonStage::Transform {
                 let check =

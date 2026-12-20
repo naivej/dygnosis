@@ -1245,3 +1245,54 @@ fn count_warning_does_not_name_a_heterogeneous_use() {
         );
     }
 }
+
+#[test]
+fn simulate_print_spellings_share_one_slot_across_other_options() {
+    // Both spellings write noprint. An intervening option must not reset it.
+    for first in ["print", "noprint"] {
+        for second in ["print", "noprint"] {
+            for middle in ["", "irf=4,", "nograph, periods=10,"] {
+                let source = format!(
+                    "var y;model;y=1;end;\nheterogeneity_simulate({first},{middle}{second});"
+                );
+                let got = analyze(&parse(&source));
+                let duplicates: Vec<_> = got.iter().filter(|d| d.code == "E271").collect();
+                assert_eq!(duplicates.len(), 1, "{source}: {got:?}");
+                assert_eq!(duplicates[0].message, "option noprint declared twice");
+                assert_eq!(
+                    duplicates[0].span.start as usize,
+                    source.rfind(second).unwrap()
+                );
+                let single = source.replace(&format!("{first},"), "");
+                assert!(
+                    !analyze(&parse(&single)).iter().any(|d| d.code == "E271"),
+                    "{single}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn household_only_uses_control_aggregate_unused_checks() {
+    // An absent aggregate block must neither suppress the check entirely nor
+    // ignore a parameter or exogenous read in the household's own data tree.
+    for dimension in ["h", "firms"] {
+        for mask in 0..4 {
+            let p = if mask & 1 != 0 { "p" } else { "1" };
+            let e = if mask & 2 != 0 { "e" } else { "0" };
+            let source = format!(
+                "heterogeneity_dimension {dimension};\nvar y; varexo e; parameters p; p=1;\n\
+                var(heterogeneity={dimension}) x; model(heterogeneity={dimension}); x={p}*y+{e}; end;"
+            );
+            let got = analyze(&parse(&source));
+            for (code, bit) in [("E021", 2), ("W022", 1)] {
+                assert_eq!(
+                    got.iter().any(|d| d.code == code),
+                    mask & bit == 0,
+                    "{source}: {got:?}"
+                );
+            }
+        }
+    }
+}

@@ -198,19 +198,45 @@ fn quiet_files_stay_quiet() {
 
 #[test]
 fn e381_finds_the_call_anywhere_in_the_operand() {
-    // The operand walk descends, so a call nested under an operator is found
-    // as well as a bare one (probed on 7.1).
-    for source in [
-        "var c; external_function(name='ef', nargs=1); model; c = steady_state(ef(c) + 1); end;",
-        "var c; external_function(name='ef', nargs=1); model; c = steady_state(2*ef(c)); end;",
-        "var c; external_function(name='ef', nargs=1); model; c = steady_state(ef(c)); end;",
-    ] {
-        let diags = analyze(&parse(source));
-        assert!(
-            diags.iter().any(|d| d.code == "E381"),
-            "E381 must fire on {source:?}, got {:?}",
-            codes(&diags)
-        );
+    // A nested call can be lost by a shallow walk. Conversely, an unrelated
+    // call elsewhere in this equation must not contaminate the operand.
+    for depth in 0..=4 {
+        for side in [true, false] {
+            for seed in ["ef(c)", "ef(c)+ef(c)", "c(-1)"] {
+                let mut operand = seed.to_owned();
+                for _ in 0..depth {
+                    operand = if side {
+                        format!("({operand}+1)")
+                    } else {
+                        format!("2*({operand})")
+                    };
+                }
+                for lhs in [false, true] {
+                    let inside = format!("steady_state({operand})");
+                    let equation = if lhs {
+                        format!("{inside}=c+ef(c)")
+                    } else {
+                        format!("c=ef(c)+{inside}")
+                    };
+                    let source = format!(
+                        "var c; external_function(name='ef', nargs=1); model; {equation}; end;"
+                    );
+                    let model = parse(&source);
+                    let diagnostics = analyze(&model);
+                    assert_eq!(model.equations.len(), 1, "{source}");
+                    let hits: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|row| row.code == "E381")
+                        .map(|row| row.span)
+                        .collect();
+                    let expected: Vec<_> = (seed != "c(-1)")
+                        .then_some(model.equations[0].span)
+                        .into_iter()
+                        .collect();
+                    assert_eq!(hits, expected, "{source}: {:?}", codes(&diagnostics));
+                }
+            }
+        }
     }
 }
 
@@ -220,4 +246,90 @@ fn e381_is_quiet_for_a_plain_operand() {
     let source = "var c; parameters p; p = 0.9; model; c = steady_state(p*c(-1)); end;";
     let diags = analyze(&parse(source));
     quiet(&diags, "E381");
+}
+
+#[test]
+fn each_reused_shock_group_label_warns_in_written_order_except_its_last_row_per_block() {
+    // The writer discards earlier definitions in the same block. A label
+    // from another block must never change that decision, even when quoted.
+    for mask in 0..32 {
+        for split in 1..=5 {
+            let mut source = String::from("var y; varexo e; model; y=e; end;\n");
+            let mut expected = Vec::new();
+            for range in [0..split, split..5] {
+                if range.is_empty() {
+                    continue;
+                }
+                source.push_str("shock_groups;\n");
+                let mut rows = Vec::new();
+                for i in range {
+                    let label = if mask & (1 << i) == 0 { "g1" } else { "g2" };
+                    let quote = if i % 2 == 0 { "'" } else { "" };
+                    rows.push((label, source.len()));
+                    source.push_str(&format!("{quote}{label}{quote}=e;\n"));
+                }
+                source.push_str("end;\n");
+                for (i, (name, start)) in rows.iter().enumerate() {
+                    if rows[i + 1..].iter().any(|(n, _)| n == name) {
+                        expected.push(*start);
+                    }
+                }
+            }
+            let actual: Vec<_> = analyze(&parse(&source))
+                .into_iter()
+                .filter(|d| d.code == "W205")
+                .map(|d| d.span.start as usize)
+                .collect();
+            assert_eq!(actual, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_loaded_name_uses_the_type_visible_at_the_load_statement_once_per_file() {
+    // An unsupported slot is an error only when already declared. Neither
+    // repeated rows nor a later declaration should alter earlier decisions.
+    let root = "/loader/model.mod";
+    for (declaration, code) in [
+        ("parameters item;", None),
+        ("var item;", None),
+        ("epilogue; item=1; end;", Some("E380")),
+        ("external_function(name=item,nargs=1);", Some("E380")),
+        (
+            "external_function(name=helper,nargs=1,first_deriv_provided=item);",
+            Some("E380"),
+        ),
+        ("trend_var(growth_factor=1.02) item;", Some("E380")),
+    ] {
+        for before in [false, true] {
+            for repetitions in [1, 4] {
+                let load = "load_params_and_steady_state('values.txt');";
+                let body = if before {
+                    format!("{declaration} {load}")
+                } else {
+                    format!("{load} {declaration}")
+                };
+                let text = format!("var y; model; y=1; end;\n{body}");
+                let files = std::collections::HashMap::from([
+                    (root.to_string(), text.clone()),
+                    (
+                        "/loader/values.txt".to_string(),
+                        "item 1\n".repeat(repetitions),
+                    ),
+                ]);
+                let rows = dygnosis::dynare_diagnose(&text, Some(root), Some(&files));
+                let actual: Vec<_> = rows
+                    .iter()
+                    .map(|d| d.code.as_str())
+                    .filter(|c| matches!(*c, "W204" | "E380" | "E306"))
+                    .collect();
+                let expected = if before { code } else { Some("W204") };
+                assert_eq!(
+                    actual,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "{text}: {rows:?}"
+                );
+            }
+        }
+    }
 }

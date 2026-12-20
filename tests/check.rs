@@ -190,3 +190,42 @@ fn path_batch_keeps_warnings_and_information_separate() {
         "{informed}"
     );
 }
+
+#[test]
+fn saved_model_totals_are_additive_over_unique_roots_in_any_batch_order() {
+    // Repeated paths, unreadable roots and mixed severities must not
+    // multiply a contribution or merge information into warnings.
+    let paths = [
+        "err.mod",
+        "clean.mod",
+        "warn.mod",
+        "info.mod",
+        "missing.mod",
+    ]
+    .map(|name| check_dir_path(name).to_string_lossy().into_owned());
+    let keys = ["checked", "failed", "errors", "warnings", "information"];
+    let totals = |names: &[String]| {
+        let batch = dynare_workspace_diagnose(None, None, Some(names)).unwrap();
+        keys.map(|key| batch["summary"][key].as_u64().unwrap())
+    };
+    let singles = paths
+        .each_ref()
+        .map(|path| totals(std::slice::from_ref(path)));
+    for mask in 1..1 << paths.len() {
+        let mut names = Vec::new();
+        let mut expected = [0; 5];
+        for (i, path) in paths.iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            names.push(path.clone());
+            for (total, value) in expected.iter_mut().zip(singles[i]) {
+                *total += value;
+            }
+        }
+        assert_eq!(totals(&names), expected, "{names:?}");
+        names.reverse();
+        names.extend_from_within(..);
+        assert_eq!(totals(&names), expected, "{names:?}");
+    }
+}

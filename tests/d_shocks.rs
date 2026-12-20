@@ -1345,3 +1345,21 @@ fn mshocks_and_shock_paths_option_duplicates_reach_e271() {
         assert!(has(&result, "E271") && !has(&result, "E400") && !has(&result, "E421"));
     }
 }
+
+#[test]
+fn only_surviving_path_lags_preempt_the_circular_check_at_the_period_boundary() {
+    // Dynare checks the starting period against maxLag at Parse. A refusal
+    // there must prevent the subsequent Check from claiming a self-cycle.
+    for lag in [1, 2, 4] {
+        for period in 1..=lag + 1 {
+            for (factor, survives) in [("1", true), ("0.0", true), ("0", false), ("(p-p)", false)] {
+                let value = format!("self.e + sin({factor}*self.u(-{lag}))");
+                let body = format!("shock_paths; var e; periods {period}; values {value}; end;");
+                let result = diagnostics(&path_base(&body));
+                let too_early = survives && period <= lag;
+                assert_eq!(has(&result, "E405"), too_early, "{body}: {result:?}");
+                assert_eq!(has(&result, "E420"), !too_early, "{body}: {result:?}");
+            }
+        }
+    }
+}

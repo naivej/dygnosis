@@ -222,38 +222,67 @@ fn a_fire_lands_on_the_listed_name() {
     }
 }
 
-/// The nine commands are walked, with the command string their sentence carries.
+// The lexer preserves the typed spelling, but Dynare uses lowercase
+// command names for refusals and a command-specific set of legal types.
 #[test]
-fn the_nine_command_lists_are_collected() {
-    const TABLE: &[(&str, &str)] = &[
-        ("forecast y;", "forecast"),
-        ("rplot y;", "rplot"),
-        ("dynasave('f.csv') y;", "dynasave"),
-        ("dynatype('f.m') y;", "dynatype"),
-        ("shock_decomposition y;", "shock_decomposition"),
-        (
-            "realtime_shock_decomposition y;",
-            "realtime_shock_decomposition",
-        ),
-        (
-            "initial_condition_decomposition y;",
-            "initial_condition_decomposition",
-        ),
-        ("plot_shock_decomposition y;", "plot_shock_decomposition"),
-        (
-            "squeeze_shock_decomposition y;",
-            "squeeze_shock_decomposition",
-        ),
-    ];
-    for (stmt, command) in TABLE {
-        let model = parse(&format!("{}{stmt}", head()));
-        assert_eq!(model.command_symbols.len(), 1, "{stmt}");
-        assert_eq!(model.command_symbols[0].command, *command, "{stmt}");
-        assert_eq!(model.name(model.command_symbols[0].name), "y", "{stmt}");
+fn command_lists_preserve_the_first_offender_across_case_and_type() {
+    for (command, options, allowed) in [
+        ("forecast", "", "endogenous"),
+        ("rplot", "", "endogenous, exogenous"),
+        ("dynasave", "('f.csv')", "endogenous, exogenous"),
+        ("dynatype", "('f.m')", "endogenous, exogenous"),
+        ("shock_decomposition", "", "endogenous"),
+        ("realtime_shock_decomposition", "", "endogenous"),
+        ("initial_condition_decomposition", "", "endogenous"),
+        ("plot_shock_decomposition", "", "endogenous, epilogue"),
+        ("squeeze_shock_decomposition", "", "endogenous"),
+    ] {
+        for spelling in [command.to_string(), command.to_uppercase()] {
+            for symbol in ["y", "e", "ed", "a", "unknown_probe", "AUX_ENDO_1"] {
+                let tail = if symbol == "y" { "" } else { ", z" };
+                let text = format!("{}{spelling}{options} {symbol}{tail};", head());
+                let model = parse(&text);
+                let list = &model.command_symbols;
+                assert_eq!(list.len(), if tail.is_empty() { 1 } else { 2 }, "{text}");
+                assert_eq!(list[0].command, command);
+                assert_eq!(model.name(list[0].name), symbol);
+                let got = analyze(&model);
+                let errors: Vec<_> = got
+                    .iter()
+                    .filter(|d| matches!(d.code.as_str(), "E239" | "E240"))
+                    .collect();
+                if matches!(symbol, "y" | "AUX_ENDO_1") {
+                    assert!(errors.is_empty(), "{text}: {errors:?}");
+                    continue;
+                }
+                let (code, name, message) = if symbol == "unknown_probe"
+                    || (symbol == "e" && allowed.contains("exogenous"))
+                {
+                    let name = if symbol == "e" { "z" } else { symbol };
+                    (
+                        "E239",
+                        name,
+                        format!("{command}: Variable {name} was not declared."),
+                    )
+                } else {
+                    (
+                        "E240",
+                        symbol,
+                        format!("{command}: Variable {symbol} is not one of {{{allowed}}}"),
+                    )
+                };
+                assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+                let error = errors[0];
+                assert_eq!(error.code, code, "{text}");
+                assert_eq!(error.message, message);
+                assert_eq!(
+                    &text[error.span.start as usize..error.span.end as usize],
+                    name
+                );
+            }
+        }
     }
 }
-
-/// A list collects its names in order, and the option list contributes none.
 #[test]
 fn a_list_collects_names_in_order() {
     let model = parse(&format!("{}dynasave('f.csv') y, z;\n", head()));

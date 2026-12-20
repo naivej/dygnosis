@@ -261,3 +261,54 @@ fn external_option_errors_agree_in_lsp_and_mcp() {
         }
     }
 }
+
+#[test]
+fn interleaved_external_options_use_the_first_value_of_each_key() {
+    // Duplicates are legal, but neither a later name nor a later arity can
+    // replace the first one. A foreign option anywhere still causes a refusal.
+    for name in ["func", "alternate"] {
+        for count in [1, 2, 5] {
+            for mask in (0usize..16).filter(|n| n.count_ones() == 2) {
+                let mut names = [format!("name={name}"), String::from("name=ignored")].into_iter();
+                let mut args = [format!("nargs={count}"), String::from("nargs=9")].into_iter();
+                let entries: Vec<_> = (0..4)
+                    .map(|i| {
+                        if mask & (1 << i) == 0 {
+                            names.next()
+                        } else {
+                            args.next()
+                        }
+                        .unwrap()
+                    })
+                    .collect();
+                let valid = source(&entries.join(", "));
+                let model = parse(&valid);
+                let function = &model.external_functions[0];
+                assert_eq!(model.name(function.name.unwrap().0), name, "{valid}");
+                assert_eq!(function.nargs, Some(count), "{valid}");
+                assert!(
+                    !analyze(&model)
+                        .iter()
+                        .any(|d| d.severity == Severity::Error),
+                    "{valid}"
+                );
+                for index in 0..=entries.len() {
+                    let mut rejected = entries.clone();
+                    rejected.insert(index, "periods=1".into());
+                    let text = source(&rejected.join(","));
+                    let rows = analyze(&parse(&text));
+                    let d = rows
+                        .iter()
+                        .find(|d| d.code == "E001")
+                        .unwrap_or_else(|| panic!("{text}: {rows:?}"));
+                    assert_eq!(
+                        &text[d.span.start as usize..d.span.end as usize],
+                        "periods",
+                        "{text}"
+                    );
+                    assert!(!rows.iter().any(|d| d.code == "E322"), "{text}: {rows:?}");
+                }
+            }
+        }
+    }
+}

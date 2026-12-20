@@ -180,6 +180,55 @@ fn option_twice_same_statement_dsge_var() {
 }
 
 #[test]
+fn bare_qualified_values_distinguish_model_syntax_from_steady_state_policy() {
+    // A bare path in a model is an incomplete function call. The same
+    // spelling in steady_state_model is parsed before the namespace refusal.
+    for name in ["self.y", "pkg.z", "pkg.other.z", "pkg.sub.sub.other.z"] {
+        for space in ["", "  ", "\n  ", " /* + */ "] {
+            for (open, tail, token) in [("", ";", "';'"), ("", "+1;", "PLUS"), ("(", ");", "')'")] {
+                let prefix = format!("var y; model; y={open}{name}{space}");
+                let source = format!("{prefix}{tail} end;");
+                let model = parse(&source);
+                assert!(model.namespace_qualified.is_empty(), "{source}");
+                let diags = analyze(&model);
+                let syntax = find(&diags, "E001");
+                assert_eq!(syntax.severity, Severity::Error);
+                assert_eq!(
+                    syntax.message,
+                    format!("syntax error, unexpected {token}, expecting '(' or '.'"),
+                    "{source}"
+                );
+                assert_eq!(
+                    syntax.span,
+                    dygnosis::span::Span::new(prefix.len(), prefix.len() + 1),
+                    "{source}"
+                );
+                quiet(&diags, "E275");
+            }
+            let prefix = format!("var y; model; y=0; end; steady_state_model; y={space}");
+            let source = format!("{prefix}{name}; end;");
+            let model = parse(&source);
+            let span = dygnosis::span::Span::new(prefix.len(), prefix.len() + name.len());
+            assert_eq!(
+                model.namespace_qualified,
+                [(name.to_owned(), span)],
+                "{source}"
+            );
+            let diags = analyze(&model);
+            let namespace = find(&diags, "E275");
+            assert_eq!(namespace.severity, Severity::Error);
+            assert_eq!(
+                namespace.message,
+                format!("Namespace-qualified symbol {name} not allowed in this context"),
+                "{source}"
+            );
+            assert_eq!(namespace.span, span, "{source}");
+            quiet(&diags, "E001");
+        }
+    }
+}
+
+#[test]
 fn namespace_qualified_dot_pair() {
     let source = "var y; varexo e; model; y = self.y; end;";
     let model = parse(source);

@@ -674,3 +674,58 @@ fn older_sum_refusals_still_fire() {
     assert!(analyze(&parse(&epi)).iter().any(|diag| diag.code == "E293"));
     assert!(analyze(&parse(&occ)).iter().any(|diag| diag.code == "E182"));
 }
+
+#[test]
+fn each_dimension_counts_distinct_names_and_surviving_dynamic_equations() {
+    // Declaration order is the reporting order. Neither repeated declarations
+    // nor static equations and locals can cancel a mismatch in another scope.
+    for dimensions in [1, 2, 7] {
+        for reverse in [false, true] {
+            for duplicate in [false, true] {
+                for incomplete in [false, true] {
+                    let mut source = String::new();
+                    for i in 0..dimensions {
+                        let extra = if duplicate {
+                            format!(" x{i}")
+                        } else {
+                            String::new()
+                        };
+                        source.push_str(&format!("heterogeneity_dimension d{i}; var(heterogeneity=d{i}) x{i} y{i}{extra};\n"));
+                    }
+                    let mut spans = vec![0; dimensions];
+                    for order in 0..dimensions {
+                        let i = if reverse {
+                            dimensions - 1 - order
+                        } else {
+                            order
+                        };
+                        spans[i] = source.len();
+                        source.push_str(&format!("model(heterogeneity=d{i}); #tmp{i}=1; [static] x{i}=0; x{i}=tmp{i}; end;\n"));
+                        for _ in 0..i % 3 {
+                            source
+                                .push_str(&format!("model(heterogeneity=d{i}); y{i}=x{i}; end;\n"));
+                        }
+                    }
+                    if incomplete {
+                        source.push_str("@#include \"unavailable.inc\"\n");
+                    }
+                    let model = parse(&source);
+                    let diagnostics = dygnosis::check_d_hank::check_square(&model);
+                    let expected: Vec<_> = (0..dimensions)
+                        .filter(|i| !incomplete && i % 3 != 1)
+                        .collect();
+                    assert_eq!(
+                        diagnostics.len(),
+                        expected.len(),
+                        "{source}\n{diagnostics:?}"
+                    );
+                    for (diagnostic, i) in diagnostics.iter().zip(expected) {
+                        assert_eq!(diagnostic.code, "W208");
+                        assert_eq!(diagnostic.span.start as usize, spans[i], "{source}");
+                        assert!(diagnostic.message.contains(&format!("{} equation(s) but 2 endogenous variable(s) in heterogeneity dimension 'd{i}'",1+i%3)),"{diagnostic:?}");
+                    }
+                }
+            }
+        }
+    }
+}

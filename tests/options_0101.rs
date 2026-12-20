@@ -450,3 +450,32 @@ fn heterogeneous_names_keep_their_distinct_removal_role() {
         }
     }
 }
+
+#[test]
+fn removal_rows_check_each_operand_at_its_effective_role() {
+    // The same token can be a valid parameter and an invalid shock. Reusing
+    // a name later must not erase a refusal on either correlation operand.
+    for gap in [" ", "\n", " /* β */ "] {
+        for (name, parameter_code, shock_code) in [
+            ("beta", None, Some("E317")),
+            ("f", Some("E059"), None),
+            ("absent", Some("E058"), Some("E058")),
+        ] {
+            for (row, expected) in [
+                (name.to_string(), parameter_code),
+                (format!("stderr{gap}{name}"), shock_code),
+                (format!("corr{gap}e,{gap}{name}"), shock_code),
+                (format!("corr{gap}{name},{gap}e"), shock_code),
+            ] {
+                let source = format!("{BASE} estimated_params_remove; {row}; beta; end;");
+                let found = errors(&source);
+                match expected {
+                    Some(code) => {
+                        assert!(found.iter().any(|d| d.code == code), "{source}: {found:?}")
+                    }
+                    None => assert!(found.is_empty(), "{source}: {found:?}"),
+                }
+            }
+        }
+    }
+}

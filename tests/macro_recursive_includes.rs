@@ -332,3 +332,49 @@ fn dynare_7_2_accepts_terminating_recursive_cases_when_present() {
         assert!(!String::from_utf8_lossy(&quiet.stdout).contains(needle));
     }
 }
+
+#[test]
+fn changing_recursion_depth_and_budget_never_reuses_the_previous_tree() {
+    // Reentry is valid when the macro state changes. A later shallow, partial
+    // or deep request at the same URI must observe its own termination point.
+    for recursive in ["@#include \"step.inc\"", "@#include \"middle.inc\""] {
+        let step = STEP.replace("@#include \"step.inc\"", recursive);
+        let mut workspace = Workspace::new();
+        workspace.update_document("/recursive/step.inc", step);
+        workspace.update_document(
+            "/recursive/middle.inc",
+            "@#include \"step.inc\"\n".to_string(),
+        );
+        for depth in [1, 7, 3, 9, 2] {
+            let root = MINIMAL
+                .replace("depth=3", &format!("depth={depth}"))
+                .replace("1:3", &format!("1:{depth}"));
+            workspace.update_document(ROOT, root);
+            for limit in [100_000, 100, 100_000] {
+                workspace
+                    .set_root_macro_work_limit(ROOT, dygnosis::MacroWorkLimit::new(limit).unwrap());
+                let model = workspace.get_effective_model(ROOT).unwrap();
+                if limit == 100 {
+                    assert!(model.macro_incomplete(), "{recursive} {depth}");
+                    assert!(
+                        model
+                            .incomplete_reasons
+                            .iter()
+                            .any(|d| d.message.contains("iteration work")),
+                        "{recursive} {depth}"
+                    );
+                } else {
+                    let names: Vec<_> = model
+                        .endogenous
+                        .iter()
+                        .map(|d| model.name(d.name))
+                        .collect();
+                    let expected: Vec<_> = (1..=depth).rev().map(|i| format!("y{i}")).collect();
+                    assert_eq!(names, expected, "{recursive} {depth}");
+                    assert_eq!(model.equations.len(), depth, "{recursive}");
+                    assert!(!model.macro_incomplete(), "{recursive} {depth}");
+                }
+            }
+        }
+    }
+}

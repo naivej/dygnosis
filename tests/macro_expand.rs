@@ -383,6 +383,43 @@ fn incomplete_macro_with_load_file_withholds_untrusted_workspace_facts() {
         dygnosis::mcp::dynare_diagnose(source, Some(&root_key), Some(&files))
     };
 
+    // A confirmed active load needs a complete expansion before it can
+    // diagnose companion contents or absence. Try both orders and providers.
+    for unknown in [
+        "@#if UNSET\nvar extra;\n@#endif\n",
+        "@#define x = UNSET + 1\n",
+    ] {
+        for text in [
+            format!("{unknown}{complete}"),
+            format!("{complete}{unknown}"),
+        ] {
+            assert!(dygnosis::parse(&text).macro_incomplete(), "{text}");
+            for (file, companion) in [
+                ("missing_values.txt", None),
+                ("values.txt", Some("ghost 0.25\n")),
+            ] {
+                if let Some(contents) = companion {
+                    std::fs::write(&values, contents).unwrap();
+                }
+                let source = text.replace("values.txt", file);
+                let (_, codes) = disk_codes(&source);
+                let diagnostics = mapped(&source, companion);
+                assert!(
+                    !codes
+                        .iter()
+                        .any(|(code, _)| matches!(code.as_str(), "E306" | "W204")),
+                    "{source}: {codes:?}"
+                );
+                assert!(
+                    !diagnostics
+                        .iter()
+                        .any(|d| matches!(d.code.as_str(), "E306" | "W204")),
+                    "{source}: {diagnostics:?}"
+                );
+            }
+        }
+    }
+
     std::fs::write(&values, "p_1 0.5\n").expect("write parameter values");
     let (incomplete_errors, incomplete_codes) = disk_codes(incomplete);
     assert_eq!(incomplete_errors, 0, "{incomplete_codes:?}");
@@ -2147,4 +2184,70 @@ fn incomplete_reason_records_prefer_e062_and_e064_over_i211() {
     assert_eq!(reasons[0].1, "E064");
     assert_eq!(reasons[0].2, diags[0].message);
     assert!(!reasons.iter().any(|(_, code, _)| *code == "I211"));
+}
+
+#[test]
+fn membership_is_typed_and_preserves_nested_collection_boundaries() {
+    // Flattening a range or comparing printed forms selected the wrong branch.
+    for n in 1..=4 {
+        let values = [
+            n.to_string(),
+            format!("\"{n}\""),
+            format!("[{n}]"),
+            format!("({n}:{n})"),
+        ];
+        for (i, needle) in values.iter().enumerate() {
+            for (j, element) in values.iter().enumerate() {
+                let equal = i == j || i >= 2 && j >= 2;
+                assert_membership_branch(&format!("{needle} in [{element}]"), equal);
+                assert_membership_branch(&format!("{needle} in [0,{element},0]"), equal);
+            }
+        }
+        for candidate in 0..=5 {
+            assert_membership_branch(
+                &format!("{candidate} in 1:{n}"),
+                (1..=n).contains(&candidate),
+            );
+        }
+    }
+}
+
+#[test]
+fn range_bound_arithmetic_and_shared_include_state_control_every_emitted_identifier() {
+    // A premature colon split or replaying a previous loop iteration loses
+    // one endpoint, emits extra names or resolves the wrong child's filename.
+    let root = "/ranges/root.mod";
+    for start in 1..=3 {
+        for length in 1..=4 {
+            let end = start + length - 1;
+            let text = format!(
+                "@#define lower={}\n@#define upper={}\n@#for n in lower+1:upper-1\n@#include \"choose.inc\"\n@#include target\n@#endfor\nmodel;\n@#for j in {start}:{end}\ny@{{j}}=0;\n@#endfor\nend;\n",
+                start - 1,
+                end + 1
+            );
+            let mut workspace = dygnosis::Workspace::new();
+            workspace.update_document(root, text.clone());
+            workspace.update_document(
+                "/ranges/choose.inc",
+                "@#define target=\"part\"+(string)n+\".inc\"\n",
+            );
+            for i in start..=end {
+                workspace.update_document(&format!("/ranges/part{i}.inc"), format!("var y{i};\n"));
+            }
+            let model = workspace.get_effective_model(root).unwrap();
+            let names: Vec<_> = model
+                .endogenous
+                .iter()
+                .map(|d| model.name(d.name))
+                .collect();
+            assert_eq!(
+                names,
+                (start..=end).map(|i| format!("y{i}")).collect::<Vec<_>>(),
+                "{text}: {:?}",
+                model.incomplete_reasons
+            );
+            assert_eq!(model.equations.len(), length, "{text}");
+            assert!(!model.macro_incomplete(), "{text}");
+        }
+    }
 }

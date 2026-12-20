@@ -573,27 +573,34 @@ fn refused_pound_rhs_withholds_only_its_unreached_binding_callback() {
 
 #[test]
 fn steady_constructor_order_uses_its_own_tree_across_repeated_blocks() {
-    for (source, numerator) in [
-        (
-            "var y; parameters p q; p=p; model; y=0; end; steady_state_model; y=(q+p)/0; end;",
-            "q+p",
-        ),
-        (
-            "var y; parameters p q; p=p; model; y=0; end; steady_state_model; y=p; end; steady_state_model; y=(q+p)/0; end;",
-            "p+q",
-        ),
-    ] {
-        let expected = sentence(numerator);
-        official(source, false, Some(&expected));
-        let rows = analyze(&parse(source));
-        let errors: Vec<_> = rows.iter().filter(|row| row.code == "E278").collect();
-        assert_eq!(errors.len(), 1, "{source}: {rows:?}");
-        assert_eq!(errors[0].message, expected);
-        assert_eq!(
-            &source[errors[0].span.start as usize..errors[0].span.end as usize],
-            "(q+p)/0"
-        );
-        withheld(&rows);
+    // The earlier general and dynamic trees must not decide which operand
+    // prints first. A previous steady-state block can, regardless of spelling.
+    for (first, second) in [("p", "q"), ("zeta", "alpha"), ("beta_2", "beta_1")] {
+        for count in [0, 1, 7, 61] {
+            let earlier = format!("steady_state_model; y={first}; end; ").repeat(count);
+            let written = format!("({second}+{first})/0");
+            let source = format!(
+                "var y; parameters {first} {second}; {first}={first}; model; y={first}; end; {earlier}steady_state_model; y={written}; end;"
+            );
+            let order = if count == 0 {
+                format!("{second}+{first}")
+            } else {
+                format!("{first}+{second}")
+            };
+            let expected = sentence(&order);
+            if count <= 1 {
+                official(&source, false, Some(&expected));
+            }
+            let rows = analyze(&parse(&source));
+            let errors: Vec<_> = rows.iter().filter(|row| row.code == "E278").collect();
+            assert_eq!(errors.len(), 1, "{source}: {rows:?}");
+            assert_eq!(errors[0].message, expected);
+            assert_eq!(
+                &source[errors[0].span.start as usize..errors[0].span.end as usize],
+                written
+            );
+            withheld(&rows);
+        }
     }
 }
 

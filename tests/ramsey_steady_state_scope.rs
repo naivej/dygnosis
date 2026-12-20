@@ -488,3 +488,44 @@ async fn lsp_unsaved_policy_edits_update_the_same_w042_warning() {
             .all(|row| row.code != Some(NumberOrString::String("W042".into())))
     );
 }
+
+#[test]
+fn every_subset_of_missing_targets_excludes_exactly_the_ramsey_instruments() {
+    // W042 used to warn for policy instruments or exempt all missing targets.
+    // Vary the overlap independently from declaration order and policy order.
+    for names in [["a", "b", "c"], ["b", "c", "a"]] {
+        for instruments in 1..8 {
+            for assigned in 0..8 {
+                let mut expected = Vec::new();
+                let mut controls = Vec::new();
+                let mut block = String::from("steady_state_model; y=0;");
+                for (i, name) in names.iter().enumerate() {
+                    if instruments & (1 << i) != 0 {
+                        controls.push(*name);
+                    }
+                    if assigned & (1 << i) != 0 {
+                        block.push_str(&format!(" {name}=0;"));
+                    } else if instruments & (1 << i) == 0 {
+                        expected.push(*name);
+                    }
+                }
+                expected.sort_unstable();
+                block.push_str(" end;");
+                let model = format!("var y {}; model(linear); y=a+b+c; end;", names.join(" "));
+                for policy in ["ramsey_model", "ramsey_policy"] {
+                    let command = format!(
+                        "{OBJECTIVE} {policy}(instruments=({}));",
+                        controls.join(",")
+                    );
+                    for source in [
+                        format!("{model}{block}{command}"),
+                        format!("{model}{command}{block}"),
+                    ] {
+                        let rows = analyze(&parse(&source));
+                        assert_eq!(missing(&rows), expected, "{source}: {rows:?}");
+                    }
+                }
+            }
+        }
+    }
+}

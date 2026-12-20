@@ -180,6 +180,38 @@ fn e030_same_kind_var() {
     assert_span_in(&text, &got[0], "var y c;", "y");
 }
 
+// The first declaration owns the comparison, even across native expression
+// locals and dimension declarations that have different execution receipts.
+#[test]
+fn duplicate_properties_follow_the_original_kind_and_execution_site() {
+    let kinds = ["var", "varexo", "varexo_det", "parameters"];
+    for width in [1, 2, 9, 33] {
+        let names = (0..width).map(|i| format!("v{i} ")).collect::<String>();
+        for first in kinds {
+            for second in kinds {
+                let expected = if first == second { "W031" } else { "E030" };
+                let prefix = format!(
+                    "parameters scale; scale=helper; {first} {names}; heterogeneity_dimension hh; {second} "
+                );
+                let source = format!("{prefix}{names};");
+                let diagnostics = check_e030(&parse(&source));
+                assert_eq!(diagnostics.len(), width, "{source}: {diagnostics:?}");
+                let mut at = prefix.len();
+                for (i, diagnostic) in diagnostics.iter().enumerate() {
+                    let name = format!("v{i}");
+                    assert_eq!(diagnostic.code, expected, "{source}: {diagnostic:?}");
+                    assert_eq!(
+                        diagnostic.span,
+                        dygnosis::span::Span::new(at, at + name.len()),
+                        "{source}"
+                    );
+                    at += name.len() + 1;
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn e030_same_kind_var_third_compares_to_first() {
     let text = check_mod("e030/same_kind_var_third.mod");

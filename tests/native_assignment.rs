@@ -151,6 +151,45 @@ fn a_native_line_keeps_later_commands_and_the_next_line_parses_them() {
     assert!(parse(next_shocks).shocks_block.is_some());
 }
 
+// A complete Dynare command releases the lexer even when its last
+// line starts with a value. A semicolon inside native MATLAB does not.
+#[test]
+fn following_command_depends_on_the_lexer_state_at_its_head() {
+    let preamble = "var y; parameters alpha;\nmodel; y=alpha; end;\n";
+    for (first, native) in [
+        ("zz=1;", true),
+        ("zz=1 ...\n  +1;", true),
+        ("alpha =\n 0.25;", false),
+        ("sbvar(datafile=msdata, nlags\n = 2);", false),
+        ("verbatim;\nfoo;\nend;", false),
+    ] {
+        for gap in ["  ", "\t", "\n", "\r\n"] {
+            let parsed = !native || gap.contains('\n');
+            let source = format!("{preamble}{first}{gap}data(nobs=1);");
+            let model = parse(&source);
+            assert_eq!(model.data_statements.len(), usize::from(parsed), "{source}");
+            assert_eq!(has(&analyze(&model), "E338"), parsed, "{source}");
+            let source =
+                format!("{preamble}{first}{gap}alpha.prior(shape=beta,mean=0.5,variance=0.01);");
+            assert_eq!(
+                parse(&source).dotted_statements.len(),
+                usize::from(parsed),
+                "{source}"
+            );
+            let source = format!("{preamble}{first}{gap}resid;");
+            let model = parse(&source);
+            assert_eq!(
+                model
+                    .statements
+                    .iter()
+                    .any(|s| !s.native && s.name == "resid"),
+                parsed,
+                "{source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn three_native_heads_skip_the_expression() {
     let unknown = "proof = pp.rho;\n";

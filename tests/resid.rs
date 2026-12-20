@@ -515,3 +515,52 @@ fn resid_honesty_at_check_locks_refusals_and_legal_forms() {
         );
     }
 }
+
+#[test]
+fn resid_recovers_only_a_missing_terminator_across_layouts_and_argument_forms() {
+    // Generic option parsing used to swallow invalid arguments. Inserting a
+    // terminator must be lossless even at a comment or CRLF boundary.
+    for command in ["resid", "RESID"] {
+        for gap in ["", " /* ; */ ", "\r\n\t"] {
+            for args in ["", "(non_zero)", "(NON_ZERO)"] {
+                for trailer in ["", " % note\r\nsteady;", " // ;\ncheck;"] {
+                    let prefix = format!(
+                        "{MODEL}{command}{}{args}",
+                        if args.is_empty() { "" } else { gap }
+                    );
+                    let source = format!("{prefix}{trailer}");
+                    let fixed = format!("{prefix};{trailer}");
+                    assert_eq!(auto_fix(&source), fixed, "{source}");
+                    assert_eq!(auto_fix(&fixed), fixed, "{source}");
+                    assert!(
+                        analyze(&parse(&fixed)).iter().all(|d| d.code != "E001"),
+                        "{fixed}"
+                    );
+                }
+            }
+            for value in ["0", "2", "-5", "1.5", "noprint", "'non_zero'", "non_zero=1"] {
+                let source = format!("{MODEL}{command}{gap}({value}); var later;");
+                let model = parse(&source);
+                assert!(
+                    model
+                        .endogenous
+                        .iter()
+                        .any(|d| model.name(d.name) == "later"),
+                    "{source}"
+                );
+                assert!(
+                    !model.statements.iter().any(|s| s.name == "resid"),
+                    "{source}"
+                );
+                let diagnostics = analyze(&model);
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.code == "E001" && d.fix.is_none()),
+                    "{source}"
+                );
+                assert_eq!(auto_fix(&source), source);
+            }
+        }
+    }
+}

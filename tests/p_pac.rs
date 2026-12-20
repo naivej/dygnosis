@@ -386,3 +386,40 @@ fn ordinary_expression_slots_keep_parse_scope_rules() {
         }
     }
 }
+
+#[test]
+fn non_model_expression_slots_reject_every_written_timing_including_zero() {
+    // The same variable is untimed in the deterministic trend or discount
+    // expression even when it carries timing in the associated model.
+    for file in [
+        "e001_deterministic_timing.mod",
+        "e001_vem_discount_timing.mod",
+    ] {
+        let template = fixture(file);
+        let start = template.rfind("y(-1)").unwrap();
+        for offset in ["-7", "-1", "0", "1", "+2"] {
+            for spaces in ["", " "] {
+                let site = format!("y({spaces}{offset}{spaces})");
+                let mut source = template.clone();
+                source.replace_range(start..start + 5, &site);
+                let rows = analyze(&parse(&source));
+                let errors: Vec<_> = rows
+                    .iter()
+                    .filter(|d| d.severity == dygnosis::Severity::Error)
+                    .collect();
+                assert_eq!(errors.len(), 1, "{source}: {rows:?}");
+                let diagnostic = errors[0];
+                assert_eq!(diagnostic.code, "E001", "{source}: {diagnostic:?}");
+                assert!(
+                    diagnostic.message.contains("lead or a lag"),
+                    "{source}: {diagnostic:?}"
+                );
+                assert_eq!(
+                    (diagnostic.span.start as usize, diagnostic.span.end as usize),
+                    (start, start + site.len()),
+                    "{source}"
+                );
+            }
+        }
+    }
+}

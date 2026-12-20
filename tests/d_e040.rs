@@ -203,6 +203,55 @@ fn shape_clean_lk2024() {
 }
 
 #[test]
+fn equation_shapes_keep_significant_separators_and_literal_comparisons() {
+    // Spaces next to operators must not obscure a duplicate. Distinct
+    // static/dynamic variants and different operands must stay separate.
+    for pad in ["", " ", "   ", "\t", "\r\n"] {
+        let spaced = format!("y{pad}={pad}p{pad}*{pad}y{pad}({pad}-{pad}1{pad})");
+        for (left, right, duplicate) in [
+            ("", "", true),
+            ("[static]", "[dynamic]", false),
+            ("[name='one']", "[name='two']", true),
+            ("[dynamic]", "[dynamic]", true),
+        ] {
+            let source =
+                format!("var y; parameters p;\nmodel;\n{left} y=p*y(-1);\n{right} {spaced};\nend;");
+            let rows: Vec<_> = crate::analyze(&crate::parse(&source))
+                .into_iter()
+                .filter(|d| d.code == "W054")
+                .collect();
+            assert_eq!(rows.len(), usize::from(duplicate), "{source:?}: {rows:?}");
+            if let Some(row) = rows.first() {
+                assert!(row.message.contains("line 3)"));
+                assert_eq!(
+                    &source[row.span.start as usize..row.span.end as usize],
+                    format!("{right} {spaced}").trim_start()
+                );
+            }
+        }
+        for (lhs, rhs, hit) in [
+            ("1.0", "-1", true),
+            ("1", "1.00", false),
+            ("y(-1)", "y( -1 )", true),
+            ("y(-1)", "y(+1)", false),
+        ] {
+            let source = format!("var y;\nmodel;\n{lhs}{pad}={pad}{rhs};\nend;");
+            let rows: Vec<_> = crate::analyze(&crate::parse(&source))
+                .into_iter()
+                .filter(|d| d.code == "W055")
+                .collect();
+            assert_eq!(rows.len(), usize::from(hit), "{source:?}: {rows:?}");
+            if let Some(row) = rows.first() {
+                assert_eq!(
+                    &source[row.span.start as usize..row.span.end as usize],
+                    format!("{lhs}{pad}={pad}{rhs}")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shape_e050_duplicate_equation() {
     let text = check_mod("shape/e050_dup.mod");
     let got = rust_family(&text);
@@ -276,12 +325,30 @@ fn shape_e053_stray_top_level() {
 
 #[test]
 fn shape_e053_comment_is_not_stray() {
-    let text = check_mod("shape/e053_stray.mod").replacen("0 = 1;", "// 0 = 1;", 1);
-    let got = rust_family(&text);
-    assert!(
-        got.iter().all(|d| d.code != "W057"),
-        "commented number-eq must not be W057: {got:?}"
-    );
+    // The original scanner mistook a commented numeric equality for a
+    // top-level equation. Keep a real neighbor on the following line.
+    let original = check_mod("shape/e053_stray.mod");
+    for eol in ["\n", "\r\n"] {
+        for prefix in ["", "  ", "\t", "/* λ */ "] {
+            for (open, close) in [("//", ""), ("%", ""), ("/*", "*/"), ("/*\n", "\n*/")] {
+                for enabled in [true, false] {
+                    let real = if enabled { "\n0 = 2;" } else { "" };
+                    let replacement = format!("{prefix}{open} 0 = 1; {close}{real}");
+                    let text = original
+                        .replacen("0 = 1;", &replacement, 1)
+                        .replace('\n', eol);
+                    let hits: Vec<_> = rust_family(&text)
+                        .into_iter()
+                        .filter(|d| d.code == "W057")
+                        .collect();
+                    assert_eq!(hits.len(), usize::from(enabled), "{text:?}: {hits:?}");
+                    if enabled {
+                        assert_span(&text, &hits[0], "0 = 2;");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -513,4 +580,56 @@ fn shape_static_vs_dynamic_same_body_not_e050() {
         got.is_empty(),
         "expected no shape-family codes, got {got:?}"
     );
+}
+
+// A return to a previous calibration can be intentional. Give the first
+// equal line but never advise deleting a value after a different assignment.
+#[test]
+fn repeated_values_keep_the_first_equal_line_across_other_calibrations() {
+    for (first, later) in [
+        ("1", "0.5+0.5"),
+        ("-0", "0.0"),
+        ("2^3", "8"),
+        ("1/0", "2/0"),
+    ] {
+        for nl in ["\n", "\r\n"] {
+            for intervening in ["p=7;", "p=q;", "p=7; p=6;"] {
+                let source = [
+                    "parameters p q;",
+                    "% λ😀",
+                    &format!("p={first};"),
+                    intervening,
+                    &format!("p={later};"),
+                    &format!("p={first};"),
+                ]
+                .join(nl);
+                let warnings: Vec<_> = rust_family(&source)
+                    .into_iter()
+                    .filter(|d| d.code == "W056")
+                    .collect();
+                assert_eq!(
+                    warnings.iter().map(|d| d.start_line).collect::<Vec<_>>(),
+                    [4, 5],
+                    "{source:?}"
+                );
+                assert!(
+                    warnings.iter().all(|d| d.message.contains("line 3)")),
+                    "{warnings:?}"
+                );
+                assert!(warnings[0].message.contains("restore"), "{warnings:?}");
+            }
+        }
+    }
+}
+
+// A previous known value stops being evidence after a non-foldable assignment.
+#[test]
+fn unknown_assignments_cannot_be_used_as_known_duplicates() {
+    for unknown in ["u", "exp(u)", "1+u"] {
+        for read in ["p", "p+0", "p*1"] {
+            let text = format!("parameters p q u; p=1; p={unknown}; q={read}; q=1;");
+            let got = rust_family(&text);
+            assert!(!got.iter().any(|d| d.code == "W056"), "{text}: {got:?}");
+        }
+    }
 }

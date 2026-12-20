@@ -190,3 +190,48 @@ fn epilogue_duplicate_keeps_its_own_error() {
         "in the 'epilogue' block, variable 'foo' is declared twice"
     );
 }
+
+// These declaration sources used to escape the duplicate pass. The later
+// name owns the warning or refusal and the first declaration remains linked.
+#[test]
+fn mixed_declarations_report_each_duplicate_at_the_later_name() {
+    let declarations = [
+        ("var foo;", None),
+        ("trend_var(growth_factor=1.02) foo;", Some("E307")),
+        ("log_trend_var(log_growth_factor=1.02) foo;", Some("E307")),
+        ("external_function(name=foo,nargs=1);", None),
+        ("epilogue; foo=1; end;", Some("E287")),
+    ];
+    for (first, paired) in declarations {
+        for (second, _) in declarations {
+            for gap in ["\n", " /* foo */\n", "\nparameters zz;\n"] {
+                let prefix = format!("var y; model; y=0; end;\n{first}{gap}");
+                let source = format!("{prefix}{second}");
+                let rows = analyze(&parse(&source));
+                let expected = if first == second { "W031" } else { "E030" };
+                let duplicate: Vec<_> = rows
+                    .iter()
+                    .filter(|row| matches!(row.code.as_str(), "W031" | "E030"))
+                    .collect();
+                assert_eq!(duplicate.len(), 1, "{source} {rows:?}");
+                let row = duplicate[0];
+                assert_eq!(row.code, expected, "{source} {rows:?}");
+                let at = prefix.len() + second.find("foo").unwrap();
+                assert_eq!(row.span, dygnosis::span::Span::new(at, at + 3), "{source}");
+                let first_at = prefix.find("foo").unwrap();
+                assert_eq!(
+                    row.related[0].span,
+                    dygnosis::span::Span::new(first_at, first_at + 3),
+                    "{source}"
+                );
+                for code in ["E307", "E287"] {
+                    assert_eq!(
+                        rows.iter().any(|r| r.code == code),
+                        first == second && paired == Some(code),
+                        "{source} {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -366,6 +366,33 @@ fn invalid_ident_messages(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn only_executed_bad_names_survive_unknown_directives() {
+    // Directive names and dormant declarations must not become malformed
+    // identifiers. A later unknown condition cannot suppress an earlier error.
+    for kind in ["var", "parameters", "varexo", "varexo_det"] {
+        for selected in [0, 1] {
+            for bad in ["bad-name", "rate-2"] {
+                for tail in ["", "@#if UNSET\nvar un-known;\n@#endif\n"] {
+                    let text = format!(
+                        "@#define active = {selected}\n{kind} first\n@#if active\n@#if 1\n{bad}\n@#endif\n@#else\nother\n@#endif\n;\n{tail}"
+                    );
+                    assert_eq!(parse(&text).macro_incomplete(), !tail.is_empty(), "{text}");
+                    let failures: Vec<_> = rust_e001(&text)
+                        .into_iter()
+                        .filter(|d| d.message.contains("Invalid Dynare identifier"))
+                        .collect();
+                    assert_eq!(failures.len(), selected, "{text}: {failures:?}");
+                    if let Some(d) = failures.first() {
+                        assert!(d.message.contains(&format!("'{bad}'")), "{text}: {d:?}");
+                        assert_span(&text, d, bad);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn incomplete_expansion_keeps_decidable_invalid_ident() {
     let text = check_mod("e001/macro_decl_incomplete_illegal.mod");
     let model = parse(&text);

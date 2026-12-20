@@ -303,22 +303,50 @@ fn dotted_prior_heads_are_parsed() {
 
 #[test]
 fn multiline_option_lists_are_not_missing_semicolons() {
-    for rel in [
-        "d_ms/multiline_switching.mod",
-        "d_ms/multiline_sbvar_prior.mod",
+    // Continuation lines are neither declarations nor parameter assignments.
+    // Vary option boundaries independently of the value-list delimiters.
+    for (rel, command) in [
+        ("d_ms/multiline_switching.mod", "markov_switching"),
+        ("d_ms/multiline_sbvar_prior.mod", "sbvar"),
     ] {
-        let diags = analyze(&parse(&fixture(rel)));
-        quiet(&diags, "E001");
+        let source = fixture(rel);
+        let head = source.find(&format!("\n{command}(")).unwrap();
+        let (base, tail) = source.split_at(head);
+        let expected = parse(base);
+        let tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+        for comma in [",", ",\n  ", ",\r\n\t", ", % option\n"] {
+            for equals in ["=", " = ", "\n = "] {
+                let text = format!("{base}\n{}", tail.replace(',', comma).replace('=', equals));
+                let model = parse(&text);
+                let rows = analyze(&model);
+                quiet(&rows, "E001");
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|d| d.message.contains("Invalid Dynare identifier")),
+                    "{text}"
+                );
+                assert_eq!(model.parameters.len(), expected.parameters.len(), "{text}");
+                assert_eq!(
+                    model.param_assignments.len(),
+                    expected.param_assignments.len(),
+                    "{text}"
+                );
+                assert!(
+                    model.ms_statements.iter().any(|s| s.command == command),
+                    "{text}"
+                );
+                if command == "sbvar" {
+                    for kind in [DottedKind::Prior, DottedKind::Options] {
+                        assert!(
+                            model.dotted_statements.iter().any(|s| s.kind == kind),
+                            "{kind:?} missing in {text}"
+                        );
+                    }
+                }
+            }
+        }
     }
-    // The invalid-identifier pass must not read `parameters=[…]` as a declaration.
-    let diags = analyze(&parse(&fixture("d_ms/multiline_switching.mod")));
-    assert!(
-        !diags
-            .iter()
-            .any(|d| d.message.contains("Invalid Dynare identifier")),
-        "{:?}",
-        diags.iter().map(|d| &d.message).collect::<Vec<_>>()
-    );
 }
 
 #[test]
@@ -1575,5 +1603,56 @@ fn the_duration_vector_crash_shape_stays_silent() {
     ] {
         let diags = analyze(&parse(src));
         quiet(&diags, "E001");
+    }
+}
+
+#[test]
+fn estimation_needs_data_in_execution_order_even_when_written_positions_rewind() {
+    // A source offset cannot order the two branches of a repeated macro.
+    // The first executed data declaration covers only later estimations.
+    let base = fixture("d_ms/e227_data_before.mod");
+    let (model, _) = base.rsplit_once("data(file=").unwrap();
+    let binary = dygnosis::preprocessor::find_preprocessor(None);
+    for data in ["data(file='x.csv');", "data(series=y);"] {
+        for first in [true, false] {
+            for data_branch in [true, false] {
+                let (yes, no) = if data_branch {
+                    (data, "estimation;")
+                } else {
+                    ("estimation;", data)
+                };
+                let step = if data_branch == first { 1 } else { 2 };
+                let text = format!(
+                    "{model}@#for i in 1:2\n@#if i == {step}\n{yes}\n@#else\n{no}\n@#endif\n@#endfor\n"
+                );
+                let actual = analyze(&parse(&text));
+                if let Some(binary) = &binary {
+                    let result = dygnosis::run_preprocessor(
+                        &text,
+                        binary,
+                        None,
+                        std::time::Duration::from_secs(10),
+                        dygnosis::JsonStage::Check,
+                    );
+                    assert_eq!(
+                        result.success, first,
+                        "{}\n{} {text}",
+                        result.raw_stdout, result.raw_stderr
+                    );
+                    if !first {
+                        assert!(
+                            format!("{}\n{}", result.raw_stdout, result.raw_stderr)
+                                .contains(E227_MSG_TEXT)
+                        );
+                    }
+                }
+                assert_eq!(
+                    actual.iter().any(|d| d.code == "E227"),
+                    !first,
+                    "{text} {actual:?}"
+                );
+                assert!(!actual.iter().any(|d| d.code == "E001"), "{text}");
+            }
+        }
     }
 }

@@ -46,28 +46,39 @@ fn assert_fixture(
             .join(file),
     )
     .unwrap();
-    let model = parse(&format!("/* 😀中 */\n{source}"));
-    let owner = model
-        .statements
-        .iter()
-        .filter(|statement| statement.name == keyword)
-        .nth(occurrence)
-        .unwrap();
-    let diagnostics = analyze(&model);
-    let hits: Vec<_> = diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.code == code)
-        .collect();
-    assert_eq!(hits.len(), expected.len(), "{file} {code}");
-    for (diagnostic, &(severity, message)) in hits.iter().zip(expected) {
-        assert_eq!(diagnostic.span, owner.keyword_span, "{file} {code}");
-        assert_eq!(diagnostic.severity as u8, severity, "{file} {code}");
-        assert_eq!(diagnostic.message, message, "{file} {code}");
-        assert_eq!(
-            &model.source[diagnostic.span.start as usize..diagnostic.span.end as usize],
-            keyword,
-            "{file} {code}"
-        );
+    // Each summary must stay on its own opener, even when a decoy keyword
+    // appears before it in a comment or the file uses a different newline.
+    let source = source.replace("\r\n", "\n");
+    for (prefix, eol) in [
+        ("/* 😀中 */\n", "\n"),
+        ("", "\n"),
+        ("// model; end;\n", "\r\n"),
+        ("/* λ */ ", "\r\n"),
+    ] {
+        let text = format!("{prefix}{source}").replace('\n', eol);
+        let model = parse(&text);
+        let owner = model
+            .statements
+            .iter()
+            .filter(|statement| statement.name == keyword)
+            .nth(occurrence)
+            .unwrap();
+        let diagnostics = analyze(&model);
+        let hits: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == code)
+            .collect();
+        assert_eq!(hits.len(), expected.len(), "{file} {code}");
+        for (diagnostic, &(severity, message)) in hits.iter().zip(expected) {
+            assert_eq!(diagnostic.span, owner.keyword_span, "{file} {code}");
+            assert_eq!(diagnostic.severity as u8, severity, "{file} {code}");
+            assert_eq!(diagnostic.message, message, "{file} {code}");
+            assert_eq!(
+                &model.source[diagnostic.span.start as usize..diagnostic.span.end as usize],
+                keyword,
+                "{file} {code}"
+            );
+        }
     }
 }
 
@@ -944,10 +955,23 @@ fn nested_and_dotted_matrix_keeps_baseline_messages_severity_and_multiplicity() 
         assert_eq!(hits.len(), 1, "{code}: {diagnostics:?}");
         assert_eq!(hits[0].severity, dygnosis::Severity::Error);
         assert_eq!(hits[0].message, message);
-        assert_eq!(selected(source, code), [keyword]);
+        // A dotted or nested owner's keyword must survive a preceding
+        // same-spelled decoy, including an astral character on the same line.
+        for prefix in ["", "/* 😀 */ ", "// prior.component\r\n"] {
+            let prefixed = format!("{prefix}{source}");
+            let translated = analyze(&parse(&prefixed));
+            let found: Vec<_> = translated.iter().filter(|r| r.code == code).collect();
+            assert_eq!(found.len(), 1, "{prefixed}");
+            let start = hits[0].span.start as usize + prefix.len();
+            assert_eq!(found[0].span.start as usize, start, "{prefixed}");
+            assert_eq!(
+                &prefixed[start..found[0].span.end as usize],
+                keyword,
+                "{prefixed}"
+            );
+        }
     }
 }
-
 #[test]
 fn nested_analysis_spans_and_present_field_branches_stay_full() {
     let source = include_str!("fixtures/d_pac/e438_pac_missing_auxname.mod");
@@ -1053,4 +1077,39 @@ fn earlier_dotted_prior_still_suppresses_later_shock_path_refusal() {
         ),
         ["self.e"]
     );
+}
+
+#[test]
+fn summary_anchors_survive_unrelated_declarations_and_repeated_macro_spans() {
+    // Repeated expansion can move statement starts backwards. A lookup ordered
+    // only by byte offset must still find the last block of each family.
+    for n in [1, 2, 17, 128] {
+        for repeated in [false, true] {
+            let middle = if repeated {
+                format!("@#for i in 1:{n}\nparameters p@{{i}};\np@{{i}}=.5;\n@#endfor\n")
+            } else {
+                (1..=n)
+                    .map(|i| format!("parameters p{i}; p{i}=.5;\n"))
+                    .collect::<String>()
+            };
+            let source = format!(
+                "var x y z;\n{middle}model; x=y(-1); y=x; z=y; end;\nsteady_state_model; x=0; end;\nsteady_state_model; y=0; end;\ninitval; x=0; end;\ninitval; y=0; end;"
+            );
+            let model = parse(&source);
+            let diagnostics = analyze(&model);
+            for (code, name) in [("W042", "steady_state_model"), ("W052", "initval")] {
+                let start = source.rfind(name).unwrap() as u32;
+                let actual: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|row| row.code == code)
+                    .map(|row| (row.span.start, row.span.end))
+                    .collect();
+                assert_eq!(
+                    actual,
+                    [(start, start + name.len() as u32)],
+                    "{code} n={n} macro={repeated}"
+                );
+            }
+        }
+    }
 }

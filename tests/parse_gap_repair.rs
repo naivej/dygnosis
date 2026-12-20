@@ -897,3 +897,44 @@ fn lexer_refused_family_bodies_do_not_reach_later_empty_body_shapes() {
         }
     }
 }
+
+#[test]
+fn the_first_uncontinued_newline_ends_a_native_statement_even_after_a_semicolon() {
+    // A MATLAB tail used to add Dynare declarations or consume later Dynare
+    // rows. Move one qualified write across the boundary and check both sides.
+    for newline in ["\n", "\r\n"] {
+        for prefix in ["", "rho=.7; "] {
+            for head in [
+                "plot(y');",
+                "disp('... /*');",
+                "load file;",
+                "{y};",
+                "helper=2;",
+            ] {
+                for continuation in ["", " ...", " ... % comment", " ... // comment"] {
+                    let source = format!(
+                        "{HEADER}{prefix}{head} var phantom;{continuation}{newline}rho = pp.rho;{newline}beta=.95;{newline}"
+                    );
+                    let model = parse(&source);
+                    assert_eq!(model.endogenous.len(), 1, "{source}");
+                    assert_eq!(
+                        model.namespace_qualified.len(),
+                        usize::from(continuation.is_empty()),
+                        "{source}"
+                    );
+                    assert_eq!(
+                        errors(&source).iter().any(|d| d.code == "E275"),
+                        continuation.is_empty(),
+                        "{source}"
+                    );
+                    let last = model.param_assignments.last().unwrap();
+                    assert_eq!(model.name(last.name), "beta", "{source}");
+                    assert!(
+                        last.span.start as usize >= source.find("pp.rho").unwrap(),
+                        "{source}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -376,3 +376,50 @@ fn library_check_file_has_no_preprocessor_codes() {
         );
     }
 }
+
+#[test]
+fn every_pinned_installation_precedes_fallbacks_in_any_root_order() {
+    // A newer version in an earlier search root could take priority over the
+    // exact version used to check the diagnostic fixtures.
+    let roots = [r"C:\dynare", r"C:\Program Files\Dynare", r"D:\dev\dynare"];
+    for mask in 0..8 {
+        for shift in 0..roots.len() {
+            let mut listings: Vec<_> = roots
+                .iter()
+                .enumerate()
+                .map(|(i, root)| {
+                    let mut entries = vec!["7.3".into(), "7.20".into(), "7.1".into()];
+                    if mask & (1 << i) != 0 {
+                        entries.insert(1, "7.2".into());
+                    }
+                    (PathBuf::from(root), entries)
+                })
+                .collect();
+            listings.rotate_left(shift);
+            let mut all = windows_common_candidates(&listings);
+            let pinned: Vec<_> = listings
+                .iter()
+                .filter(|(_, names)| names.iter().any(|v| v == "7.2"))
+                .map(|(root, _)| {
+                    root.join("7.2")
+                        .join("preprocessor")
+                        .join("dynare-preprocessor.exe")
+                })
+                .collect();
+            assert!(all.starts_with(&pinned), "{all:?}");
+            all.sort();
+            let mut expected: Vec<_> = listings
+                .iter()
+                .flat_map(|(root, names)| {
+                    names.iter().map(move |name| {
+                        root.join(name)
+                            .join("preprocessor")
+                            .join("dynare-preprocessor.exe")
+                    })
+                })
+                .collect();
+            expected.sort();
+            assert_eq!(all, expected);
+        }
+    }
+}

@@ -184,10 +184,34 @@ fn e178_surprise_without_occbin() {
 }
 
 #[test]
-fn e179_occbin_identification() {
-    let diags = analyze(&parse(&fixture("clash/e179_identification.mod")));
-    let d = find(&diags, "E179");
-    assert!(d.message.contains("occbin_constraints"));
+fn e179_is_one_conflict_per_occbin_setup() {
+    // Different policy arms must not each report the same OccBin clash.
+    let input = fixture("clash/e179_identification.mod");
+    let base = input.trim_end().strip_suffix("identification;").unwrap();
+    let commands = [
+        "identification;",
+        "osr_params rhos; optim_weights; i 1; end; osr;",
+        "extended_path(periods=10);",
+    ];
+    for mask in 0..1 << commands.len() {
+        let mut text = base.to_owned();
+        for (i, command) in commands.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                text.push_str(command);
+                text.push('\n');
+            }
+        }
+        let rows = analyze(&parse(&text));
+        let clashes: Vec<_> = rows.iter().filter(|d| d.code == "E179").collect();
+        assert_eq!(clashes.len(), usize::from(mask != 0), "{text} {rows:?}");
+        if let Some(diagnostic) = clashes.first() {
+            assert!(diagnostic.message.contains("occbin_constraints"));
+        }
+    }
+    // A missing planner objective stops at Check, before this Transform error.
+    let incomplete = analyze(&parse(&format!("{base}ramsey_model;")));
+    find(&incomplete, "E100");
+    assert!(!codes(&incomplete).contains(&"E179"));
 }
 
 #[test]

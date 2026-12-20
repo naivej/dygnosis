@@ -33,14 +33,49 @@ fn fixture(rel: &str) -> String {
 
 #[test]
 fn accepted_repetitions_in_separate_blocks() {
-    let mut failures = Vec::new();
-    for (name, code) in QUIET {
-        let diags = analyze(&parse(&fixture(name)));
-        if diags.iter().any(|d| d.severity == Severity::Error) {
-            failures.push(format!("{name} ({code}): {diags:?}"));
+    // Split and merge the same rows. Repetition across two blocks is valid
+    // in 7.2. Within a single block it must retain the original refusal.
+    for &(name, code) in QUIET {
+        let source = fixture(name);
+        // Each accepted fixture ends with two blocks of the same kind.
+        let close = "end;";
+        let (before, second) = source
+            .trim_end()
+            .strip_suffix(close)
+            .unwrap()
+            .rsplit_once(close)
+            .unwrap();
+        let (header, b) = second.trim().split_once(';').unwrap();
+        let open = format!("{header};");
+        let (head, a) = before.rsplit_once(&open).unwrap();
+        let (a, b) = (a.trim(), b.trim());
+        for (first, last) in [(a, b), (b, a)] {
+            for separator in ["\n", " % row\r\n", " "] {
+                for split in [false, true] {
+                    let boundary = if split {
+                        format!("{close}{separator}{open}")
+                    } else {
+                        String::new()
+                    };
+                    let text = format!(
+                        "{head}\n{open}\n{first}{separator}{boundary}{separator}{last}\n{close}\n"
+                    );
+                    let rows = analyze(&parse(&text));
+                    if split {
+                        assert!(
+                            !rows.iter().any(|d| d.severity == Severity::Error),
+                            "{name} {text} {rows:?}"
+                        );
+                    } else {
+                        assert!(
+                            rows.iter().any(|d| d.code == code),
+                            "{name} {text} missing {code}: {rows:?}"
+                        );
+                    }
+                }
+            }
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

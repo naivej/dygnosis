@@ -162,3 +162,80 @@ fn jc15_aggregate_check_order_and_dimension_source_contract() {
         "JC15 dimensions: Check accepted hh/ff and repeated hh opener; JSON omits heterogeneous equations; ordering follows pinned per-dimension ModelTree source"
     );
 }
+
+#[test]
+fn surviving_equations_keep_their_own_source_and_scope_across_edits() {
+    // Guards selection and replacement shifting another equation's navigation,
+    // including repeated macro copies in independently numbered dimensions.
+    let mut workspace = Workspace::new();
+    let uri = "C:/dygnosis-jc15/rows.mod";
+    for count in 1..=4 {
+        for replacement in [false, true] {
+            for ending in ["\n", "\r\n"] {
+                for before in [false, true] {
+                    let surgery = if replacement {
+                        "model_replace('old'); [name='new'] y=2; end;"
+                    } else {
+                        "model_remove('old');"
+                    };
+                    let old = "[name='old'] y=a;";
+                    let keep = "[static] z=0; [dynamic,name='keep'] z=z(-1);";
+                    let (first, last) = if before { (old, keep) } else { (keep, old) };
+                    let source = format!("// λ\nheterogeneity_dimension hh; var y z; var(heterogeneity=hh) c;\n\
+                        model; #a=1; {first} {last} end;\n\
+                        @#for k in 1:{count}\nmodel(heterogeneity=hh); [name='h@{{k}}'] c=@{{k}}; end;\n@#endfor\n\
+                        {surgery}\n").replace('\n', ending);
+                    workspace.update_document(uri, &source);
+                    let standalone = expand_report(&source);
+                    let cached = workspace.expand_report(uri).unwrap();
+                    for report in [&standalone, cached] {
+                        assert!(
+                            report.model_map.complete && report.navigation_complete,
+                            "{source}"
+                        );
+                        let mut expected = vec![("keep".to_string(), None, 1)];
+                        expected.extend((1..=count).map(|k| (format!("h{k}"), Some("hh"), k)));
+                        if replacement {
+                            expected.push(("new".to_string(), None, 2));
+                        }
+                        let numbered = report
+                            .model_map
+                            .equations
+                            .iter()
+                            .filter(|row| row.number.is_some())
+                            .map(|row| {
+                                (
+                                    row.name.clone(),
+                                    row.dimension.as_deref(),
+                                    row.number.unwrap(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(numbered, expected, "{source}");
+                        assert_eq!(report.origins.len(), expected.len());
+                        for (origin, (name, dimension, number)) in
+                            report.origins.iter().zip(&expected)
+                        {
+                            assert_eq!(origin.dimension.as_deref(), *dimension);
+                            assert_eq!(origin.scope_index + 1, *number);
+                            let written = &source[origin.written_span.start as usize
+                                ..origin.written_span.end as usize];
+                            let tag = if dimension.is_some() { "h@{k}" } else { name };
+                            assert!(written.contains(tag), "{written:?} lacks {tag}");
+                            assert_eq!(origin.loop_copy, dimension.is_some());
+                            if dimension.is_some() {
+                                assert!(
+                                    origin
+                                        .origin_frames
+                                        .iter()
+                                        .any(|frame| frame.value.as_ref()
+                                            == Some(&number.to_string()))
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

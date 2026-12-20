@@ -458,3 +458,40 @@ fn change_type_occbin_name_uses_the_final_type() {
         }
     }
 }
+
+#[test]
+fn duplicate_clauses_and_regimes_point_at_the_later_copy() {
+    // A recovered duplicate used to underline the first valid clause or the
+    // other regime. Interpose decoys and swap the two regime spellings.
+    for keyword in ["bind", "relax"] {
+        let other = if keyword == "bind" { "relax" } else { "bind" };
+        for gap in ["\n", " /* 🧮 */ ", "\r\n  "] {
+            let equation = format!("[name='policy', {keyword}='ELB'] i=0;");
+            let model = format!(
+                "var i; model;{gap}{equation}{gap}[name='policy', {other}='ELB'] i=1;{gap}"
+            );
+            let clauses = format!(
+                "end; occbin_constraints; name 'ELB';{gap}{keyword} i<=0;{gap}{other} i>0;{gap}"
+            );
+            let clean = format!("{model}{clauses}end;");
+            assert!(
+                check_occbin(&parse(&clean))
+                    .iter()
+                    .all(|d| !matches!(d.code.as_str(), "E177" | "E184"))
+            );
+            let source = format!("{model}{equation}{gap}{clauses}end;");
+            let found = check_occbin(&parse(&source));
+            let duplicate = find_code(&found, "E177").span.start as usize;
+            assert!(
+                (model.len()..model.len() + equation.len()).contains(&duplicate),
+                "{source} {found:?}"
+            );
+            let prefix = format!("{model}{clauses}");
+            let source = format!("{prefix}{keyword} i<=1; end;");
+            let found = check_occbin(&parse(&source));
+            let span = find_code(&found, "E184").span;
+            assert_eq!(span.start as usize, prefix.len(), "{source}");
+            assert_eq!(&source[span.start as usize..span.end as usize], keyword);
+        }
+    }
+}

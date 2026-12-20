@@ -1053,3 +1053,29 @@ fn grouping_edits_agree_with_pinned_check() {
         );
     }
 }
+
+#[test]
+fn only_the_taken_assignment_gets_a_terminator_before_a_directive() {
+    // A raw-line walk would patch the discarded branch or the closing
+    // directive, especially when a CR precedes a comment or EOF.
+    for eol in ["\n", "\r\n"] {
+        for first in [0, 1] {
+            for tail in ["", " // ;", " % ;"] {
+                for after in ["", "model; y=p; end;\n"] {
+                    let text = format!("parameters p;\nvar y;\n@#if {first}\np=11{tail}\n@#else\np=22{tail}\n@#endif\n{after}").replace('\n',eol);
+                    let target = if first == 1 { "p=11" } else { "p=22" };
+                    let expected = text.replace(target, &format!("{target};"));
+                    let fixed = auto_fix(&text);
+                    assert_eq!(fixed, expected, "{text}");
+                    assert_eq!(auto_fix(&fixed), fixed, "{text}");
+                    assert!(
+                        !check_parse(&parse(&fixed))
+                            .iter()
+                            .any(|d| d.message.contains("missing its terminating semicolon")),
+                        "{fixed}"
+                    );
+                }
+            }
+        }
+    }
+}

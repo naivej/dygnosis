@@ -249,3 +249,49 @@ fn expectation_discount_uses_non_model_function_context() {
         );
     }
 }
+
+#[test]
+fn an_implicit_function_needs_explicit_registration_before_each_model_call() {
+    // Calling a name in a non-model assignment registers the implicit
+    // function, but only a declaration before the model licenses a model call.
+    for name in ["helper", "compute_rate"] {
+        for arity in 1..=3 {
+            let arguments = (1..=arity)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let call = format!("{name}({arguments})");
+            let declaration = format!("external_function(name={name},nargs={arity});");
+            for count in [1, 3] {
+                let preamble = format!("p={call};\n").repeat(count);
+                for before in [false, true] {
+                    let (early, late) = if before {
+                        (declaration.as_str(), "")
+                    } else {
+                        ("", declaration.as_str())
+                    };
+                    let source = format!(
+                        "parameters p;\n{preamble}var y; {early} model; y={call}; end; {late}"
+                    );
+                    let diagnostics = analyze(&parse(&source));
+                    let needle = format!("Before using {name}()");
+                    let failures: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.code == "E001" && d.message.contains(&needle))
+                        .collect();
+                    assert_eq!(
+                        failures.len(),
+                        usize::from(!before),
+                        "{source}: {diagnostics:?}"
+                    );
+                    if let Some(failure) = failures.first() {
+                        assert!(
+                            (failure.span.start as usize) >= source.find("model;").unwrap(),
+                            "{source}: {failure:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

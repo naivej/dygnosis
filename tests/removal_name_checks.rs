@@ -243,3 +243,34 @@ fn competing_refusals_keep_effective_macro_order_and_one_owner() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn changing_which_removed_names_survive_in_other_equations_changes_their_policy_role() {
+    // Removing a defining equation leaves a still-referenced name exogenous
+    // and the other name excluded. The identity must follow the surviving use.
+    for surviving in ["c", "dummy1"] {
+        for name in ["c", "dummy1"] {
+            for site in ["optim_weights", "planner_objective", "ramsey_constraints"] {
+                for before in [false, true] {
+                    let text = source(site, name, before)
+                        .replace("bet*dummy1", &format!("bet*{surviving}"));
+                    let expected = match (site, before, name == surviving) {
+                        ("planner_objective", _, true) => Some("E251"),
+                        (_, true, _) => None,
+                        ("optim_weights", false, _) => Some("E317"),
+                        (_, false, false) => Some("E426"),
+                        _ => Some("E321"),
+                    };
+                    let actual: Vec<_> = analyze(&parse(&text))
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(r.code.as_str(), "E317" | "E251" | "E321" | "E426" | "E030")
+                        })
+                        .map(|r| r.code)
+                        .collect();
+                    assert_eq!(actual, expected.into_iter().collect::<Vec<_>>(), "{text}");
+                }
+            }
+        }
+    }
+}

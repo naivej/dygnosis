@@ -79,3 +79,27 @@ fn genuinely_missing_sources_and_ranges_keep_their_refusals() {
         );
     }
 }
+
+#[test]
+fn only_a_previously_executed_subsample_can_supply_a_range_or_prior() {
+    // A written-offset comparison falsely allowed a future definition or
+    // rejected one reached in an earlier iteration of the same loop.
+    let definition = "z.subsamples(s=2000Q1:2000Q4);";
+    for operation in [
+        "a.subsamples=z.subsamples;",
+        "z.s.prior(shape=normal,mean=0,stdev=1);",
+    ] {
+        for define_at in 1..=4 {
+            for use_at in 1..=4 {
+                let source = format!(
+                    "var y; parameters z a;\n@#for i in 1:4\n@#if i=={use_at}\n{operation}\n@#endif\n@#if i=={define_at}\n{definition}\n@#endif\n@#endfor\nmodel; y=z+a; end;"
+                );
+                let rows = analyze(&parse(&source));
+                let refused = rows
+                    .iter()
+                    .any(|d| matches!(d.code.as_str(), "E428" | "E429" | "E430"));
+                assert_eq!(refused, define_at >= use_at, "{source}: {rows:?}");
+            }
+        }
+    }
+}
