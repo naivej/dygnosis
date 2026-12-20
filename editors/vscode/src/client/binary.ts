@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import * as vscode from "vscode";
 import { Log } from "./settings";
 import { record } from "./protocol";
@@ -42,7 +43,7 @@ export async function resolveMcpBinary(context: vscode.ExtensionContext, log: Lo
   return binary;
 }
 function stderrExcerpt(stderr: string): string {
-  return stderr.trim().replace(/\s+/g, " ").slice(0, 640);
+  return stderr.trim().replace(/\s+/g, " ").slice(0, 640).replace(/[\uD800-\uDBFF]$/, "");
 }
 function runVersion(executable: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -61,6 +62,7 @@ export async function validateMcpBinary(binary: McpBinary, log: Log): Promise<vo
   log(`MCP executable: ${binary.path} (${version})`);
   await new Promise<void>((resolve, reject) => {
     const child = spawn(binary.path, [], { windowsHide: true, shell: false, stdio: "pipe" });
+    const errors = new StringDecoder("utf8");
     let buffer = "", stderr = "", stderrBytes = 0, settled = false;
     const finish = (error?: Error): void => {
       if (settled) return;
@@ -76,10 +78,12 @@ export async function validateMcpBinary(binary: McpBinary, log: Log): Promise<vo
     };
     const timer = setTimeout(() => finish(new ActionFailure("No initialization response within 5 seconds. Open Dygnosis Output for engine messages.", "ENGINE_TIMEOUT")), 5000);
     child.on("error", error => finish(error));
-    child.on("exit", (code, signal) => finish(new Error(`The process exited ${code === null ? `with signal ${signal ?? "unknown"}` : `with code ${code}`} before initialization completed. Open Dygnosis Output for engine messages.`)));
+    // A process can exit before the last stderr data event. Close follows the drained pipes.
+    child.on("close", (code, signal) => finish(new Error(`The process exited ${code === null ? `with signal ${signal ?? "unknown"}` : `with code ${code}`} before initialization completed. Open Dygnosis Output for engine messages.`)));
     child.stderr.on("data", (data: Buffer) => {
       const chunk = data.subarray(0, 16 * 1024 - stderrBytes); stderrBytes += chunk.length;
-      stderr += chunk.toString();
+      // Leave any incomplete UTF-8 at the byte limit out of the displayed text.
+      stderr += errors.write(chunk);
     });
     child.stdout.on("data", (data: Buffer) => {
       buffer += data.toString();

@@ -65,12 +65,12 @@ async function recoverDeadLock(file: string): Promise<void> {
   } finally { await handle.close(); await fs.unlink(recovery); }
 }
 
-async function atomicBytes(file: string, bytes: Uint8Array, mode = 0o600, beforeCommit?: () => Promise<void>, commit: (staged: string, destination: string) => Promise<void> = fs.rename): Promise<void> {
+async function atomicBytes(file: string, bytes: Uint8Array, mode = 0o600, beforeCommit?: (temporary: string) => Promise<void>, commit: (staged: string, destination: string) => Promise<void> = fs.rename): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     const handle = await fs.open(temporary, "wx", mode);
     try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
-    await beforeCommit?.();
+    await beforeCommit?.(temporary);
     await commit(temporary, file);
   } finally { await fs.rm(temporary, { force: true }); }
 }
@@ -194,9 +194,12 @@ export async function ensureManagedBinary(storage: string, bundle: VerifiedBundl
       if (order >= 0) return { path: files.binary, version: active.version, changed: false };
     }
     if (pending && compareVersions(pending.version, desired.version) === 0 && pending.mcp_binary_sha256 !== desired.mcp_binary_sha256) throw new Error(`Dygnosis MCP ${desired.version} has conflicting pending package bytes. The working copy was left intact.`);
-    await atomicBytes(files.stage, bytes, platform === "win32" ? 0o600 : 0o755);
-    if (digest((await optionalBytes(files.stage)) ?? Buffer.alloc(0)) !== desired.mcp_binary_sha256) throw new Error("Staged Dygnosis MCP checksum verification failed.");
-    if (await (options.version ?? executableVersion)(files.stage) !== `dygnosis-mcp ${desired.version}`) throw new Error("Staged Dygnosis MCP executable version verification failed.");
+    // A prior update can still be waiting for the running MCP to exit.
+    // Verify the candidate before renaming it over those pending bytes.
+    await atomicBytes(files.stage, bytes, platform === "win32" ? 0o600 : 0o755, async candidate => {
+      if (digest((await optionalBytes(candidate)) ?? Buffer.alloc(0)) !== desired.mcp_binary_sha256) throw new Error("Staged Dygnosis MCP checksum verification failed.");
+      if (await (options.version ?? executableVersion)(candidate) !== `dygnosis-mcp ${desired.version}`) throw new Error("Staged Dygnosis MCP executable version verification failed.");
+    });
     await atomicBytes(files.pending, Buffer.from(JSON.stringify(desired, null, 2) + "\n"));
     try { await (options.replace ?? fs.rename)(files.stage, files.binary); }
     catch (error) {

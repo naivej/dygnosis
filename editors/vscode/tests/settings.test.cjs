@@ -158,7 +158,7 @@ test("bundled and overridden LSP selections resolve to a direct MCP companion", 
 });
 test("early MCP exit retains the executable, exit code and bounded stderr", async () => {
   const filename = compiledModule("binary"), resolved = require.resolve(filename), originalLoad = Module._load;
-  const errorText = `missing sibling companion ${"x".repeat(32_000)}`;
+  let chunks = [], earlyExit = false;
   const executable = "C:/tools/launcher.exe";
   delete require.cache[resolved];
   Module._load = function(id, ...args) {
@@ -172,8 +172,10 @@ test("early MCP exit retains the executable, exit code and bounded stderr", asyn
         const child = new EventEmitter();
         child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
         child.stdin = { write: () => process.nextTick(() => {
-          child.stderr.emit("data", Buffer.from(errorText));
-          child.emit("exit", 2, null);
+          if (earlyExit) child.emit("exit", 2, null);
+          for (const chunk of chunks) child.stderr.emit("data", chunk);
+          if (!earlyExit) child.emit("exit", 2, null);
+          child.emit("close", 2, null);
         }) };
         child.kill = () => {};
         return child;
@@ -183,15 +185,26 @@ test("early MCP exit retains the executable, exit code and bounded stderr", asyn
   };
   try {
     const { validateMcpBinary: validate } = require(filename);
-    const logs = [];
-    await assert.rejects(validate({ path: executable, override: true, version: "test" }, message => logs.push(message)), error => {
-      assert.match(error.message, /launcher\.exe:.*exited with code 2/);
-      assert.match(error.message, /MCP stderr: missing sibling companion x{1,640}$/);
-      return true;
-    });
-    const stderr = logs.find(line => line.startsWith("MCP stderr"));
-    assert.ok(stderr);
-    assert.ok(stderr.length < 16_600, "the log should retain only bounded stderr");
+    // A pipe can split a path even inside UTF-8. Neither limit may leave a broken character.
+    for (const limit of [0, 639, 16_383, 32_000]) {
+      const name = "missing sibling companion 📁/模型";
+      const start = name + "x".repeat(Math.max(0, limit - (limit === 16_383 ? Buffer.byteLength(name) : name.length)));
+      const input = Buffer.from(start + "📁 more");
+      for (const cut of [0, 1, 2, 3, 4, 6, 7, 8]) {
+        const offset = Buffer.byteLength("missing sibling companion ") + cut;
+        chunks = [input.subarray(0, offset), input.subarray(offset)];
+        earlyExit = cut === 0;
+        const logs = [], label = JSON.stringify({ limit, cut, earlyExit });
+        const expected = limit === 16_383 ? start : input.subarray(0, 16_384).toString();
+        const excerpt = limit === 639 ? start : expected.slice(0, 640);
+        await assert.rejects(validate({ path: executable, override: true, version: "test" }, message => logs.push(message)), error => {
+          assert.match(error.message, /launcher\.exe:.*exited with code 2/);
+          assert.equal(error.message.split("MCP stderr: ")[1], excerpt, label);
+          return true;
+        });
+        assert.equal(logs.find(line => line.startsWith("MCP stderr")), `MCP stderr (${executable}): ${expected}`, label);
+      }
+    }
   } finally {
     Module._load = originalLoad;
     delete require.cache[resolved];
@@ -220,5 +233,13 @@ test("an LSP executable cannot stand in for its required MCP companion", async (
   }
 });
 test("selected MCP companion answers a real initialize probe", { skip: !process.env.DYGNOSIS_TEST_BINARY }, async () => {
-  await validateMcpBinary({ path: process.env.DYGNOSIS_TEST_BINARY, override: true, version: "test" }, () => {});
+  // The host passes the LSP override. Probe the matching MCP executable
+  // selected by the extension, including when run from a standalone build.
+  globals.serverPath = path.resolve(process.env.DYGNOSIS_TEST_BINARY);
+  try {
+    const selected = await resolveMcpBinary({ extension: { packageJSON: require("../package.json") } }, () => {});
+    await validateMcpBinary(selected, () => {});
+  } finally {
+    delete globals.serverPath;
+  }
 });

@@ -120,14 +120,22 @@ async function packagedContext(t, scheme = "file") {
 }
 
 test("strict workspace merge preserves unrelated text, server data and large numeric literals", () => {
-  const original = '{\r\n  "other": 9007199254740993,\r\n  "mcpServers": {"other": {"type":"http", "url":"https://example.test"}},\r\n  "keep": [true,null,{"quote":"a\\"b"}]\r\n}\r\n';
-  const command = path.resolve('path with spaces', 'engine"name');
-  const result = mergeWorkspaceConfig(original, command);
-  assert.equal(result.conflict, false); assert.equal(result.identical, false);
-  assert.ok(result.text.includes('"other": 9007199254740993'));
-  assert.ok(result.text.includes('"other": {"type":"http", "url":"https://example.test"}'));
-  assert.ok(result.text.includes('"keep": [true,null,{"quote":"a\\"b"}]'));
-  assert.deepEqual(JSON.parse(result.text).mcpServers.dygnosis, { type: "stdio", command, args: [] });
+  // Parsing and printing the whole document rounds numbers and can lose
+  // another server's spelling. A second merge must leave every byte alone.
+  for (const eol of ["\n", "\r\n"]) for (const literal of ["9007199254740993", "-0", "1.2300e+90"]) {
+    for (const key of ['"mcpServers"', '"mcp\\u0053ervers"']) for (const old of ["", '"dygnosis": {"type":"http"}, ']) {
+      const other = '"other": {"type":"http", "url":"https://example.test"}';
+      const keep = '"keep": [true,null,{"quote":"a\\"b"}]';
+      const original = ["{", `  "number": ${literal},`, `  ${key}: {${old}${other}},`, `  ${keep}`, "}", ""].join(eol);
+      const command = path.resolve("path with spaces", 'λ engine"name');
+      const result = mergeWorkspaceConfig(original, command);
+      assert.equal(result.conflict, Boolean(old), original);
+      assert.equal(result.identical, false);
+      for (const part of [`"number": ${literal}`, other, keep]) assert.ok(result.text.includes(part), result.text);
+      assert.deepEqual(JSON.parse(result.text).mcpServers.dygnosis, { type: "stdio", command, args: [] });
+      assert.deepEqual(mergeWorkspaceConfig(result.text, command), { text: result.text, identical: true, conflict: false });
+    }
+  }
 });
 test("adds mcpServers to empty and nonempty roots and respects identical property ordering", () => {
   const command = path.resolve("engine");
@@ -369,42 +377,53 @@ test("bundled workspace MCP setup accepts disk storage with a vscode-userdata UR
     const config = JSON.parse(await fs.readFile(path.join(host.folders[0].uri.fsPath, ".mcp.json"), "utf8"));
     assert.deepEqual(config.mcpServers.dygnosis, { type: "stdio", command: files(storage).binary, args: [] });
     assert.deepEqual(await fs.readFile(files(storage).binary), bundle("0.11.2").mcpBytes);
-    assert.deepEqual(host.versionFiles, [files(context.extensionPath).mainBinary, files(context.extensionPath).binary, files(storage).stage]);
+    const candidate = host.versionFiles.at(-1);
+    assert.deepEqual(host.versionFiles.slice(0, -1), [files(context.extensionPath).mainBinary, files(context.extensionPath).binary]);
+    assert.equal(path.dirname(candidate), files(storage).bin);
+    assert.notEqual(candidate, files(storage).binary);
+    await assert.rejects(fs.stat(candidate), { code: "ENOENT" });
     assert.equal(JSON.parse(await fs.readFile(files(storage).active, "utf8")).version, "0.11.2");
   });
 });
-test("activation updates a managed copy in vscode-userdata storage without editing workspace config", async t => {
-  reset(); const context = await packagedContext(t, "vscode-userdata"), storage = context.globalStorageUri.fsPath;
-  await ensureManagedBinary(storage, bundle("0.11.1"), options);
-  const configPath = path.join(host.folders[0].uri.fsPath, ".mcp.json"), source = '{"keep":42}';
-  await fs.writeFile(configPath, source);
-  let completed, timer;
-  const maintenance = new Promise((resolve, reject) => {
-    completed = resolve;
-    timer = setTimeout(() => reject(new Error("Managed update did not run for vscode-userdata storage")), 1000);
+test("activation maintains disk-backed storage without editing workspace config", async t => {
+  for (const scheme of ["vscode-userdata", "file"]) await t.test(scheme, async t => {
+    reset(); const context = await packagedContext(t, scheme), storage = context.globalStorageUri.fsPath;
+    await ensureManagedBinary(storage, bundle("0.11.1"), options);
+    const configPath = path.join(host.folders[0].uri.fsPath, ".mcp.json"), source = '{"keep":42}';
+    await fs.writeFile(configPath, source);
+    let completed, timer;
+    const maintenance = new Promise((resolve, reject) => {
+      completed = resolve;
+      timer = setTimeout(() => reject(new Error("Managed storage update did not run")), 1000);
+    });
+    const registration = registerWorkspaceMcp(context, { log: completed });
+    t.after(() => { registration.dispose(); clearTimeout(timer); });
+    try { assert.match(await maintenance, /companion updated to 0.11.2/); }
+    finally { clearTimeout(timer); }
+    assert.deepEqual(await fs.readFile(files(storage).binary), bundle("0.11.2").mcpBytes);
+    assert.equal(JSON.parse(await fs.readFile(files(storage).active, "utf8")).version, "0.11.2");
+    assert.equal(await fs.readFile(configPath, "utf8"), source);
+    assert.equal(host.resolved, 0); assert.equal(host.saved, 0); assert.equal(host.opened.length, 0);
   });
-  const registration = registerWorkspaceMcp(context, { log: completed });
-  t.after(() => { registration.dispose(); clearTimeout(timer); });
-  try { assert.match(await maintenance, /companion updated to 0.11.2/); }
-  finally { clearTimeout(timer); }
-  assert.deepEqual(await fs.readFile(files(storage).binary), bundle("0.11.2").mcpBytes);
-  assert.equal(JSON.parse(await fs.readFile(files(storage).active, "utf8")).version, "0.11.2");
-  assert.equal(await fs.readFile(configPath, "utf8"), source);
-  assert.equal(host.resolved, 0); assert.equal(host.saved, 0); assert.equal(host.opened.length, 0);
 });
 test("bundled setup rejects virtual and relative extension storage before copying or writing", async t => {
-  for (const kind of ["virtual", "relative-file", "relative-userdata"]) await t.test(kind, async t => {
-    reset(); const folder = await directory(t), storage = path.join(folder, "storage");
-    const globalStorageUri = Uri.file(storage).with({ scheme: kind === "virtual" ? "vscode-vfs" : kind === "relative-userdata" ? "vscode-userdata" : "file" });
-    if (kind.startsWith("relative")) globalStorageUri.fsPath = "relative-storage";
-    host.folders = [{ name: "workspace", uri: Uri.file(folder) }]; host.binary.override = false;
-    const registration = registerWorkspaceMcp({ extensionPath: folder, globalStorageUri, extension: { packageJSON: {} } });
-    t.after(() => registration.dispose());
-    await host.commands.get("dygnosis.setupWorkspaceMcp")();
-    assert.deepEqual(host.errors, ["Dygnosis workspace MCP setup: Dygnosis workspace MCP requires file-backed extension storage on this host."]);
-    await assert.rejects(fs.stat(storage), { code: "ENOENT" });
-    await assert.rejects(fs.stat(path.join(folder, ".mcp.json")), { code: "ENOENT" });
-  });
+  for (const scheme of ["file", "vscode-userdata", "vscode-vfs", "untitled", "memfs"]) {
+    for (const relative of [true, false]) {
+      if (!relative && ["file", "vscode-userdata"].includes(scheme)) continue;
+      await t.test(`${scheme} relative=${relative}`, async t => {
+        reset(); const folder = await directory(t), storage = path.join(folder, "storage");
+        const globalStorageUri = Uri.file(storage).with({ scheme });
+        if (relative) globalStorageUri.fsPath = "relative-storage";
+        host.folders = [{ name: "workspace", uri: Uri.file(folder) }]; host.binary.override = false;
+        const registration = registerWorkspaceMcp({ extensionPath: folder, globalStorageUri, extension: { packageJSON: {} } });
+        t.after(() => registration.dispose());
+        await host.commands.get("dygnosis.setupWorkspaceMcp")();
+        assert.deepEqual(host.errors, ["Dygnosis workspace MCP setup: Dygnosis workspace MCP requires file-backed extension storage on this host."]);
+        await assert.rejects(fs.stat(storage), { code: "ENOENT" });
+        await assert.rejects(fs.stat(path.join(folder, ".mcp.json")), { code: "ENOENT" });
+      });
+    }
+  }
 });
 test("public Git root is used; explicit override remains at its user path and is never copied", async t => {
   reset(); const folder = await directory(t), child = path.join(folder, "models"); await fs.mkdir(child);
@@ -430,5 +449,32 @@ test("merges preserve line endings and unrelated properties", () => {
     const result = mergeWorkspaceConfig(source, path.resolve("engine")).text;
     assert.equal(result.replaceAll(eol, "").includes("\n"), false); assert.equal(JSON.parse(result).keep, 42);
     if (existing) assert.equal(JSON.parse(result).mcpServers.other.command, "keep");
+  }
+});
+
+test("a rejected upgrade preserves a verified pending MCP version across retries", async t => {
+  // The executable is in use, so the first verified update is still pending.
+  // A later failed version check must not replace those verified bytes.
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const folder = await directory(t), managed = files(folder, "win32");
+    const windows = { ...options, platform: "win32" };
+    const current = bundle("0.11.1"), pending = bundle("0.11.2"), upgrade = bundle("0.12.0");
+    const old = await ensureManagedBinary(folder, current, windows);
+    const waiting = await ensureManagedBinary(folder, pending, {
+      ...windows, replace: async () => { throw Object.assign(new Error("in use"), { code }); },
+    });
+    assert.equal(waiting.pendingVersion, pending.provenance.version);
+    await assert.rejects(ensureManagedBinary(folder, upgrade, {
+      ...windows, version: async () => "dygnosis-mcp 9.0.0",
+    }), /version verification/);
+    assert.deepEqual(await fs.readFile(old.path), current.mcpBytes);
+    assert.deepEqual(JSON.parse(await fs.readFile(managed.pending, "utf8")), pending.provenance);
+    assert.deepEqual(await fs.readFile(managed.stage), pending.mcpBytes);
+    const recovered = await ensureManagedBinary(folder, current, windows);
+    assert.equal(recovered.path, old.path);
+    assert.equal(recovered.version, pending.provenance.version);
+    assert.deepEqual(await fs.readFile(old.path), pending.mcpBytes);
+    assert.deepEqual(JSON.parse(await fs.readFile(managed.active, "utf8")), pending.provenance);
+    assert.equal((await ensureManagedBinary(folder, current, windows)).changed, false);
   }
 });
