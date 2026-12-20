@@ -2066,7 +2066,7 @@ impl Parser<'_> {
     /// The pin permits names and optional TeX labels, without partitions or options.
     /// The declaration callback runs only after the whole list and `;` complete.
     fn parse_model_local_declaration(&mut self) -> Vec<Decl> {
-        self.bump();
+        self.advance();
         let mut names = Vec::new();
         loop {
             if !self.at_local_symbol(false) {
@@ -2075,12 +2075,14 @@ impl Parser<'_> {
                 self.eat(TokenKind::Semi);
                 return Vec::new();
             }
-            let token = self.i;
-            let tok = self.bump();
+            let token = self.advance();
+            let tok = &self.tokens[token];
+            let span = tok.span;
             let name = self.intern.intern(tok.text(self.src));
             let tex_name = if self.at(TokenKind::Latex) {
-                let tex = self.bump();
-                let Some(value) = closed_tex_name(self.lexeme(&tex)) else {
+                let index = self.advance();
+                let tex = &self.tokens[index];
+                let Some(value) = closed_tex_name(tex.text(self.src)) else {
                     self.push_bison(tex.span, "syntax error, unclosed TeX name".to_string());
                     self.skip_to_stmt_end();
                     self.eat(TokenKind::Semi);
@@ -2090,13 +2092,13 @@ impl Parser<'_> {
             } else {
                 None
             };
-            names.push((name, tok.span, token, tex_name));
+            names.push((name, span, token, tex_name));
             if self.at(TokenKind::Semi) {
-                self.bump();
+                self.advance();
                 break;
             }
             if self.at(TokenKind::Comma) {
-                self.bump();
+                self.advance();
             } else if !self.at_local_symbol(false) {
                 self.hetero_bison_refuse(self.i, None);
                 self.skip_to_stmt_end();
@@ -2143,7 +2145,7 @@ impl Parser<'_> {
         let keyword_is_var = self.at_ident_ci("var");
         let keyword_is_varexo = self.at_ident_ci("varexo");
         let keyword_is_parameters = self.at_ident_ci("parameters");
-        self.bump();
+        self.advance();
         let mut log_transform = false;
         let mut log_deflator = false;
         let mut deflator = None;
@@ -2161,11 +2163,13 @@ impl Parser<'_> {
         }
         let kw_range_end = self.current_start();
         let mut decls: Vec<Decl> = Vec::new();
+        let kind = (keyword != "predetermined_variables")
+            .then(|| crate::engine::language::model::SymbolKind::declaration_keyword(keyword));
         let mut recorded_missing = false;
         while !self.at(TokenKind::Eof) && !self.at(TokenKind::Semi) {
             if self.at(TokenKind::Latex) {
-                let tok = self.bump();
-                if let Some(tex) = closed_tex_name(self.lexeme(&tok))
+                let index = self.advance();
+                if let Some(tex) = closed_tex_name(self.tokens[index].text(self.src))
                     && let Some(decl) = decls.last_mut()
                 {
                     decl.tex_name = Some(tex);
@@ -2182,7 +2186,7 @@ impl Parser<'_> {
                 continue;
             }
             if self.at(TokenKind::Comma) {
-                self.bump();
+                self.advance();
                 continue;
             }
             if self.at(TokenKind::Ident) {
@@ -2218,29 +2222,17 @@ impl Parser<'_> {
                     recorded_missing = true;
                     break;
                 }
-                let tok = self.bump();
-                let name = self.lexeme(&tok).to_string();
-                if matches!(name.as_str(), "long_name" | "latex_name" | "long") {
+                let index = self.advance();
+                let tok = &self.tokens[index];
+                let span = tok.span;
+                let name = tok.text(self.src);
+                if matches!(name, "long_name" | "latex_name" | "long") {
                     continue;
                 }
-                let id = self.intern.intern(&name);
-                let kind = match keyword {
-                    "var" => Some("var"),
-                    "varexo" => Some("varexo"),
-                    "varexo_det" => Some("varexo_det"),
-                    "parameters" => Some("parameters"),
-                    "model_local_variable" => Some("model_local_variable"),
-                    _ => None,
-                };
+                let id = self.intern.intern(name);
                 if let Some(kind) = kind {
-                    self.record_symbol_declaration(
-                        id,
-                        tok.span,
-                        crate::engine::language::model::SymbolKind::declaration_keyword(kind),
-                    );
-                } else if keyword == "predetermined_variables"
-                    && self.model.final_symbol_kind(id).is_none()
-                {
+                    self.record_symbol_declaration(id, span, kind);
+                } else if self.model.final_symbol_kind(id).is_none() {
                     // A premature predetermined_variables statement has
                     // no type event, but still claims the assignment head.
                     self.supplemental_names.entry(id).or_default().predetermined = true;
@@ -2249,7 +2241,7 @@ impl Parser<'_> {
                     parse_order: self.i,
                     symbol_type_context: self.model.symbol_context(),
                     name: id,
-                    span: tok.span,
+                    span,
                     long_name: None,
                     tex_name: None,
                     log_transform,
@@ -2257,7 +2249,7 @@ impl Parser<'_> {
                 });
                 continue;
             }
-            self.bump();
+            self.advance();
         }
         if !recorded_missing && !self.at(TokenKind::Semi) {
             self.record_issue(ParseIssue {
@@ -2297,15 +2289,6 @@ impl Parser<'_> {
                 }
             }
         }
-        if keyword_is_parameters {
-            for decl in &decls {
-                if self.intern.get(decl.name) == "dsge_prior_weight"
-                    && self.model.dsge_prior_weight_param.is_none()
-                {
-                    self.model.dsge_prior_weight_param = Some(decl.span);
-                }
-            }
-        }
         if keyword_is_var && (log_deflator || deflator.is_some()) {
             if let Some(id) = deflator {
                 let names = self.constructors.variables(self.constructed[&id], |name| {
@@ -2331,6 +2314,12 @@ impl Parser<'_> {
             }
         }
         for decl in &decls {
+            if keyword_is_parameters
+                && self.model.dsge_prior_weight_param.is_none()
+                && self.intern.get(decl.name) == "dsge_prior_weight"
+            {
+                self.model.dsge_prior_weight_param = Some(decl.span);
+            }
             if decl.heterogeneity.is_some()
                 && let Some(dimensions) = &mut self.model.history.dimensions
             {
@@ -2354,32 +2343,32 @@ impl Parser<'_> {
     /// symbol. Other keys in the same parentheses are left unread. `None` when
     /// the group has no `long_name` key. An empty quoted value is `Some("")`.
     fn take_symbol_long_name(&mut self) -> Option<String> {
-        self.bump();
+        self.advance();
         let mut found: Option<String> = None;
         let mut depth = 1i32;
         while depth > 0 && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::LParen) {
                 depth += 1;
-                self.bump();
+                self.advance();
                 continue;
             }
             if self.at(TokenKind::RParen) {
                 depth -= 1;
-                self.bump();
+                self.advance();
                 continue;
             }
             if depth == 1 && self.at(TokenKind::Ident) {
-                let tok = self.bump();
-                if self.lexeme(&tok) == "long_name" && self.at(TokenKind::Eq) {
-                    self.bump();
+                let index = self.advance();
+                if self.tokens[index].text(self.src) == "long_name" && self.at(TokenKind::Eq) {
+                    self.advance();
                     if self.at(TokenKind::String) {
-                        let value = self.bump();
-                        found = Some(unquote_string(self.lexeme(&value)));
+                        let value = self.advance();
+                        found = Some(unquote_string(self.tokens[value].text(self.src)));
                     }
                 }
                 continue;
             }
-            self.bump();
+            self.advance();
         }
         found
     }
@@ -16633,6 +16622,49 @@ mod pinned_literal_tests {
                     model.statements.len(),
                     "{head}: {count}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn declaration_lists_keep_written_order_without_copying_each_token() {
+        // Losing an emitted name or its span confuses both go-to-definition
+        // and the MCP source view. Copying every token scales with the list.
+        for keyword in [
+            "var",
+            "varexo",
+            "varexo_det",
+            "parameters",
+            "predetermined_variables",
+            "model_local_variable",
+        ] {
+            for (separator, emitted) in [(" ", false), (", ", false), (", ", true)] {
+                let mut copies = None;
+                for count in [1, 17, 513] {
+                    let names = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>();
+                    let list = names.join(separator);
+                    let text = if emitted {
+                        format!("@#define names = \"{list}\"\n{keyword} @{{names}};")
+                    } else {
+                        format!("{keyword} {list};")
+                    };
+                    COPIED_TOKENS.set(0);
+                    let model = parse(&text);
+                    assert!(model.parse_issues.is_empty(), "{:?}", model.parse_issues);
+                    assert_eq!(model.written_declarations.len(), count);
+                    for (i, row) in model.written_declarations.iter().enumerate() {
+                        let decl = &row.declaration;
+                        assert_eq!(model.name(decl.name), names[i]);
+                        assert_eq!(row.written_kind, keyword);
+                        let span = decl.span;
+                        let written = &text[span.start as usize..span.end as usize];
+                        assert_eq!(written, if emitted { "@{names}" } else { &names[i] });
+                        let token = 1 + i * if separator == " " { 1 } else { 2 };
+                        assert_eq!(row.token_range, token..token + 1);
+                    }
+                    let work = COPIED_TOKENS.get();
+                    assert_eq!(*copies.get_or_insert(work), work, "{keyword} x {count}");
+                }
             }
         }
     }
