@@ -1,2 +1,2 @@
-# Inventory is asserted LF-only by tests/check_inventory.rs
+# Keep fixture inventory bytes identical across checkout policies.
 tests/fixtures/inventory.json text eol=lf

@@ -3,37 +3,35 @@ const childProcess = require("node:child_process");
 const test = require("node:test");
 const { buildEngine, selectBinaries } = require("../../../scripts/build-engine.cjs");
 
-function slowCargo(t) {
-  const binaries = { lsp: "target/release/dygnosis", mcp: "target/release/dygnosis-mcp" };
+// A cold native release build has a longer deadline. Both profiles must
+// report a Cargo timeout without disguising the underlying failure.
+test("engine build deadlines apply independently to release and development", t => {
+  let elapsed, release;
+  const binaries = { lsp: "target/custom/dygnosis", mcp: "target/custom/dygnosis-mcp" };
   t.mock.method(childProcess, "execFileSync", (command, args, options) => {
     assert.equal(command, "cargo");
-    assert.ok(Number.isFinite(options.timeout) && options.timeout > 0, "Cargo must retain a finite deadline");
-    // Simulate cold native compilation without waiting 25 minutes in the test.
-    if (options.timeout <= 25 * 60 * 1000) {
+    assert.equal(args.includes("--release"), release);
+    assert.ok(Number.isFinite(options.timeout) && options.timeout > 0);
+    if (elapsed > options.timeout) {
       throw Object.assign(new Error("spawnSync cargo ETIMEDOUT"), { code: "ETIMEDOUT" });
     }
-    assert.ok(args.includes("--release"));
     return [
       { reason: "compiler-artifact", target: { name: "dygnosis", kind: ["bin"] }, executable: binaries.lsp },
       { reason: "compiler-artifact", target: { name: "dygnosis-mcp", kind: ["bin"] }, executable: binaries.mcp },
     ].map(item => JSON.stringify(item)).join("\n");
   });
-  return binaries;
-}
-
-// Guards cold release compilation being killed by the development-build deadline.
-test("release engine builds allow cold native compilation beyond twenty minutes", t => {
-  const binaries = slowCargo(t);
-  assert.deepEqual(buildEngine(undefined, { release: true, target: "x86_64-apple-darwin" }), binaries);
+  for (release of [false, true]) {
+    const limit = (release ? 40 : 20) * 60 * 1000;
+    for (const target of [undefined, "x86_64-apple-darwin"]) {
+      const build = () => buildEngine(undefined, { release, target });
+      for (elapsed of [1, limit - 1, 25 * 60 * 1000, limit + 1]) {
+        if (elapsed < limit) assert.deepEqual(build(), binaries);
+        else assert.throws(build, error => error.cause?.code === "ETIMEDOUT"
+          && /Could not build the workspace engine/.test(error.message));
+      }
+    }
+  }
 });
-
-// Guards release-only headroom weakening the development deadline or hiding its cause.
-test("development engine builds still report a timed-out Cargo process", t => {
-  slowCargo(t);
-  assert.throws(() => buildEngine(), error => error.cause?.code === "ETIMEDOUT"
-    && /Could not build the workspace engine/.test(error.message));
-});
-
 test("engine build selection requires Cargo-reported LSP and MCP sibling artifacts", () => {
   const artifacts = [
     { reason: "compiler-artifact", target: { name: "dygnosis", kind: ["lib"] }, executable: "wrong-library" },

@@ -3,6 +3,7 @@ const { Buffer } = require("node:buffer");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const yauzl = require("yauzl");
+const { verifyLicense } = require("../../../scripts/package-common.cjs");
 const { binaryName, mcpBinaryName, productRoot, sha256, targetInfo } = require("./common.cjs");
 
 function readZip(file) {
@@ -125,9 +126,8 @@ async function inspectVsix(file, expected) {
   assert.deepEqual(notices.filter(notice => notice.kind === "npm").map(({ name, version, packagePath }) => ({ name, version, packagePath })), source.client.dependencies, "Missing bundled dependency notices");
   const licensePaths = new Set();
   for (const notice of notices) for (const license of notice.files) {
-    assert.equal(license.path, `licenses/texts/${license.sha256}`);
     assert.ok(license.original_path, "License source filename is missing");
-    assert.equal(hash(data(`extension/${license.path}`)), license.sha256, `Changed license: ${license.path}`);
+    verifyLicense(license, data(`extension/${license.path}`));
     licensePaths.add(`extension/${license.path}`);
   }
   assert.deepEqual([...entries.keys()].filter(name => name.startsWith("extension/licenses/")).sort(), [...licensePaths].sort(), "Unused license files in VSIX");

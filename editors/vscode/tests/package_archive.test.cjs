@@ -3,12 +3,18 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { gzipSync } = require("node:zlib");
 const { sha256 } = require("../../../scripts/package-common.cjs");
 const { createStandalone, inspectStandalone } = require("../../../scripts/standalone-package.cjs");
 
 // Guards the native binary pair and license bytes against extension-only
 // content leaking into the archive, including when paths contain spaces.
-test("standalone archives round-trip only native files and provenance", async t => {
+for (const compressed of [false, true]) {
+  test(`standalone archives round-trip only native files and ${compressed ? "gzip" : "plain"} licenses`,
+    t => roundTrip(t, compressed));
+}
+
+async function roundTrip(t, compressed) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dygnosis archive "));
   t.after(() => {
     const target = path.resolve(root);
@@ -22,18 +28,23 @@ test("standalone archives round-trip only native files and provenance", async t 
   await fs.mkdir(licenseTexts, { recursive: true });
   await fs.writeFile(license, "exact license bytes\n");
   const nativeHash = await sha256(license);
-  await fs.copyFile(license, path.join(licenseTexts, nativeHash));
+  const nativeName = nativeHash + (compressed ? ".gz" : "");
+  const store = async bytes => fs.writeFile(path.join(licenseTexts, nativeName), compressed ? gzipSync(bytes) : bytes);
+  await store(await fs.readFile(license));
   const npmLicense = path.join(licenseSource, "npm license");
   await fs.writeFile(npmLicense, "extension-only license\n");
   const npmHash = await sha256(npmLicense);
   await fs.copyFile(npmLicense, path.join(licenseTexts, npmHash));
-  const nativeFile = { sha256: nativeHash, path: `licenses/texts/${nativeHash}` };
+  const nativeFile = { sha256: nativeHash, path: `licenses/texts/${nativeName}` };
+  if (compressed) nativeFile.encoding = "gzip";
   const notices = [
     { kind: "cargo", name: "crate", files: [nativeFile] },
     { kind: "toolchain", name: "rust", files: [nativeFile] },
     { kind: "npm", name: "vscode-languageclient", files: [nativeFile, { sha256: npmHash, path: `licenses/texts/${npmHash}` }] },
   ];
-  const binaries = { lsp: path.join(root, "lsp with spaces"), mcp: path.join(root, "mcp with spaces") };
+  const binaryDir = path.join(root, compressed ? "candidate with nested spaces" : "candidate");
+  await fs.mkdir(binaryDir);
+  const binaries = { lsp: path.join(binaryDir, "lsp with spaces"), mcp: path.join(binaryDir, "mcp with spaces") };
   await fs.writeFile(binaries.lsp, "LSP bytes\n");
   await fs.writeFile(binaries.mcp, "MCP bytes\n");
   const provenance = {
@@ -57,7 +68,7 @@ test("standalone archives round-trip only native files and provenance", async t 
   assert.equal(await fs.readFile(mcp, "utf8"), "MCP bytes\n");
   assert.equal(await fs.readFile(path.join(payload, "LICENSE"), "utf8"), "exact license bytes\n");
   assert.deepEqual(await readJson("THIRD-PARTY-NOTICES.json"), notices.slice(0, 2));
-  assert.deepEqual(await fs.readdir(path.join(payload, "licenses", "texts")), [nativeHash]);
+  assert.deepEqual(await fs.readdir(path.join(payload, "licenses", "texts")), [nativeName]);
   const source = await readJson("SOURCE.json");
   assert.equal(source.schema_version, 2);
   assert.equal(source.cargo_lock_sha256, provenance.cargo_lock_sha256);
@@ -67,7 +78,7 @@ test("standalone archives round-trip only native files and provenance", async t 
   assert.ok(!Object.hasOwn(source.license, "vsix_path"));
 
   // An altered license must prevent the new archive from passing verification.
-  await fs.writeFile(path.join(licenseTexts, nativeHash), "different license bytes\n");
+  await store("different license bytes\n");
   await createStandalone(inputs);
   await assert.rejects(inspectStandalone(archive, path.join(root, "second unpack"), provenance), /Changed license/);
-});
+}

@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { binaryName, execute, mcpBinaryName, sha256, targetInfo, writeJson } = require("./package-common.cjs");
+const { binaryName, execute, licensePath, mcpBinaryName, sha256, targetInfo, verifyLicense, writeJson } = require("./package-common.cjs");
 
 const noticesFile = "THIRD-PARTY-NOTICES.json";
 
@@ -26,9 +26,7 @@ function nativeLicenseFiles(notices) {
     assert.ok(["cargo", "toolchain"].includes(notice.kind), `Unexpected standalone notice kind: ${notice.kind}`);
     assert.ok(notice.files.length > 0, `No license files for ${notice.name}`);
     for (const file of notice.files) {
-      assert.match(file.sha256, /^[a-f0-9]{64}$/);
-      assert.equal(file.path, `licenses/texts/${file.sha256}`);
-      files.set(file.path, file.sha256);
+      files.set(licensePath(file), file);
     }
   }
   return files;
@@ -65,6 +63,7 @@ async function createStandalone({ output, binaries, provenance, licenseSource, n
       `Dygnosis ${version} (${target})`,
       `Source: ${source}`,
       "License: GPL-3.0-or-later; see LICENSE and THIRD-PARTY-NOTICES.json.",
+      "Open large .gz notices with a gzip reader. Each filename is the SHA-256 of the original text.",
       "",
       "Extract the archive to a persistent directory. No Rust, Node.js, VS Code, MATLAB or Dynare install is needed.",
       `Configure your MCP client's executable field with the absolute path to ${mcpName}. No arguments are required. Each tool describes its inputs.`,
@@ -102,8 +101,8 @@ async function inspectStandalone(archive, unpacked, provenance) {
     const licenseEntries = archiveEntries.filter(entry => entry.startsWith(prefix) && !entry.endsWith("/"));
     assert.deepEqual(licenseEntries.map(entry => entry.slice(archiveRoot.length + 1)).sort(),
       [...licenses.keys()].sort(), "Standalone archive license files differ from its notices");
-    for (const [file, hash] of licenses) {
-      assert.equal(await sha256(path.join(root, file)), hash, `Changed license: ${file}`);
+    for (const [file, notice] of licenses) {
+      verifyLicense(notice, await fs.readFile(path.join(root, file)));
     }
   }
   const lsp = path.join(root, binaryName(provenance.target));

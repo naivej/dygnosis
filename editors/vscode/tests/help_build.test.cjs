@@ -19,6 +19,7 @@ async function fixture(t) {
     'Cargo.toml': '[package]\nname = "dygnosis"\nversion = "0.1.0"\n',
     'Cargo.lock': 'version = 4\n\n[[package]]\nname = "dygnosis"\nversion = "0.1.0"\n',
     'src/engine/diagnostics/explain.rs': '// Diagnostic source\n',
+    'build.rs': 'fn main() {}\n',
     'src/mcp/mod.rs': '// MCP source\n',
     'editors/vscode/scripts/help.cjs': '// Help exporter\n',
     'editors/vscode/package.json': JSON.stringify({ name: 'dygnosis', version: '0.1.0' }),
@@ -151,10 +152,15 @@ test('a failed refresh preserves the reference and its last verified stamp', asy
 test('an invalid local stamp is rebuilt automatically', async t => {
   const { root, state, stamp } = await fixture(t);
   await help.ensureReference({ root });
-  await fs.writeFile(stamp, '{interrupted');
-  await help.ensureReference({ root });
-  assert.equal(state.builds, 2);
-  assert.equal(JSON.parse(await fs.readFile(stamp, 'utf8')).fingerprint, await help.engineFingerprint(root));
+  for (const contents of ['{interrupted', 'null', 'false', '[]', '{}', '{"fingerprint":"old"}']) {
+    const before = state.builds;
+    await fs.writeFile(stamp, contents);
+    await help.ensureReference({ root });
+    assert.equal(state.builds, before + 1, contents);
+    assert.equal(JSON.parse(await fs.readFile(stamp, 'utf8')).fingerprint, await help.engineFingerprint(root));
+    await help.ensureReference({ root });
+    assert.equal(state.builds, before + 1, 'the repaired stamp should be reusable');
+  }
 });
 
 // Guards source edits during a Cargo build blessing an export from an older input snapshot.

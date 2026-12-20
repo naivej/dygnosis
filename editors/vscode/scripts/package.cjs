@@ -11,6 +11,22 @@ const { buildEngine } = require("../../../scripts/build-engine.cjs");
 const { createStandalone } = require("../../../scripts/standalone-package.cjs");
 const { checkVersion } = require("../../../scripts/version.cjs");
 
+function listingSource(markdown, commit) {
+  // vsce resolves README links relative to the extension. The changelog
+  // originates at the product root and its archived docs live at v0.11.6.
+  const remote = "https://github.com/naivej/dygnosis";
+  return {
+    changelog: markdown
+      .replace(/\]\((docs\/[^)]+)\)/g, `](${remote}/blob/v0.11.6/$1)`)
+      .replace(/\]\((help\/[^)]+)\)/g, `](${remote}/blob/${commit}/$1)`),
+    options: {
+      githubBranch: commit,
+      baseContentUrl: `${remote}/blob/${commit}/editors/vscode`,
+      baseImagesUrl: `${remote}/raw/${commit}/editors/vscode`,
+    },
+  };
+}
+
 async function main() {
   const { values } = parseArgs({ options: { target: { type: "string" }, tag: { type: "string" }, candidate: { type: "boolean" }, binary: { type: "string" }, "mcp-binary": { type: "string" } } });
   const target = values.target ?? (values.candidate ? `${process.platform}-${process.arch}` : undefined);
@@ -56,14 +72,9 @@ async function main() {
     await stageEngine(binaries[kind], destination, values.candidate && info.platform === "win32");
     if (info.platform !== "win32") await fs.chmod(destination, 0o755);
   }
-  for (const file of ["LICENSE", "CHANGELOG.md"]) await fs.copyFile(path.join(productRoot, file), path.join(extensionRoot, file));
-  // CHANGELOG originates at the product root. vsce joins relative links onto editors/vscode.
-  // A help/ link must be absolute, or the listing resolves it under editors/vscode/help/.
-  // Remaining docs/ links stay on the v0.11.6 tree.
-  const changelog = path.join(extensionRoot, "CHANGELOG.md");
-  await fs.writeFile(changelog, (await fs.readFile(changelog, "utf8"))
-    .replace(/\]\((docs\/[^)]+)\)/g, '](https://github.com/naivej/dygnosis/blob/v0.11.6/$1)')
-    .replace(/\]\((help\/[^)]+)\)/g, `](https://github.com/naivej/dygnosis/blob/${commit}/$1)`));
+  await fs.copyFile(path.join(productRoot, "LICENSE"), path.join(extensionRoot, "LICENSE"));
+  const listing = listingSource(await fs.readFile(path.join(productRoot, "CHANGELOG.md"), "utf8"), commit);
+  await fs.writeFile(path.join(extensionRoot, "CHANGELOG.md"), listing.changelog);
   const client = await bundle();
   const notices = await collectLicenses(info.rust, client.dependencies.map(dependency => dependency.packagePath));
   const cargoLock = await sourceFileHashes(productRoot, commit, "Cargo.lock");
@@ -87,9 +98,7 @@ async function main() {
   const output = path.join(extensionRoot, "dist", target);
   await fs.mkdir(output, { recursive: true });
   const vsix = path.join(output, `dygnosis-${version}-${target}.vsix`);
-  await vsce.createVSIX({ cwd: extensionRoot, target, packagePath: vsix, dependencies: false, useYarn: false, githubBranch: commit,
-    baseContentUrl: `https://github.com/naivej/dygnosis/blob/${commit}/editors/vscode`,
-    baseImagesUrl: `https://github.com/naivej/dygnosis/raw/${commit}/editors/vscode` });
+  await vsce.createVSIX({ cwd: extensionRoot, target, packagePath: vsix, dependencies: false, useYarn: false, ...listing.options });
   const { inspectVsix } = require("./vsix.cjs");
   await inspectVsix(vsix, provenance);
   const archive = await createStandalone({ output, binaries, provenance, licenseSource: extensionRoot, notices });
@@ -111,4 +120,4 @@ async function stageEngine(source, destination, reuseLocked) {
 }
 
 if (require.main === module) main().catch(error => { process.stderr.write(`${error.stack}\n`); process.exitCode = 1; });
-module.exports = { stageEngine };
+module.exports = { stageEngine, listingSource };

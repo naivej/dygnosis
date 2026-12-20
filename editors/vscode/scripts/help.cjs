@@ -31,7 +31,7 @@ async function copyHelpAssets(images, sourceRoot, targetRoot) {
 }
 
 async function engineFingerprint(root = productRoot) {
-  const files = ['src/engine/diagnostics/explain.rs', 'src/mcp/mod.rs', 'Cargo.toml', 'Cargo.lock', 'editors/vscode/scripts/help.cjs'];
+  const files = ['build.rs', 'Cargo.toml', 'Cargo.lock', 'editors/vscode/scripts/help.cjs'];
   // The catalog consumes generated JSON as well as Rust. Include both so a
   // changed syntax fact cannot leave an apparently current snapshot behind.
   async function walk(dir) {

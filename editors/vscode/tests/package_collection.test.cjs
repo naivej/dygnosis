@@ -13,6 +13,7 @@ test("release collection requires native launches for every target and installed
     assert.ok(path.basename(directory).startsWith("dygnosis collection "));
     return fs.rm(directory, { recursive: true, force: true });
   });
+  const evidence = [];
   for (const [target, info] of Object.entries(targets)) {
     const directory = path.join(root, target);
     await fs.mkdir(directory);
@@ -31,24 +32,29 @@ test("release collection requires native launches for every target and installed
         mcp_binary_sha256: source.mcp_binary_sha256, mcp_binary_size: source.mcp_binary_size },
       standalone: { sha256: standaloneHash, launch: { lsp: { initialize: true, symbols: true }, mcp: { tool: "dynare_model_info" } } } };
     await writeJson(path.join(directory, "verification-native.json"), native);
+    evidence.push(path.join(target, "verification-native.json"));
     for (const vscode of info.arch === "x64" ? (target === "linux-x64" ? ["1.102.0", "1.141.0"] : ["1.141.0"]) : []) {
       await writeJson(path.join(directory, `verification-${vscode}.json`), { ...native, requested_vscode: vscode === "1.102.0" ? vscode : "stable",
         installed: { vscode, platform: info.platform, arch: info.arch, passed: true } });
+      evidence.push(path.join(target, `verification-${vscode}.json`));
     }
   }
   const collect = () => execute(process.execPath, [path.resolve(__dirname, "../scripts/collect-artifacts.cjs"), "--directory", root], { stdio: "pipe" });
-  assert.match(collect(), /Verified 6 native package targets/);
+  collect();
   const matrix = JSON.parse(await fs.readFile(path.join(root, "verified-artifacts.json"), "utf8")).matrix;
   assert.ok(matrix.every(result => result.native));
-  assert.deepEqual(matrix.find(result => result.target === "linux-arm64").vscode, []);
+  assert.deepEqual(matrix.map(row => row.target).sort(), Object.keys(targets).sort());
+  for (const row of matrix) {
+    if (targets[row.target].arch !== "x64") assert.deepEqual(row.vscode, []);
+  }
 
   // These failures guard the release gate when ARM skips VS Code, when evidence
   // names the wrong build/host, and when an immutable artifact is changed.
-  for (const relative of ["linux-arm64/verification-native.json", "darwin-x64/verification-1.141.0.json", "linux-x64/verification-1.102.0.json"]) {
+  for (const relative of evidence) {
     const file = path.join(root, relative);
     const content = await fs.readFile(file);
     await fs.rm(file);
-    assert.throws(collect);
+    assert.throws(collect, undefined, relative);
     await fs.writeFile(file, content);
   }
   const nativeFile = path.join(root, "win32-arm64/verification-native.json");

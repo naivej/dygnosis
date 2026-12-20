@@ -7,7 +7,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { spawn } = require("node:child_process");
 const { runHost, stopGroup } = require("../scripts/package-host.cjs");
 
-async function fixture(t, mode) {
+async function fixture(t, mode, copies = 8192) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dygnosis host logs "));
   t.after(async () => {
     const owned = path.resolve(root);
@@ -29,13 +29,13 @@ async function fixture(t, mode) {
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
-const [mode, profile, root] = process.argv.slice(2);
+const [mode, profile, root, copies] = process.argv.slice(2);
 const logRoot = path.join(profile, "logs", "session", "window1", "exthost");
 fs.mkdirSync(logRoot, { recursive: true });
 fs.writeFileSync(path.join(profile, "logs", "session", "main.log"), "editor log\\n");
 fs.writeFileSync(path.join(logRoot, "exthost.log"), "extension host log\\n");
-process.stdout.write("complete stdout ".repeat(8192) + "stdout end\\n");
-process.stderr.write("complete stderr ".repeat(8192) + "stderr end\\n");
+process.stdout.write("complete stdout ".repeat(Number(copies)) + "stdout end\\n");
+process.stderr.write("complete stderr ".repeat(Number(copies)) + "stderr end\\n");
 if (mode === "timeout" || mode === "fail-worker") {
   const worker = spawn(process.execPath, ["-e", "const fs=require('node:fs'); const path=require('node:path'); setInterval(()=>{if(!fs.existsSync(path.dirname(process.argv[1]))) process.exit(); fs.appendFileSync(process.argv[1],'.');},20); setTimeout(()=>process.exit(),10000)", path.join(root, "heartbeat")], { stdio: "ignore" });
   fs.writeFileSync(path.join(root, "worker-pid"), String(worker.pid));
@@ -55,13 +55,13 @@ if (mode === "timeout" || mode === "fail-worker") {
   process.exitCode = mode === "pass" ? 0 : 7;
 }
 `);
-  return { root: runRoot, profile, executable: process.execPath, args: [host, mode, profile, runRoot], env: process.env, identity: { runId: mode, target: "test", requested_vscode: "test" }, timeoutMs: mode === "timeout" ? 3000 : 10000 };
+  return { root: runRoot, profile, executable: process.execPath, args: [host, mode, profile, runRoot, String(copies)], env: process.env, identity: { runId: mode, target: "test", requested_vscode: "test" }, timeoutMs: mode === "timeout" ? 3000 : 10000 };
 }
 
-async function assertLogs(root) {
+async function assertLogs(root, copies = 8192) {
   const evidence = path.join(root, "host-evidence");
-  assert.equal(await fs.readFile(path.join(evidence, "stdout.log"), "utf8"), "complete stdout ".repeat(8192) + "stdout end\n");
-  assert.equal(await fs.readFile(path.join(evidence, "stderr.log"), "utf8"), "complete stderr ".repeat(8192) + "stderr end\n");
+  assert.equal(await fs.readFile(path.join(evidence, "stdout.log"), "utf8"), "complete stdout ".repeat(Number(copies)) + "stdout end\n");
+  assert.equal(await fs.readFile(path.join(evidence, "stderr.log"), "utf8"), "complete stderr ".repeat(Number(copies)) + "stderr end\n");
   assert.equal(await fs.readFile(path.join(evidence, "editor-logs", "session", "main.log"), "utf8"), "editor log\n");
   assert.equal(await fs.readFile(path.join(evidence, "editor-logs", "session", "window1", "exthost", "exthost.log"), "utf8"), "extension host log\n");
   return JSON.parse(await fs.readFile(path.join(evidence, "run.json"), "utf8"));
@@ -128,21 +128,26 @@ ${continueToHost ? `& '${realLauncher}' -LaunchFile $LaunchFile -Lifecycle $Life
   return script;
 }
 
-test("Windows startup delay keeps a separate budget from the owned host", { skip: process.platform !== "win32" }, async t => {
-  const options = await fixture(t, "pass");
-  options.launcherScript = await delayedLauncher(options, 1200, true);
-  options.startupTimeoutMs = 60000;
-  options.timeoutMs = 1000;
-  await runHost(options);
-  const record = await assertLogs(options.root);
-  assert.equal(record.passed, true);
-  assert.ok(record.startup_ms >= 1200);
-  assert.equal(record.launcher.host_ready, true);
-  assert.equal(record.cleanup_verified, true);
-  assert.equal(record.timeout_ms, 1000);
-  assert.equal(record.startup_timeout_ms, 60000);
-});
-
+// Changing log length or the installed host's outcome must not charge
+// launcher compilation to the much shorter host deadline.
+for (const [mode, timeoutMs, copies] of [["pass", 1000, 8192], ["fail", 1600, 257]]) {
+  test(`Windows startup delay keeps a separate budget for a ${mode} host`, { skip: process.platform !== "win32" }, async t => {
+    const options = await fixture(t, mode, copies);
+    const startupMs = timeoutMs + 200;
+    options.launcherScript = await delayedLauncher(options, startupMs, true);
+    options.startupTimeoutMs = 60000;
+    options.timeoutMs = timeoutMs;
+    if (mode === "pass") await runHost(options);
+    else await assert.rejects(runHost(options), /VS Code host exited/);
+    const record = await assertLogs(options.root, copies);
+    assert.equal(record.passed, mode === "pass");
+    assert.ok(record.startup_ms >= startupMs);
+    assert.equal(record.launcher.host_ready, true);
+    assert.equal(record.cleanup_verified, true);
+    assert.equal(record.timeout_ms, timeoutMs);
+    assert.equal(record.startup_timeout_ms, 60000);
+  });
+}
 test("Windows startup timeout retains the last boundary and empty host streams", { skip: process.platform !== "win32" }, async t => {
   const options = await fixture(t, "pass");
   options.launcherScript = await delayedLauncher(options, 5000, false);
@@ -219,20 +224,25 @@ test("Windows candidate staging reuses identical locked bytes and reports a diff
   }
 });
 
-test("Unix cleanup retries post-kill EPERM until ESRCH proves group absence", async () => {
-  const calls = [];
-  const states = ["EPERM", null, "ESRCH"];
-  await stopGroup(42, (pid, signal) => {
-    calls.push([pid, signal]);
-    if (signal === "SIGKILL") return true;
-    const code = states.shift();
-    if (code) throw Object.assign(new Error(`kill ${code}`), { code });
-    return true;
-  });
-  assert.deepEqual(calls, [[-42, "SIGKILL"], [-42, 0], [-42, 0], [-42, 0]]);
-  assert.equal(states.length, 0);
+test("Unix cleanup requires group absence after every sequence of live and denied probes", async () => {
+  // Darwin can report EPERM while terminating a group. It must never count
+  // as proof that a child has gone, even after apparently successful probes.
+  for (let length = 0; length <= 3; length++) {
+    for (let mask = 0; mask < 2 ** length; mask++) {
+      const calls = [];
+      let probe = 0;
+      await stopGroup(42, (pid, signal) => {
+        calls.push([pid, signal]);
+        if (signal === "SIGKILL") return true;
+        const attempt = probe++;
+        if (attempt === length) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        if (mask & (1 << attempt)) throw Object.assign(new Error("teardown"), { code: "EPERM" });
+        return true;
+      });
+      assert.deepEqual(calls, [[-42, "SIGKILL"], ...Array.from({ length: length + 1 }, () => [-42, 0])]);
+    }
+  }
 });
-
 test("Unix cleanup fails immediately if the initial SIGKILL is denied", async () => {
   const failure = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
   let calls = 0;

@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
+const { gzipSync } = require("node:zlib");
 const { execute, productRoot, extensionRoot, writeJson } = require("./common.cjs");
 const { fetch, AbortSignal } = globalThis;
 
@@ -25,10 +26,15 @@ async function collectNotice(root, kind, metadata, directory, fallback) {
   const copied = [];
   async function store(bytes, originalPath, source) {
     const hash = createHash("sha256").update(bytes).digest("hex");
-    const destination = path.join(root, "texts", hash);
+    // Keep ordinary notices readable. Rust's generated COPYRIGHT reports
+    // contain megabytes of repeated HTML in an installed package.
+    const compress = bytes.length >= 1024 * 1024;
+    const filename = compress ? `${hash}.gz` : hash;
+    const destination = path.join(root, "texts", filename);
     await fs.mkdir(path.dirname(destination), { recursive: true });
-    await fs.writeFile(destination, bytes);
-    copied.push({ path: `licenses/texts/${hash}`, sha256: hash, original_path: originalPath, ...(source ? { source } : {}) });
+    await fs.writeFile(destination, compress ? gzipSync(bytes, { level: 9 }) : bytes);
+    copied.push({ path: `licenses/texts/${filename}`, sha256: hash, original_path: originalPath,
+      ...(compress ? { encoding: "gzip" } : {}), ...(source ? { source } : {}) });
   }
   for (const file of files) {
     await store(await fs.readFile(path.join(directory, file)), file);
