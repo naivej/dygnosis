@@ -2,6 +2,7 @@
 
 pub(crate) mod compare_navigation;
 pub mod compare_snapshots;
+mod near_equations;
 pub mod semantic_diff;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2707,6 +2708,11 @@ fn unmatched_same_name(
         .collect()
 }
 
+struct PairingRow<'a> {
+    row: &'a EquationRow,
+    body: &'a str,
+}
+
 fn pair_changed(
     removed: Vec<EquationRow>,
     added: Vec<EquationRow>,
@@ -2716,33 +2722,27 @@ fn pair_changed(
     if removed.is_empty() || added.is_empty() {
         return (Vec::new(), removed, added);
     }
-    let mut candidates = Vec::new();
-    for (i, r) in removed.iter().enumerate() {
-        let rt = normalize_equation(&r.text);
-        for (j, add) in added.iter().enumerate() {
-            if !names_compatible(r, add) {
-                continue;
-            }
-            let at = normalize_equation(&add.text);
-            let max_len = rt.len().max(at.len());
-            if max_len == 0 {
-                continue;
-            }
-            let d = levenshtein(&rt, &at);
-            let ratio = d as f64 / max_len as f64;
-            if ratio < EQ_CHANGE_RATIO {
-                candidates.push((ratio, i, j));
-            }
-        }
-    }
-    candidates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let old: Vec<_> = removed
+        .iter()
+        .map(|r| normalize_equation(&r.text))
+        .collect();
+    let new: Vec<_> = added.iter().map(|r| normalize_equation(&r.text)).collect();
+    let left: Vec<_> = removed
+        .iter()
+        .zip(&old)
+        .map(|(row, body)| PairingRow { row, body })
+        .collect();
+    let right: Vec<_> = added
+        .iter()
+        .zip(&new)
+        .map(|(row, body)| PairingRow { row, body })
+        .collect();
     let mut used_r = HashSet::new();
     let mut used_a = HashSet::new();
     let mut changes = Vec::new();
-    for (_, i, j) in candidates {
-        if used_r.contains(&i) || used_a.contains(&j) {
-            continue;
-        }
+    let left: Vec<_> = left.iter().collect();
+    let right: Vec<_> = right.iter().collect();
+    for (i, j) in near_equations::matches(&left, &right) {
         used_r.insert(i);
         used_a.insert(j);
         changes.push(equation_change(&removed[i], &added[j], domain, dimension));
@@ -2894,30 +2894,6 @@ fn distinguishing_tags(tags: &BTreeMap<String, String>) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    if a == b {
-        return 0;
-    }
-    if a.is_empty() {
-        return b.len();
-    }
-    if b.is_empty() {
-        return a.len();
-    }
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0; b_chars.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let cost = if ca == cb { 0 } else { 1 };
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
 }
 
 #[cfg(test)]
