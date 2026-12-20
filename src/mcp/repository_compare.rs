@@ -1,6 +1,8 @@
 //! Read server-host Git objects and saved Working files for MCP comparison.
 //! Git bodies are acquired only when the shared snapshot engine requests them.
 
+mod blob_reader;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -90,6 +92,11 @@ pub(crate) struct RepositoryComparison {
     pub analysis_after: Option<crate::engine::analysis_configuration::AnalysisConfiguration>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BLOB_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Acquisition<'a> {
     repository: PathBuf,
     cancelled: &'a (dyn Fn() -> bool + Sync),
@@ -100,6 +107,7 @@ struct Acquisition<'a> {
     cancellation: Option<Arc<AtomicBool>>,
     macro_work_limit: crate::engine::macro_work::MacroWorkLimit,
     checked_keys: BTreeSet<(String, String)>,
+    blobs: Option<blob_reader::Reader>,
 }
 
 impl Acquisition<'_> {
@@ -121,7 +129,11 @@ impl Acquisition<'_> {
         }
     }
 
-    fn git(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, SnapshotFailure> {
+    fn start_git(
+        &self,
+        args: &[&str],
+        stdin: Stdio,
+    ) -> Result<std::process::Child, SnapshotFailure> {
         self.check()?;
         let mut command = Command::new("git");
         command
@@ -131,7 +143,7 @@ impl Acquisition<'_> {
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // A server can have its own Git environment. Explicit repository_path
@@ -151,13 +163,40 @@ impl Acquisition<'_> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let mut child = command.spawn().map_err(|error| {
+        #[cfg(test)]
+        if args.first() == Some(&"cat-file") {
+            BLOB_READERS.update(|n| n + 1);
+        }
+        command.spawn().map_err(|error| {
             SnapshotFailure::new(
                 "GIT_UNAVAILABLE",
                 format!("Cannot start Git on this server host: {error}"),
                 None,
             )
-        })?;
+        })
+    }
+
+    fn object_guard(&self, started: Instant, overflow: &AtomicBool) -> Result<(), SnapshotFailure> {
+        self.check()?;
+        if overflow.load(Ordering::Relaxed) {
+            return Err(SnapshotFailure::new(
+                "CAPTURE_LIMIT",
+                "Git output exceeded its acquisition limit",
+                None,
+            ));
+        }
+        if started.elapsed() >= COMMAND_TIMEOUT {
+            return Err(SnapshotFailure::new(
+                "CAPTURE_LIMIT",
+                "Git object read exceeded its time limit",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    fn git(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, SnapshotFailure> {
+        let mut child = self.start_git(args, Stdio::null())?;
         let overflow = Arc::new(AtomicBool::new(false));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -167,24 +206,7 @@ impl Acquisition<'_> {
         let err = std::thread::spawn(move || bounded_read(stderr, 64 * 1024, err_flag));
         let started = Instant::now();
         let status = loop {
-            let failure = self.check().err().or_else(|| {
-                if overflow.load(Ordering::Relaxed) {
-                    Some(SnapshotFailure::new(
-                        "CAPTURE_LIMIT",
-                        "Git output exceeded its acquisition limit",
-                        None,
-                    ))
-                } else if started.elapsed() >= COMMAND_TIMEOUT {
-                    Some(SnapshotFailure::new(
-                        "CAPTURE_LIMIT",
-                        "Git object read exceeded its time limit",
-                        None,
-                    ))
-                } else {
-                    None
-                }
-            });
-            if let Some(failure) = failure {
+            if let Err(failure) = self.object_guard(started, &overflow) {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out.join();
@@ -344,10 +366,7 @@ impl Acquisition<'_> {
                                     Some(key),
                                 ));
                             }
-                            let fact = match self.git(
-                                &["cat-file", "blob", &entry.object_id],
-                                MAX_BLOB_BYTES.min(self.limits.max_file_bytes),
-                            ) {
+                            let fact = match self.blob(&entry.object_id) {
                                 Ok(bytes) => {
                                     self.bytes += bytes.len();
                                     if self.bytes
@@ -840,6 +859,7 @@ fn compare_repository_inner(
             .map(|control| control.macro_work_limit)
             .unwrap_or_default(),
         checked_keys: BTreeSet::new(),
+        blobs: None,
     };
     let resolved_root = match acquisition.git(&["rev-parse", "--show-toplevel"], 32 * 1024) {
         Ok(bytes) => PathBuf::from(String::from_utf8_lossy(&bytes).trim()),
@@ -887,6 +907,8 @@ fn compare_repository_inner(
         Ok(value) => value,
         Err(failure) => return Err(failure.response("after")),
     };
+    // The pinned snapshots own all the text needed for comparison.
+    drop(acquisition.blobs.take());
     inputs["after"] = after.inputs.clone();
     acquisition
         .check()
@@ -1176,6 +1198,50 @@ mod tests {
     }
 
     #[test]
+    fn repository_comparison_reads_only_pinned_bodies_through_one_local_process() {
+        // An active include used to start a separate process for each file
+        // and each side. A single reader must keep exact binary boundaries
+        // between distinct files and commits, even across capture rounds.
+        let repo = TestRepository::new();
+        for (count, nested, sep) in [(1, false, "\n"), (6, false, "\r\n"), (9, true, "\n")] {
+            let includes = (0..if nested { 1 } else { count })
+                .map(|i| format!("@#include \"part{i}.inc\"{sep}"))
+                .collect::<String>();
+            repo.write(
+                "main.mod",
+                &format!("var y;{sep}model;{sep}{includes}end;{sep}"),
+            );
+            for i in 0..count - 1 {
+                let next = if nested {
+                    format!("@#include \"part{}.inc\"{sep}", i + 1)
+                } else {
+                    String::new()
+                };
+                repo.write(&format!("part{i}.inc"), &format!("// 😀 {i}{sep}{next}"));
+            }
+            let last = format!("part{}.inc", count - 1);
+            repo.write(&last, "[name='law'] y=1;");
+            let first = repo.commit();
+            repo.write(&last, "[name='law'] y=2;\r\n");
+            let second = repo.commit();
+            repo.write(&last, "bad overlay");
+            BLOB_READERS.set(0);
+            let result = repo.compare(git("main.mod", &first), git("main.mod", &second), &[]);
+            assert_eq!(result["state"], "result", "{result}");
+            let changes = result["semantic"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["family"] == "equations" && row["change"] == "changed")
+                .count();
+            assert_eq!(changes, 1, "{count} {nested}: {result}");
+            let serialized = result.to_string();
+            assert!(serialized.contains(&last) && !serialized.contains("bad overlay"));
+            assert_eq!(BLOB_READERS.get(), 1, "{count} files, nested={nested}");
+        }
+    }
+
+    #[test]
     fn historical_missing_include_never_uses_saved_or_untracked_files() {
         let repo = TestRepository::new();
         repo.write("main.mod", ROOT);
@@ -1230,6 +1296,7 @@ mod tests {
             cancellation: None,
             macro_work_limit: Default::default(),
             checked_keys: BTreeSet::new(),
+            blobs: None,
         };
         let selector = git("old.mod", "baseline");
         let pinned = acquisition.resolve(&selector).unwrap();
@@ -1312,6 +1379,7 @@ mod tests {
             cancellation: None,
             macro_work_limit: Default::default(),
             checked_keys: BTreeSet::new(),
+            blobs: None,
         };
         let before = acquisition
             .capture(
@@ -1473,6 +1541,42 @@ mod tests {
         );
         assert_eq!(result["code"], "CANCELLED");
         assert!(result.get("changed_equations").is_none());
+    }
+
+    #[test]
+    fn interrupted_blob_reads_cannot_supply_a_later_file_or_outlive_the_request() {
+        use std::sync::atomic::AtomicUsize;
+        let repo = TestRepository::new();
+        let bytes = (0..=255).cycle().take(96 * 1024).collect::<Vec<u8>>();
+        std::fs::write(repo.0.join("data.inc"), &bytes).unwrap();
+        repo.write("next.inc", "var next;");
+        repo.commit();
+        let id = repo.git(&["rev-parse", "HEAD:data.inc"]);
+        let next = repo.git(&["rev-parse", "HEAD:next.inc"]);
+        let polls = AtomicUsize::new(0);
+        let cancelled = || polls.fetch_add(1, Ordering::Relaxed) == 1;
+        let mut acquisition = Acquisition {
+            repository: std::fs::canonicalize(&repo.0).unwrap(),
+            cancelled: &|| false,
+            started: Instant::now(),
+            reads: 0,
+            bytes: 0,
+            limits: super::super::source::SourceLimits::default(),
+            cancellation: None,
+            macro_work_limit: Default::default(),
+            checked_keys: BTreeSet::new(),
+            blobs: None,
+        };
+        for _ in 0..3 {
+            assert_eq!(acquisition.blob(&next).unwrap(), b"var next;");
+            polls.store(0, Ordering::Relaxed);
+            acquisition.cancelled = &cancelled;
+            assert_eq!(acquisition.blob(&id).unwrap_err().code, "CANCELLED");
+            assert!(acquisition.blobs.is_none());
+            acquisition.cancelled = &|| false;
+            assert_eq!(acquisition.blob(&next).unwrap(), b"var next;");
+            assert_eq!(acquisition.blob(&id).unwrap(), bytes);
+        }
     }
 
     #[test]
