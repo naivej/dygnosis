@@ -466,17 +466,17 @@ fn function_help(functions: &FunctionFrames<'_>, context: &str) -> Option<Signat
         .rev()
         .find(|frame| frame.1.is_some())?;
     let name = (*name)?;
-    let record = syntax::editor_reference().headings.iter().find(|record| {
-        record
-            .contexts
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(context))
-            && matches!(
-                record.kind.as_str(),
-                "function" | "operator" | "macro_function"
-            )
-            && record.name.eq_ignore_ascii_case(name)
-    })?;
+    let record = syntax::editor_reference()
+        .headings()
+        .iter()
+        .find(|record| {
+            record
+                .contexts
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(context))
+                && matches!(record.kind, "function" | "operator" | "macro_function")
+                && record.name.eq_ignore_ascii_case(name)
+        })?;
     let signatures: Vec<_> = record
         .signatures
         .iter()
@@ -504,8 +504,8 @@ fn function_help(functions: &FunctionFrames<'_>, context: &str) -> Option<Signat
                 })
                 .collect();
             Some(SignatureInformation {
-                label: label.clone(),
-                documentation: Some(Documentation::String(record.summary.clone())),
+                label: (*label).to_owned(),
+                documentation: Some(Documentation::String(record.summary.to_owned())),
                 active_parameter: (*argument < parameters.len()).then_some(*argument as u32),
                 parameters: Some(parameters),
             })

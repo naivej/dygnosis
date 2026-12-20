@@ -1,16 +1,7 @@
 //! Manual help shared by the syntax build and command option queries.
 use super::{catalog_data, option_names};
-use catalog_data::{FAMILY_COMMAND_HELP, FAMILY_OPERATOR_HELP};
 use std::collections::HashMap;
 use std::sync::OnceLock;
-
-/// Short help for the semi-structural command, block, and operator names.
-pub(crate) fn family_help(name: &str) -> Option<&'static str> {
-    FAMILY_COMMAND_HELP
-        .iter()
-        .chain(FAMILY_OPERATOR_HELP)
-        .find_map(|(key, help)| key.eq_ignore_ascii_case(name).then_some(*help))
-}
 
 pub(super) fn command_map() -> &'static HashMap<&'static str, Vec<(&'static str, &'static str)>> {
     static MAP: OnceLock<HashMap<&'static str, Vec<(&'static str, &'static str)>>> =

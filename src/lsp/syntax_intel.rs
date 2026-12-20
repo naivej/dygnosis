@@ -439,7 +439,7 @@ fn head_recovery(text: &str, byte: u32) -> Option<Context> {
 }
 
 pub(crate) fn documentation(record: &Heading, hovered: Option<&str>) -> String {
-    let mut text = record.summary.clone();
+    let mut text = record.summary.to_owned();
     let mut signatures = record.signatures.iter().filter(|signature| {
         let signature = signature.trim();
         let spelling = if record.kind == "macro_directive" {
@@ -589,10 +589,7 @@ pub(crate) fn written_syntax_help(
                         || body_value
                             && (context.parent.as_deref() == Some("pac_target_info")
                                 || record.name.ends_with("_pdf"))))
-                    || matches!(
-                        record.kind.as_str(),
-                        "function" | "operator" | "macro_function"
-                    ) && call)
+                    || matches!(record.kind, "function" | "operator" | "macro_function") && call)
         })
         .map(|record| documentation(record, Some(word)))
         .collect();
@@ -601,20 +598,17 @@ pub(crate) fn written_syntax_help(
 
 pub(crate) fn records(context: &Context) -> Vec<&'static Heading> {
     syntax::editor_reference()
-        .headings
+        .headings()
         .iter()
         .filter(|record| {
-            (record
-                .contexts
-                .iter()
-                .any(|language| language == context.language)
+            (record.contexts.contains(&context.language)
                 && match context.language {
                     "top_level" => {
-                        matches!(record.kind.as_str(), "command" | "block" | "declaration")
+                        matches!(record.kind, "command" | "block" | "declaration")
                     }
                     "macro_expression" => record.kind == "macro_function",
                     _ => {
-                        matches!(record.kind.as_str(), "function" | "operator")
+                        matches!(record.kind, "function" | "operator")
                             && record
                                 .name
                                 .chars()
@@ -623,7 +617,7 @@ pub(crate) fn records(context: &Context) -> Vec<&'static Heading> {
                     }
                 })
                 || (record.kind == "body_keyword"
-                    && record.parent.as_ref() == context.parent.as_ref()
+                    && record.parent == context.parent.as_deref()
                     && context.parent.is_some()
                     && context.language != "top_level")
         })
@@ -634,12 +628,9 @@ pub(crate) fn completions(context: &Context) -> Vec<CompletionItem> {
     records(context)
         .into_iter()
         .map(|record| CompletionItem {
-            label: record.name.clone(),
+            label: record.name.to_owned(),
             kind: Some(
-                if matches!(
-                    record.kind.as_str(),
-                    "function" | "macro_function" | "operator"
-                ) {
+                if matches!(record.kind, "function" | "macro_function" | "operator") {
                     CompletionItemKind::FUNCTION
                 } else {
                     CompletionItemKind::KEYWORD

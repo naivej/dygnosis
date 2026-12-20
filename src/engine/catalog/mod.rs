@@ -9,13 +9,14 @@ use std::sync::OnceLock;
 use serde::Serialize;
 
 mod catalog_data;
+#[cfg(test)]
+mod family_help;
 mod manual;
 mod option_names;
 pub mod syntax;
 
 pub(crate) use catalog_data::{HET_SHOCKS_OVERWRITE, HETEROGENEITY_OPTION};
 use manual::command_map;
-pub(crate) use manual::family_help;
 pub use manual::{command_options, option_doc};
 
 /// One command option as serialized in the known-command `list_options` payload.

@@ -5009,7 +5009,7 @@ fn macro_directive_name_with_tokens(
 
 fn macro_directive_completions(range: Range, prefix: &str) -> Vec<CompletionItem> {
     crate::engine::catalog::syntax::editor_reference()
-        .headings
+        .headings()
         .iter()
         .filter(|row| {
             row.kind == "macro_directive"
@@ -5025,7 +5025,7 @@ fn macro_directive_completions(range: Range, prefix: &str) -> Vec<CompletionItem
                 label: name.into(),
                 kind: Some(CompletionItemKind::KEYWORD),
                 detail: Some("macro directive".into()),
-                documentation: Some(Documentation::String(record.summary.clone())),
+                documentation: Some(Documentation::String(record.summary.to_owned())),
                 sort_text: Some(format!("{order:02}")),
                 filter_text: Some(name.into()),
                 insert_text: Some(name.into()),

@@ -16,56 +16,108 @@ use super::manual::option_description;
 
 mod directory;
 mod heading;
-pub(crate) use heading::Heading;
+pub(crate) type Heading = heading::Heading<&'static str, &'static [&'static str]>;
 
 const SYNTAX_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syntax.deflate"));
 
-/// Keep first hover and ordinary completions independent of the detailed
-/// option, value and grammar tables. Names cover the entire catalog,
-/// including the entries whose details use the full lookup.
-#[derive(Deserialize)]
+/// Spelling lookups borrow the build's sorted names. Open the compressed
+/// documentation only when the editor actually needs headings.
 pub(crate) struct EditorReference {
-    names: Vec<String>,
-    top_level: Vec<String>,
-    pub headings: Vec<Heading>,
+    names: Vec<&'static str>,
+    top_level: Vec<&'static str>,
+    blocks: Vec<&'static str>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static HEADING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn editor_reference() -> &'static EditorReference {
     static REFERENCE: OnceLock<EditorReference> = OnceLock::new();
-    REFERENCE.get_or_init(|| {
-        let bytes = miniz_oxide::inflate::decompress_to_vec(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/headings.deflate"
-        )))
-        .expect("bundled syntax headings must decompress");
-        let mut index: EditorReference =
-            serde_json::from_slice(&bytes).expect("bundled syntax headings must deserialize");
-        for row in &mut index.headings {
-            if let Some(help) = super::family_help(&row.name) {
-                row.summary = help.to_owned();
-            }
-        }
-        index
+    fn words(text: &'static str) -> Vec<&'static str> {
+        text.split_terminator('\0').collect()
+    }
+    REFERENCE.get_or_init(|| EditorReference {
+        names: words(include_str!(concat!(env!("OUT_DIR"), "/names"))),
+        top_level: words(include_str!(concat!(env!("OUT_DIR"), "/top_level"))),
+        blocks: words(include_str!(concat!(env!("OUT_DIR"), "/blocks"))),
     })
+}
+
+fn spelling_order(lower: &str, typed: &str) -> std::cmp::Ordering {
+    lower
+        .bytes()
+        .cmp(typed.bytes().map(|b| b.to_ascii_lowercase()))
 }
 
 impl EditorReference {
     pub(crate) fn known(&self, name: &str) -> bool {
-        self.names.binary_search(&name.to_ascii_lowercase()).is_ok()
+        self.names
+            .binary_search_by(|s| spelling_order(s, name))
+            .is_ok()
     }
 
     pub(crate) fn top_level_prefix(&self, text: &str) -> bool {
-        let prefix = text.to_ascii_lowercase();
-        let at = self.top_level.partition_point(|name| name < &prefix);
+        let at = self
+            .top_level
+            .partition_point(|name| spelling_order(name, text).is_lt());
         self.top_level
             .get(at)
-            .is_some_and(|name| name.starts_with(&prefix))
+            .and_then(|name| name.get(..text.len()))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(text))
+    }
+
+    pub(crate) fn headings(&self) -> &'static [Heading] {
+        #[cfg(test)]
+        HEADING_READS.update(|n| n + 1);
+        // The build joins the fields in display order. Hold the text once
+        // and let each heading borrow consecutive slices of that same index.
+        static TEXT: OnceLock<Box<str>> = OnceLock::new();
+        static WORDS: OnceLock<Box<[&str]>> = OnceLock::new();
+        static HEADINGS: OnceLock<Box<[Heading]>> = OnceLock::new();
+        HEADINGS.get_or_init(|| {
+            let text = TEXT.get_or_init(|| {
+                let bytes = miniz_oxide::inflate::decompress_to_vec(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/headings.deflate"
+                )))
+                .expect("bundled syntax headings must decompress");
+                String::from_utf8(bytes)
+                    .expect("valid syntax headings")
+                    .into_boxed_str()
+            });
+            let mut fields: &[&str] = WORDS.get_or_init(|| text.split_terminator('\0').collect());
+            let mut headings = Vec::new();
+            while !fields.is_empty() {
+                let [name, kind, summary, rest @ ..] = fields else {
+                    panic!("incomplete bundled syntax heading");
+                };
+                fields = rest;
+                let mut list = || {
+                    let length = fields[0].parse().expect("valid heading list size");
+                    let (values, tail) = fields[1..].split_at(length);
+                    fields = tail;
+                    values
+                };
+                headings.push(Heading {
+                    name,
+                    kind,
+                    summary,
+                    parent: list().first().copied(),
+                    aliases: list(),
+                    contexts: list(),
+                    signatures: list(),
+                });
+            }
+            headings.into_boxed_slice()
+        })
     }
 
     pub(crate) fn directive(&self, word: &str) -> Option<&Heading> {
-        self.headings.iter().find(|row| {
+        self.headings().iter().find(|row| {
             row.kind == "macro_directive"
-                && heading::spellings(&row.name, &row.aliases, &row.kind)
+                && heading::spellings(row.name, row.aliases, row.kind)
                     .any(|name| word.eq_ignore_ascii_case(name))
         })
     }
@@ -665,17 +717,10 @@ pub(crate) fn written_slot(parent: Option<&str>, slot: &str) -> Option<&'static 
 
 /// Block spelling and aliases from the same records used by syntax lookup.
 pub fn is_block(name: &str) -> bool {
-    static BLOCKS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    let blocks = BLOCKS.get_or_init(|| {
-        editor_reference()
-            .headings
-            .iter()
-            .filter(|row| row.kind == "block")
-            .flat_map(|row| heading::spellings(&row.name, &row.aliases, &row.kind))
-            .map(str::to_ascii_lowercase)
-            .collect()
-    });
-    blocks.contains(&name.to_ascii_lowercase())
+    editor_reference()
+        .blocks
+        .binary_search_by(|s| spelling_order(s, name))
+        .is_ok()
 }
 
 /// Finite names in a context, optionally restricted to a role and owning head.
@@ -736,7 +781,7 @@ mod tests {
             if !matches!(
                 expected.kind.as_str(),
                 "option_value" | "syntax_value" | "nested_setting"
-            ) && let Some(help) = super::super::family_help(&expected.name)
+            ) && let Some(help) = super::super::family_help::lookup(&expected.name)
             {
                 expected.summary = help.to_owned();
             }
@@ -962,11 +1007,11 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                editor.directive(&name).map(|heading| &heading.name),
+                editor.directive(&name).map(|heading| heading.name),
                 roles
                     .iter()
                     .find(|r| r.kind == "macro_directive")
-                    .map(|r| &r.name),
+                    .map(|r| r.name.as_str()),
                 "{name}"
             );
             let result = query(&SyntaxQuery {
@@ -1006,14 +1051,14 @@ mod tests {
                     | "macro_directive"
             )
         });
-        for heading in &editor.headings {
+        for heading in editor.headings() {
             let row = expected
                 .next()
                 .unwrap_or_else(|| panic!("extra heading {}", heading.name));
             assert_eq!(heading.name, row.name);
             assert_eq!(heading.aliases, row.aliases, "{}", row.id);
             assert_eq!(heading.kind, row.kind, "{}", row.id);
-            assert_eq!(heading.parent, row.parent, "{}", row.id);
+            assert_eq!(heading.parent, row.parent.as_deref(), "{}", row.id);
             assert_eq!(heading.contexts, row.contexts, "{}", row.id);
             assert_eq!(heading.signatures, row.signatures, "{}", row.id);
             assert_eq!(heading.summary, row.summary, "{}", row.id);
@@ -1022,7 +1067,12 @@ mod tests {
         let names: BTreeSet<_> = in_context("top_level", None, None)
             .map(|row| row.name.to_ascii_lowercase())
             .collect();
-        assert!(names.iter().eq(editor.top_level.iter()));
+        assert!(
+            names
+                .iter()
+                .map(String::as_str)
+                .eq(editor.top_level.iter().copied())
+        );
         for name in &names {
             for (end, _) in name.char_indices().chain([(name.len(), ' ')]) {
                 let prefix = &name[..end];
@@ -1362,6 +1412,27 @@ mod tests {
                 .iter()
                 .any(|(name, _)| *name == "Nsam")
         );
+    }
+
+    #[test]
+    fn lexical_requests_do_not_read_editor_documentation() {
+        // A symbol miss and the block checks on the way to a command
+        // used to decode every signature and completion summary.
+        HEADING_READS.set(0);
+        let editor = editor_reference();
+        for (word, known, block) in [
+            ("MoDeL", true, true),
+            ("PRIORS", true, true),
+            ("stoch_simul", true, false),
+            ("local_name_not_in_the_catalog", false, false),
+        ] {
+            assert_eq!(is_block(word), block);
+            assert_eq!(editor.known(word), known);
+        }
+        assert!(editor.top_level_prefix("StOcH_"));
+        assert_eq!(HEADING_READS.get(), 0);
+        assert!(editor_reference().directive("define").is_some());
+        assert_ne!(HEADING_READS.get(), 0);
     }
 
     #[test]

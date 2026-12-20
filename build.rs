@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf};
 mod catalog_data;
 #[path = "src/engine/catalog/syntax/directory.rs"]
 mod directory;
+#[path = "src/engine/catalog/family_help.rs"]
+mod family_help;
 #[path = "src/engine/catalog/syntax/heading.rs"]
 mod heading;
 #[path = "src/engine/catalog/manual.rs"]
@@ -14,14 +16,19 @@ mod manual;
 #[path = "src/engine/catalog/option_names.rs"]
 mod option_names;
 
-fn editor_reference(mut rows: Vec<heading::Heading>) -> Vec<u8> {
+fn editor_reference(output: &std::path::Path, mut rows: Vec<heading::Heading>) -> Vec<u8> {
     use std::collections::BTreeSet;
     let mut names = BTreeSet::new();
     let mut top_level = BTreeSet::new();
+    let mut blocks = BTreeSet::new();
     for row in &rows {
-        names.extend(
-            heading::spellings(&row.name, &row.aliases, &row.kind).map(str::to_ascii_lowercase),
-        );
+        for word in heading::spellings(&row.name, &row.aliases, &row.kind) {
+            let name = word.to_ascii_lowercase();
+            if row.kind == "block" {
+                blocks.insert(name.clone());
+            }
+            names.insert(name);
+        }
         if row
             .contexts
             .iter()
@@ -43,7 +50,46 @@ fn editor_reference(mut rows: Vec<heading::Heading>) -> Vec<u8> {
                 | "macro_directive"
         )
     });
-    serde_json::to_vec(&(names, top_level, rows)).expect("write editor reference")
+    // Name tests and lexical block tracking never require signature text.
+    for (file, words) in [
+        ("names", names),
+        ("top_level", top_level),
+        ("blocks", blocks),
+    ] {
+        let mut text = String::new();
+        for word in words {
+            assert!(!word.contains('\0'), "unexpected NUL in syntax spelling");
+            text.push_str(&word);
+            text.push('\0');
+        }
+        fs::write(output.join(file), text).expect("write editor spellings");
+    }
+    // Each row begins with three scalar fields. Each following list
+    // stores its length and its fields, including an optional parent.
+    // The reader can borrow both the fields and consecutive lists.
+    let mut text = String::new();
+    let mut push = |word: &str| {
+        assert!(!word.contains('\0'), "unexpected NUL in editor heading");
+        text.push_str(word);
+        text.push('\0');
+    };
+    for row in &rows {
+        push(&row.name);
+        push(&row.kind);
+        push(family_help::lookup(&row.name).unwrap_or(&row.summary));
+        for list in [
+            row.parent.as_slice(),
+            row.aliases.as_slice(),
+            &row.contexts,
+            &row.signatures,
+        ] {
+            push(&list.len().to_string());
+            for word in list {
+                push(word);
+            }
+        }
+    }
+    text.into_bytes()
 }
 
 /// Repeated names and descriptions share one string. The dictionary is
@@ -72,8 +118,8 @@ fn summary(header: &heading::Heading) -> &str {
             .parent
             .as_deref()
             .and_then(|head| manual::option_description(head, &header.name))
-            .or_else(|| manual::family_help(&header.name)),
-        _ => manual::family_help(&header.name),
+            .or_else(|| family_help::lookup(&header.name)),
+        _ => family_help::lookup(&header.name),
     };
     manual.unwrap_or(&header.summary)
 }
@@ -96,7 +142,8 @@ fn write_reference(output: &std::path::Path, bytes: &[u8]) {
     let mut list = |s: &[String]| intern(&mut lists, &mut index.lists, s);
     for group in rows.chunks_mut(directory::BLOCK) {
         for row in &mut *group {
-            let header = heading::Heading::deserialize(&*row).expect("read pinned syntax heading");
+            let header: heading::Heading =
+                heading::Heading::deserialize(&*row).expect("read pinned syntax heading");
             // Search and option lists need summaries before any detailed
             // record is requested. Store each summary in the directory.
             row["summary"] = serde_json::Value::String(String::new());
@@ -120,7 +167,7 @@ fn write_reference(output: &std::path::Path, bytes: &[u8]) {
     fs::write(output.join("syntax.deflate"), data).expect("write syntax records");
     let index = serde_json::to_vec(&index).expect("encode syntax directory");
     for (name, bytes) in [
-        ("headings", editor_reference(headings)),
+        ("headings", editor_reference(output, headings)),
         ("directory", index),
     ] {
         fs::write(
@@ -140,6 +187,7 @@ fn main() {
         "src/engine/catalog/syntax/directory.rs",
         "src/engine/catalog/mod.rs",
         "src/engine/catalog/manual.rs",
+        "src/engine/catalog/family_help.rs",
         "src/engine/catalog/catalog_data.rs",
         "src/engine/catalog/option_names.rs",
         "src/mcp/canonical.rs",
