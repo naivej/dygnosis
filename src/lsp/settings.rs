@@ -234,6 +234,11 @@ impl SettingsStore {
     }
 
     pub fn resolve(&self, uri: &Url) -> ResourceSettings {
+        if (self.folders.is_empty() || self.folder_settings.is_empty())
+            && self.loose.search_paths.is_empty()
+        {
+            return self.loose.clone();
+        }
         let document = uri.to_file_path().ok().map(|p| PathBuf::from(path_key(&p)));
         let folder = document.as_ref().and_then(|document| {
             self.folders
@@ -445,6 +450,62 @@ fn read_paths(raw: &Value, explanations: &mut Vec<String>) -> Vec<PathBuf> {
 mod formatting_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn settings_follow_the_innermost_current_folder_across_snapshot_changes() {
+        // An empty loose settings shortcut must not mask folder overrides,
+        // keep a removed scope or resolve a relative path against the file.
+        for name in ["nested", "with # and %", "目录 λ"] {
+            let parent = std::env::temp_dir().join("dygnosis settings paths");
+            let child = parent.join(name);
+            let document = child.join("models").join("model.mod");
+            let uri = Url::from_file_path(&document).unwrap();
+            let folder = |path: &Path| WorkspaceFolder {
+                uri: Url::from_directory_path(path).unwrap(),
+                name: "folder".into(),
+            };
+            let mut store = SettingsStore::default();
+            for include_paths in [false, true, false] {
+                let paths = if include_paths {
+                    vec!["shared", "shared"]
+                } else {
+                    vec![]
+                };
+                let warnings = store.apply(&json!({"configuration":{
+                    "schemaVersion":1, "loose":{"searchPaths":paths},
+                    "folders":[
+                        {"uri":folder(&child).uri, "settings":{"format":{"splitStatements":true},"searchPaths":paths}},
+                        {"uri":folder(&parent).uri, "settings":{"format":{"alignAssignments":true},"searchPaths":paths}}
+                    ]
+                }}));
+                assert!(warnings.is_empty(), "{warnings:?}");
+                for (folders, base, split, align) in [
+                    (
+                        vec![folder(&child), folder(&parent)],
+                        child.as_path(),
+                        true,
+                        false,
+                    ),
+                    (vec![folder(&parent)], parent.as_path(), false, true),
+                    (vec![], document.parent().unwrap(), false, false),
+                    (
+                        vec![folder(&parent), folder(&child)],
+                        child.as_path(),
+                        true,
+                        false,
+                    ),
+                ] {
+                    store.set_folders(folders);
+                    let settings = store.resolve(&uri);
+                    assert_eq!(settings.presentation.split_statements, split);
+                    assert_eq!(settings.presentation.align_assignments, align);
+                    let expected =
+                        include_paths.then(|| PathBuf::from(path_key(&base.join("shared"))));
+                    assert_eq!(settings.search_paths.as_slice(), expected.as_slice());
+                }
+            }
+        }
+    }
 
     #[test]
     fn formatting_preferences_resolve_and_invalid_values_default_off() {

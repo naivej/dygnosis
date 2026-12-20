@@ -240,29 +240,59 @@ unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
     #[test]
     fn native_unwind_alignment_survives_low_alignment_realloc() {
-        // Guards the native unwind ABI for ordinary Rust exception layouts,
-        // including the payload offset after zeroed allocation and realloc.
-        let layout = Layout::from_size_align(56, 8).unwrap();
-        let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!pointer.is_null());
-        assert_eq!(pointer as usize % 16, 0);
-        assert!(
-            unsafe { std::slice::from_raw_parts(pointer, layout.size()) }
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-        let pointer = unsafe { std::alloc::realloc(pointer, layout, 120) };
-        assert!(!pointer.is_null());
-        assert_eq!(pointer as usize % 16, 0);
-        assert!(
-            unsafe { std::slice::from_raw_parts(pointer, layout.size()) }
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-        unsafe { std::alloc::dealloc(pointer, Layout::from_size_align(120, 8).unwrap()) };
+        // A prepended header once misaligned Darwin's Intel unwind payload.
+        // Resizing across padding boundaries must also preserve the payload
+        // and charge just the originating owner, including after a shrink.
+        let native = if cfg!(all(target_vendor = "apple", target_arch = "x86_64")) {
+            16
+        } else {
+            1
+        };
+        for align in [1, 2, 4, 8, 16, 32, 64, 256, 4096] {
+            for size in [1, 7, 15, 16, 17, 56, 120, 255, 4097] {
+                let owner = Owner::new();
+                let other = Owner::new();
+                let base = owner.bytes();
+                let other_base = other.bytes();
+                let mut layout = Layout::from_size_align(size, align).unwrap();
+                let mut pointer = {
+                    let _scope = Scope::enter(Arc::clone(&owner));
+                    // SAFETY: the layout has nonzero size and valid alignment.
+                    unsafe { TrackingAllocator.alloc_zeroed(layout) }
+                };
+                assert!(!pointer.is_null());
+                assert_eq!(pointer as usize % align.max(native), 0);
+                // SAFETY: the allocation is live, uniquely held and zeroed.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(pointer, size) };
+                assert!(bytes.iter().all(|&byte| byte == 0));
+                bytes.fill(0xa5);
+                for next in [size * 2 + 8, size, size.div_ceil(2)] {
+                    let resized = {
+                        let _scope = Scope::enter(Arc::clone(&other));
+                        // SAFETY: layout tracks the current allocation. Each
+                        // new size is positive and fits with this alignment.
+                        unsafe { TrackingAllocator.realloc(pointer, layout, next) }
+                    };
+                    assert!(!resized.is_null());
+                    pointer = resized;
+                    layout = Layout::from_size_align(next, align).unwrap();
+                    assert_eq!(pointer as usize % align.max(native), 0);
+                    // SAFETY: only the preserved, initialized prefix is read.
+                    let prefix = unsafe { std::slice::from_raw_parts(pointer, size.min(next)) };
+                    assert!(prefix.iter().all(|&byte| byte == 0xa5));
+                    assert_eq!(
+                        owner.bytes(),
+                        base + tracked_layout(layout).unwrap().0.size()
+                    );
+                    assert_eq!(other.bytes(), other_base);
+                }
+                // SAFETY: use the layout of the final successful realloc.
+                unsafe { TrackingAllocator.dealloc(pointer, layout) };
+                assert_eq!(owner.bytes(), base);
+            }
+        }
     }
 
     #[test]

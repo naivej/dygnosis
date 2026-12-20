@@ -117,39 +117,41 @@ async fn delayed_refresh_replies_do_not_freeze_incoming_edits_and_requests() {
         ("semanticTokens", "workspace/semanticTokens/refresh"),
         ("inlayHint", "workspace/inlayHint/refresh"),
     ] {
-        let (mut wire, task, _) = transport_with_capabilities(json!({
-            "workspace": {capability: {"refreshSupport": true}}
-        }))
-        .await;
-        let uri = "untitled:refresh-stall.mod";
-        wire.send(&[open(uri, 1, "before"), symbols(2, uri)]).await;
-        assert!(has_symbol(&wire.response(2).await["result"], "before"));
+        for (refreshes, requests) in [(1, 8), (4, 128), (9, 193)] {
+            let (mut wire, task, _) = transport_with_capabilities(json!({
+                "workspace": {capability: {"refreshSupport": true}}
+            }))
+            .await;
+            let uri = "untitled:refresh-stall.mod";
+            wire.send(&[open(uri, 1, "before"), symbols(2, uri)]).await;
+            assert!(has_symbol(&wire.response(2).await["result"], "before"));
 
-        let mut burst = Vec::new();
-        for index in 0..4 {
-            burst.push(json!({"jsonrpc":"2.0", "method":"workspace/didChangeConfiguration", "params":{"settings":{"macroWorkLimit":2_000_001 + index}}}));
-        }
-        // Exceed the transport's bounded input queue while replies are delayed.
-        for id in 3..131 {
-            burst.push(symbols(id, uri));
-        }
-        burst.push(json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+            let mut burst = Vec::new();
+            for index in 0..refreshes {
+                burst.push(json!({"jsonrpc":"2.0", "method":"workspace/didChangeConfiguration", "params":{"settings":{"macroWorkLimit":2_000_001 + index}}}));
+            }
+            // Exercise both sides of the transport's bounded input queue.
+            let final_id = 3 + requests;
+            for id in 3..final_id {
+                burst.push(symbols(id, uri));
+            }
+            burst.push(json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
             "textDocument":{"uri":uri,"version":2}, "contentChanges":[{"text":"var after; model; after=0; end;"}]
         }}));
-        burst.push(symbols(131, uri));
-        wire.send(&burst).await;
-        let result = timeout(Duration::from_secs(2), wire.response(131)).await;
-        task.abort();
-        let result = result.expect("delayed refresh replies froze incoming model work");
-        assert!(has_symbol(&result["result"], "after"), "{result}");
-        assert!(
-            wire.received
-                .iter()
-                .any(|message| message["method"] == method)
-        );
+            burst.push(symbols(final_id, uri));
+            wire.send(&burst).await;
+            let result = timeout(Duration::from_secs(2), wire.response(final_id)).await;
+            task.abort();
+            let result = result.expect("delayed refresh replies froze incoming model work");
+            assert!(has_symbol(&result["result"], "after"), "{result}");
+            assert!(
+                wire.received
+                    .iter()
+                    .any(|message| message["method"] == method)
+            );
+        }
     }
 }
-
 #[tokio::test]
 async fn refresh_bursts_keep_one_follow_up_and_shutdown_does_not_wait_for_a_reply() {
     // Guards lost refreshes after an in-flight edit, unbounded refresh tasks,
@@ -675,16 +677,22 @@ async fn cancelled_and_malformed_mutations_do_not_skip_prior_input_or_wedge_foll
 
 #[tokio::test]
 async fn ordered_repeated_opens_and_changes_feed_current_hover_pull_and_versions() {
-    let (mut wire, task, _) = transport().await;
-    let uri = "untitled:versions.mod";
-    wire.send(&[
-        open(uri, 1, "first"),
+    // A dependent read must observe the last committed edit even when a
+    // reopened document replaces a burst of earlier changes.
+    for prior_changes in [1, 4, 17] {
+        let (mut wire, task, _) = transport().await;
+        let uri = "untitled:versions.mod";
+        let mut burst = vec![open(uri, 1, "first")];
+        let final_version = prior_changes + 3;
+        for version in 2..final_version - 1 {
+            burst.push(json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+            "textDocument":{"uri":uri,"version":version}, "contentChanges":[{"text":format!("var second; model; second={version}; end;")}]
+        }}));
+        }
+        burst.extend([
+        open(uri, final_version-1, "third"),
         json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
-            "textDocument":{"uri":uri,"version":2}, "contentChanges":[{"text":"var second; model; second=0; end;"}]
-        }}),
-        open(uri, 3, "third"),
-        json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
-            "textDocument":{"uri":uri,"version":4}, "contentChanges":[{"text":"var current (long_name='Current'); model; current=missing_current; end;"}]
+            "textDocument":{"uri":uri,"version":final_version}, "contentChanges":[{"text":"var current (long_name='Current'); model; current=missing_current; end;"}]
         }}),
         symbols(2, uri),
         json!({"jsonrpc":"2.0", "id":3, "method":"textDocument/hover", "params":{
@@ -692,70 +700,72 @@ async fn ordered_repeated_opens_and_changes_feed_current_hover_pull_and_versions
         }}),
         json!({"jsonrpc":"2.0", "id":4, "method":"textDocument/diagnostic", "params":{"textDocument":{"uri":uri}}}),
         json!({"jsonrpc":"2.0", "id":5, "method":"workspace/diagnostic", "params":{"previousResultIds":[]}}),
-    ]).await;
-    let result = timeout(Duration::from_secs(2), wire.response(2))
-        .await
-        .unwrap();
-    assert!(has_symbol(&result["result"], "current"), "{result}");
-    for name in ["first", "second", "third"] {
-        assert!(!has_symbol(&result["result"], name), "{result}");
-    }
-    let hover = timeout(Duration::from_secs(2), wire.response(3))
-        .await
-        .unwrap();
-    assert!(
-        hover["result"]["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("Long name: **Current**"),
-        "{hover}"
-    );
-    let pull = timeout(Duration::from_secs(2), wire.response(4))
-        .await
-        .unwrap();
-    assert!(
-        pull["result"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| {
-                item["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("missing_current"))
-            }),
-        "{pull}"
-    );
-    let workspace = timeout(Duration::from_secs(2), wire.response(5))
-        .await
-        .unwrap();
-    assert!(
-        workspace["result"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| {
-                item["uri"] == uri
-                    && item["version"] == 4
-                    && item["items"] == pull["result"]["items"]
-            }),
-        "{workspace}"
-    );
-    // The pull response may arrive first. Wait for the final versioned push too.
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if wire.received.iter().any(|message| {
-                message["method"] == "textDocument/publishDiagnostics"
-                    && message["params"]["uri"] == uri
-                    && message["params"]["version"] == 4
-                    && message["params"]["diagnostics"] == pull["result"]["items"]
-            }) {
-                break;
-            }
-            let message = wire.next().await;
-            wire.received.push(message);
+    ]);
+        wire.send(&burst).await;
+        let result = timeout(Duration::from_secs(2), wire.response(2))
+            .await
+            .unwrap();
+        assert!(has_symbol(&result["result"], "current"), "{result}");
+        for name in ["first", "second", "third"] {
+            assert!(!has_symbol(&result["result"], name), "{result}");
         }
-    })
-    .await
-    .unwrap();
-    task.abort();
+        let hover = timeout(Duration::from_secs(2), wire.response(3))
+            .await
+            .unwrap();
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Long name: **Current**"),
+            "{hover}"
+        );
+        let pull = timeout(Duration::from_secs(2), wire.response(4))
+            .await
+            .unwrap();
+        assert!(
+            pull["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("missing_current"))
+                }),
+            "{pull}"
+        );
+        let workspace = timeout(Duration::from_secs(2), wire.response(5))
+            .await
+            .unwrap();
+        assert!(
+            workspace["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["uri"] == uri
+                        && item["version"] == final_version
+                        && item["items"] == pull["result"]["items"]
+                }),
+            "{workspace}"
+        );
+        // The pull response may arrive first. Wait for the final versioned push too.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if wire.received.iter().any(|message| {
+                    message["method"] == "textDocument/publishDiagnostics"
+                        && message["params"]["uri"] == uri
+                        && message["params"]["version"] == final_version
+                        && message["params"]["diagnostics"] == pull["result"]["items"]
+                }) {
+                    break;
+                }
+                let message = wire.next().await;
+                wire.received.push(message);
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
 }
