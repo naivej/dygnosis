@@ -1,6 +1,7 @@
 //! MCP request contracts and adapters over one explicitly acquired source snapshot.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::engine::language::span::LineIndex;
 use rmcp::model::CallToolResult;
@@ -8,8 +9,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::result::{Detail, Pages, ResultOptions, ToolResult};
-use super::source::{RequestControl, SourceArgs, SourceSnapshot};
+use super::result::{Detail, PageRows, Pages, ResultOptions, ToolResult};
+use super::source::{RequestControl, SourceArgs, SourceInput, SourceSnapshot};
 
 #[cfg(test)]
 thread_local! {
@@ -337,33 +338,28 @@ fn invalid(message: impl Into<String>) -> rmcp::ErrorData {
     rmcp::ErrorData::invalid_params(message.into(), None)
 }
 
-pub(crate) fn byte_position(text: &str, line: u32, column: u32) -> Result<u32, rmcp::ErrorData> {
+pub(super) fn byte_position(
+    index: &LineIndex,
+    text: &str,
+    line: u32,
+    column: u32,
+) -> Result<u32, rmcp::ErrorData> {
     if line == 0 || column == 0 {
         return Err(invalid("Source lines and columns must start at one"));
     }
-    let mut start = 0usize;
-    let mut lines = text.split('\n');
-    for _ in 1..line {
-        start += lines
-            .next()
-            .ok_or_else(|| invalid("Source line is outside the file"))?
-            .len()
-            + 1;
+    let pos = crate::engine::language::span::Position {
+        line: line - 1,
+        character: column - 1,
+    };
+    if !index.has_line(pos.line) {
+        return Err(invalid("Source line is outside the file"));
     }
-    let text_line = lines
-        .next()
-        .ok_or_else(|| invalid("Source line is outside the file"))?
-        .trim_end_matches('\r');
-    let count = text_line.chars().count();
-    let offset = column as usize - 1;
-    if offset > count {
+    let byte = index.offset(text, pos);
+    // Editor positions may clamp to EOL. MCP targets require an exact column.
+    if index.position(text, byte) != pos {
         return Err(invalid("Source column is outside the line"));
     }
-    let bytes = text_line
-        .char_indices()
-        .nth(offset)
-        .map_or(text_line.len(), |(at, _)| at);
-    Ok((start + bytes) as u32)
+    Ok(byte)
 }
 
 // The request worker below uses the same source snapshot for its model query,
@@ -374,23 +370,25 @@ pub(crate) fn dispatch(
     arguments: Value,
     control: RequestControl,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    dispatch_query(tool, arguments, control, false)
+    dispatch_query(tool, arguments, control, None)
 }
 
 pub(super) fn dispatch_agent(
     tool: &str,
     arguments: Value,
     control: RequestControl,
+    input: SourceInput,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    dispatch_query(tool, arguments, control, true)
+    dispatch_query(tool, arguments, control, Some(input))
 }
 
 fn dispatch_query(
     tool: &str,
     arguments: Value,
     mut control: RequestControl,
-    agent_output: bool,
+    agent_input: Option<SourceInput>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
+    let agent_output = agent_input.is_some();
     let mut decoded_arguments = arguments.clone();
     let diagnostic_ids = if agent_output {
         decoded_arguments
@@ -422,7 +420,10 @@ fn dispatch_query(
     ) {
         return catalog(tool, &arguments, &params);
     }
-    let input = params.source_args.input().map_err(|e| invalid(e.message))?;
+    let input = match agent_input {
+        Some(input) => input,
+        None => params.source_args.input().map_err(|e| invalid(e.message))?,
+    };
     let inspection = super::source_views::inspection(tool, &params)?;
     let acquired = if params.analysis.is_none() && inspection.is_none() {
         super::source::resolve_source(input, params.expected_revision.as_deref(), &control)
@@ -450,10 +451,16 @@ fn dispatch_query(
     control
         .check()
         .map_err(|e| rmcp::ErrorData::internal_error(e.message, None))?;
-    let mut projected_pages = None;
+    let mut projected_pages =
+        if params.agent_output && params.view == Some(super::canonical::View::Source) {
+            // The final paging step preserves the existing invalid cursor outcome.
+            prepare_pages(tool, &arguments, &params, &snapshot.revision).ok()
+        } else {
+            None
+        };
     let mut result = match tool {
         "dynare_symbol_info" if params.view == Some(super::canonical::View::Source) => {
-            super::source_views::symbols(&snapshot, &params)?
+            super::source_views::symbols(&snapshot, &params, projected_pages.as_mut())?
         }
         "dynare_find_references" | "dynare_symbol_info" | "dynare_rename" => symbols(
             tool,
@@ -463,23 +470,12 @@ fn dispatch_query(
             &mut projected_pages,
         )?,
         "dynare_diagnose" => {
-            let diagnostics =
-                crate::engine::diagnostics::check_in_workspace_with_origins_controlled(
-                    &mut snapshot.workspace,
-                    &snapshot.root,
-                    &control.cancelled,
-                )
+            let diagnostics = snapshot
+                .diagnostics(&control.cancelled)
                 .map_err(|_| rmcp::ErrorData::internal_error("The request was cancelled", None))?;
-            let map: HashMap<_, _> = snapshot
-                .sources
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let mut rows = serde_json::to_value(super::diagnostics_to_json_with_origins(
-                &snapshot.raw,
-                &diagnostics,
-                &map,
-            ))
+            let mut rows = serde_json::to_value(
+                super::DiagnosticView::for_snapshot(&snapshot, &diagnostics).all(),
+            )
             .expect("diagnostics JSON");
             if let Some(rows) = rows.as_array_mut() {
                 rows.retain(|row| {
@@ -507,7 +503,7 @@ fn dispatch_query(
         }
         "dynare_model_info" => ToolResult::new(model_info(&mut snapshot, &params)?),
         "dynare_equations" if params.view == Some(super::canonical::View::Source) => {
-            super::source_views::equations(&snapshot, &params)?
+            super::source_views::equations(&snapshot, &params, projected_pages.as_mut())?
         }
         "dynare_equations" => {
             equation_query(&mut snapshot, &params, &arguments, &mut projected_pages)?
@@ -578,7 +574,7 @@ fn dispatch_query(
         tool,
         &arguments,
         &params,
-        &snapshot.revision,
+        Some(&snapshot),
         &mut result,
         projected_pages,
     )?;
@@ -615,21 +611,9 @@ fn dispatch_query(
 
 fn unit(snapshot: &SourceSnapshot) -> super::McpUnit<'_> {
     super::McpUnit {
-        model: std::borrow::Cow::Borrowed(&snapshot.model),
-        report: std::borrow::Cow::Borrowed(&snapshot.report),
-        raw: snapshot.raw.clone(),
-        files: snapshot.root_file.as_ref().map(|_| {
-            snapshot
-                .sources
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        }),
-        sources: snapshot
-            .sources
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        model: Arc::clone(&snapshot.model),
+        report: Arc::clone(&snapshot.report),
+        sources: super::UnitSources::Checked(snapshot),
         root_file: snapshot.root_file.clone(),
         revision: snapshot.revision.clone(),
         complete: snapshot.coverage["complete"] == true,
@@ -648,10 +632,17 @@ pub(crate) fn location(
     Some(json!({"file":snapshot.written_file(Some(file)),"range":snapshot.range(file,span)?}))
 }
 
+#[cfg(test)]
+thread_local! {
+    static MODEL_ROW_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn source_json(
     snapshot: &SourceSnapshot,
     source: &crate::engine::workspace::model_map::SourceOccurrence,
 ) -> Value {
+    #[cfg(test)]
+    MODEL_ROW_PROJECTIONS.update(|n| n + 1);
     let segments: Vec<_> = source
         .segments
         .iter()
@@ -666,6 +657,106 @@ fn source_json(
     json!({"location":if segments.len()==1 {segments.first().cloned()} else {None},"segments":segments,
         "origin_frames":source.origin_frames.iter().map(|frame|json!({"kind":frame.kind,"variable":frame.variable,"value":frame.value,
             "segments":frame.segments.iter().filter_map(|segment|location(snapshot,segment.file.as_deref().unwrap_or(&snapshot.root),segment.span)).collect::<Vec<_>>() })).collect::<Vec<_>>()})
+}
+
+// These collections are built when the page walk reaches their position
+// among the other sections. Direct library callers request the whole view.
+const MODEL_INFO_COLLECTIONS: &[&str] = &[
+    "assignments",
+    "blocks",
+    "declarations",
+    "source_structure",
+    "statements",
+];
+
+fn model_info_collection(
+    snapshot: &SourceSnapshot,
+    section: &str,
+    pages: Option<&mut Pages>,
+    complete: bool,
+) -> Value {
+    let model = &snapshot.model;
+    let report = &snapshot.report;
+    match section {
+        "source_structure" => return super::source_views::structure_json(snapshot, pages),
+        "declarations" => {
+            let declarations = model
+                .written_declarations
+                .iter()
+                .zip(0..report.declaration_count());
+            let n = declarations.len();
+            let range = pages.map_or(0..n, |p| p.projection_range(section, n, complete));
+            return Value::Array(
+                declarations
+                    .skip(range.start)
+                    .take(range.len())
+                    .filter_map(|(written, index)| {
+                        let source = report.declaration(index)?;
+                        let declaration = &written.declaration;
+                        let mut row = source_json(snapshot, &source);
+                        row["name"] = json!(model.name(declaration.name));
+                        row["written_kind"] = json!(written.written_kind);
+                        row["final_kind"] = if snapshot.coverage["complete"] == true {
+                            json!(model.final_symbol_kind(declaration.name))
+                        } else {
+                            Value::Null
+                        };
+                        row["long_name"] = json!(declaration.long_name);
+                        row["tex_name"] = json!(declaration.tex_name);
+                        row["dimension"] =
+                            json!(declaration.heterogeneity.map(|(name, _)| model.name(name)));
+                        Some(row)
+                    })
+                    .collect(),
+            );
+        }
+        _ => {}
+    }
+    let mut rows = PageRows::new(pages, section);
+    match section {
+        "assignments" => {
+            let values = snapshot.assignment_values(model);
+            for proven in values.iter() {
+                if crate::engine::control::cancelled() {
+                    break;
+                }
+                let Some(index) = model.statements[proven.statement_id].assignment else {
+                    continue;
+                };
+                rows.push(|| {
+                    use crate::engine::language::model::AssignmentIndex;
+                    let assignment = match index {
+                        AssignmentIndex::Parameter(index) => &model.param_assignments[index],
+                        AssignmentIndex::Helper(index) => &model.helper_assignments[index],
+                    };
+                    let source = report.statement(proven.statement_id);
+                    json!({"name":model.name(assignment.name),"expression":assignment.expression,"value":proven.value,
+                        "statement_id":proven.statement_id,"provenance":"value at this assignment's execution position",
+                        "source":source.as_deref().map(|source|source_json(snapshot,source))})
+                });
+            }
+        }
+        "statements" | "blocks" => {
+            for (index, statement) in model
+                .statements
+                .iter()
+                .take(report.statement_count())
+                .enumerate()
+            {
+                if crate::engine::control::cancelled() {
+                    break;
+                }
+                if section == "statements"
+                    || statement.kind == crate::engine::language::model::StatementKind::Block
+                {
+                    rows.push(|| json!({"id":statement.id,"kind":statement.kind.as_str(),"name":statement.name,
+                        "complete":statement.complete,"native":statement.native,"dimension":statement.dimension,"source":report.statement(index).as_deref().map(|s|source_json(snapshot,s))}));
+                }
+            }
+        }
+        _ => unreachable!("selected a model information collection"),
+    }
+    Value::Array(rows.finish(complete).1)
 }
 
 fn model_info(snapshot: &mut SourceSnapshot, params: &Params) -> Result<Value, rmcp::ErrorData> {
@@ -695,8 +786,15 @@ fn model_info(snapshot: &mut SourceSnapshot, params: &Params) -> Result<Value, r
     if want("analysis") {
         data["analysis"] = snapshot.inputs["analysis"].clone();
     }
-    if want("source_structure") {
-        data["source_structure"] = super::source_views::structure_json(snapshot);
+    for &section in MODEL_INFO_COLLECTIONS {
+        if want(section) {
+            data[section] = if params.agent_output {
+                // Reserve this key in the ordered object for project_and_page.
+                Value::Null
+            } else {
+                model_info_collection(snapshot, section, None, true)
+            };
+        }
     }
     if params.agent_output && want("structure") && snapshot.coverage["complete"] == true {
         data["structure"] = super::model_info_with_unit(&unit(snapshot));
@@ -706,65 +804,16 @@ fn model_info(snapshot: &mut SourceSnapshot, params: &Params) -> Result<Value, r
             "model_kind":if snapshot.model.heterogeneity_dimensions.is_empty(){"aggregate"}else{"heterogeneous"},
             "declaration_count":snapshot.model.written_declarations.len(),
             "statement_count":snapshot.model.statements.len(),
-            "equation_count":if snapshot.coverage["complete"]==true{Some(snapshot.report.model_map.equations.iter().filter(|equation|equation.active && !equation.local && !equation.static_only).count())}else{None},
+            "equation_count":if snapshot.coverage["complete"]==true{Some(snapshot.report.equations().iter().filter(|equation|equation.active && !equation.local && !equation.static_only).count())}else{None},
             "dimension_count":snapshot.model.heterogeneity_dimensions.len(),
             "assignment_count":snapshot.model.param_assignments.len()+snapshot.model.helper_assignments.len()});
     }
     if params.agent_output && want("model_locals") && snapshot.coverage["complete"] == true {
-        data["model_locals"] = super::model_info_with_unit(&unit(snapshot))["model_locals"].clone();
-    }
-    if want("declarations") {
-        data["declarations"] = json!(
-            snapshot
-                .model
-                .written_declarations
-                .iter()
-                .zip(&snapshot.report.model_map.declarations)
-                .map(|(written, source)| {
-                    let declaration = &written.declaration;
-                    let mut row = source_json(snapshot, source);
-                    row["name"] = json!(snapshot.model.name(declaration.name));
-                    row["written_kind"] = json!(written.written_kind);
-                    row["final_kind"] = if snapshot.coverage["complete"] == true {
-                        json!(snapshot.model.final_symbol_kind(declaration.name))
-                    } else {
-                        Value::Null
-                    };
-                    row["long_name"] = json!(declaration.long_name);
-                    row["tex_name"] = json!(declaration.tex_name);
-                    row["dimension"] = json!(
-                        declaration
-                            .heterogeneity
-                            .map(|(name, _)| snapshot.model.name(name))
-                    );
-                    row
-                })
-                .collect::<Vec<_>>()
-        );
-    }
-    if want("assignments") {
-        let values = crate::engine::analysis::assignment_values::assignment_values(&snapshot.model);
-        data["assignments"] = json!(values.iter().filter_map(|proven| {
-            let statement = &snapshot.model.statements[proven.statement_id];
-            let assignment = match statement.assignment? {
-                crate::engine::language::model::AssignmentIndex::Parameter(index) => &snapshot.model.param_assignments[index],
-                crate::engine::language::model::AssignmentIndex::Helper(index) => &snapshot.model.helper_assignments[index],
-            };
-            let source = snapshot.report.model_map.statements.get(proven.statement_id);
-            Some(json!({"name":snapshot.model.name(assignment.name),"expression":assignment.expression,"value":proven.value,
-                "statement_id":proven.statement_id,"provenance":"value at this assignment's execution position",
-                "source":source.map(|source|source_json(snapshot,source))}))
-        }).collect::<Vec<_>>());
-    }
-    if want("statements") || want("blocks") {
-        for section in ["statements", "blocks"] {
-            if want(section) {
-                data[section] = json!(snapshot.model.statements.iter().zip(&snapshot.report.model_map.statements)
-                .filter(|(statement,_)|section=="statements"||statement.kind==crate::engine::language::model::StatementKind::Block)
-                .map(|(statement,source)|json!({"id":statement.id,"kind":statement.kind.as_str(),"name":statement.name,
-                    "complete":statement.complete,"native":statement.native,"dimension":statement.dimension,"source":source_json(snapshot,source)})).collect::<Vec<_>>());
-            }
-        }
+        data["model_locals"] = if want("structure") {
+            data["structure"]["model_locals"].clone()
+        } else {
+            super::model_locals_with_unit(&unit(snapshot))
+        };
     }
     if want("includes") {
         let includes = snapshot
@@ -835,24 +884,23 @@ fn validate_sections(sections: &[String], valid: &[&str]) -> Result<(), rmcp::Er
     Ok(())
 }
 
-fn line_bytes(text: &str, range: &LineRange) -> Result<(usize, usize), rmcp::ErrorData> {
+pub(super) fn line_bytes(
+    index: &LineIndex,
+    text: &str,
+    range: &LineRange,
+) -> Result<std::ops::Range<usize>, rmcp::ErrorData> {
+    let invalid_range =
+        || invalid("line_range must be ordered, one-based and inside the selected file");
     if range.start_line == 0
         || range.end_line < range.start_line
-        || range.end_line as usize > text.split('\n').count()
+        || !index.has_line(range.end_line - 1)
     {
-        return Err(invalid(
-            "line_range must be ordered, one-based and inside the selected file",
-        ));
+        return Err(invalid_range());
     }
-    let starts: Vec<_> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-        .collect();
-    let start = starts[range.start_line as usize - 1];
-    let end = starts
-        .get(range.end_line as usize)
-        .copied()
-        .unwrap_or(text.len());
-    Ok((start, end))
+    let start = index
+        .line_start(range.start_line - 1)
+        .ok_or_else(invalid_range)?;
+    Ok(start..index.line_start(range.end_line).unwrap_or(text.len()))
 }
 
 fn expand_query(
@@ -879,14 +927,15 @@ fn expand_query(
             "Choose one line_range, expanded_range or equation_id",
         ));
     }
-    let full = &snapshot.report.effective_text;
+    let full = snapshot.report.effective_text();
+    let index = std::cell::LazyCell::new(|| LineIndex::written(full));
     let mut selected_occurrence = None;
     let selection = if let Some(range) = &params.line_range {
-        let (start, end) = line_bytes(full, range)?;
-        Some(Span::new(start, end))
+        let bytes = line_bytes(&index, full, range)?;
+        Some(Span::new(bytes.start, bytes.end))
     } else if let Some(range) = &params.expanded_range {
-        let start = byte_position(full, range.line, range.column)?;
-        let end = byte_position(full, range.end_line, range.end_column)?;
+        let start = byte_position(&index, full, range.line, range.column)?;
+        let end = byte_position(&index, full, range.end_line, range.end_column)?;
         if end < start {
             return Err(invalid(
                 "expanded_range must have an exclusive end at or after its start",
@@ -895,10 +944,10 @@ fn expand_query(
         Some(Span { start, end })
     } else if let Some(id) = &params.equation_id {
         let selected = selected_equation(snapshot, id)?;
-        let fact = &snapshot.report.model_map.equations[selected];
+        let fact = &snapshot.report.equations()[selected];
         let Some(row) = snapshot
             .report
-            .navigation
+            .navigation()
             .iter()
             .find(|row| row.equation.id == fact.id)
         else {
@@ -927,11 +976,11 @@ fn expand_query(
         .analyses
         .values()
         .all(|analysis| analysis.coverage["complete"] == true);
-    let has_heterogeneous = !snapshot.report.heterogeneous_origins.is_empty();
+    let has_heterogeneous = !snapshot.report.heterogeneous_origins().is_empty();
     let mut selected_rows = Vec::new();
     let mut origin_keys = HashSet::new();
     let mut omitted = 0usize;
-    for row in &snapshot.report.navigation {
+    for row in snapshot.report.navigation() {
         if crate::engine::control::cancelled() {
             break;
         }
@@ -954,7 +1003,7 @@ fn expand_query(
     }
     let mut origins = Vec::new();
     let mut dimension_counts = HashMap::new();
-    for origin in &snapshot.report.origins {
+    for origin in snapshot.report.origins() {
         if crate::engine::control::cancelled() {
             break;
         }
@@ -969,14 +1018,14 @@ fn expand_query(
     }
     let mut data = json!({
         "effective_text":text,
-        "n_equations":if snapshot.coverage["includes_complete"] == true { snapshot.report.n_equations } else { 0 },
+        "n_equations":if snapshot.coverage["includes_complete"] == true { snapshot.report.n_equations() } else { 0 },
         "navigation_schema_version":NAVIGATION_SCHEMA_VERSION,
         "root_file":snapshot.root_file,"revision":snapshot.revision,"complete":complete,
     });
     if has_heterogeneous {
-        data["n_aggregate_equations"] = json!(snapshot.report.aggregate_origins.len());
+        data["n_aggregate_equations"] = json!(snapshot.report.aggregate_origins().len());
         data["n_heterogeneous_equations"] =
-            json!(snapshot.report.n_equations - snapshot.report.aggregate_origins.len());
+            json!(snapshot.report.n_equations() - snapshot.report.aggregate_origins().len());
         let dimensions =
             crate::engine::analysis::model_info::heterogeneous_dimension_names(&snapshot.model);
         let range = pages.projection_range(
@@ -984,7 +1033,7 @@ fn expand_query(
             dimensions.len(),
             collection_complete,
         );
-        data["heterogeneity_dimensions"] = json!(dimensions[range].iter().map(|dimension| {
+        data["heterogeneity_dimensions"] = Value::Array(dimensions[range].iter().map(|dimension| {
             let name = snapshot.model.name(*dimension);
             json!({"dimension":name,"n_equations":dimension_counts.get(&Some(name)).copied().unwrap_or(0)})
         }).collect::<Vec<_>>());
@@ -1002,11 +1051,11 @@ fn expand_query(
     }
     let range = pages.projection_range(
         "macro_messages",
-        snapshot.report.macro_messages.len(),
+        snapshot.report.macro_messages().len(),
         collection_complete,
     );
-    data["macro_messages"] = json!(
-        snapshot.report.macro_messages[range]
+    data["macro_messages"] = Value::Array(
+        snapshot.report.macro_messages()[range]
             .iter()
             .map(|message| {
                 let file = message
@@ -1020,47 +1069,38 @@ fn expand_query(
                 }
                 value
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
-    let index = LineIndex::new(text);
-    let mut normalized = BTreeMap::<String, Option<(String, LineIndex)>>::new();
     let range = pages.projection_range("navigation", selected_rows.len(), collection_complete);
-    data["navigation"] = json!(
+    // Rows are wholly inside the selection. Only the first line of a
+    // fragment starts at a different column from the full expansion.
+    let base = if span.start == 0 {
+        Default::default()
+    } else {
+        index.position(full, span.start)
+    };
+    let relative = |byte| {
+        let mut position = index.position(full, byte);
+        if position.line == base.line {
+            position.character -= base.character;
+        }
+        position.line -= base.line;
+        position
+    };
+    data["navigation"] = Value::Array(
         selected_rows[range]
             .iter()
             .map(|row| {
                 let mut value = navigation_row_json(
                     row,
-                    |range| {
-                        indexed_range(
-                            &index,
-                            text,
-                            Span {
-                                start: range.start - span.start,
-                                end: range.end - span.start,
-                            },
-                        )
-                    },
+                    |range| position_range(relative(range.start), relative(range.end)),
                     |segment| {
                         let original = snapshot.text(segment.file.as_deref())?;
                         if segment.span.is_empty() {
                             return None;
                         }
                         original.get(segment.span.start as usize..segment.span.end as usize)?;
-                        let key = segment.file.as_deref().unwrap_or(&snapshot.root);
-                        let normalized = normalized.entry(key.to_owned()).or_insert_with(|| {
-                            original.contains('\r').then(|| {
-                                let text =
-                                    crate::engine::language::parser::normalize_newlines(original);
-                                let index = LineIndex::new(&text);
-                                (text, index)
-                            })
-                        });
-                        let range = if let Some((text, index)) = normalized {
-                            indexed_range(index, text, segment.span)
-                        } else {
-                            snapshot_range(snapshot, segment.file.as_deref(), segment.span)
-                        };
+                        let range = snapshot_range(snapshot, segment.file.as_deref(), segment.span);
                         let mut location = json!({"range":range});
                         if let Some(file) = mapped_file(snapshot, segment.file.as_deref()) {
                             location["file"] = json!(file);
@@ -1075,10 +1115,10 @@ fn expand_query(
                 }
                 value
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     let range = pages.projection_range("origins", origins.len(), collection_complete);
-    data["origins"] = json!(
+    data["origins"] = Value::Array(
         origins[range]
             .iter()
             .map(|origin| {
@@ -1098,10 +1138,10 @@ fn expand_query(
                 attach_snapshot_origin(snapshot, &mut value, origin);
                 value
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     if let Some(selection) = selection {
-        data["selected_expanded_range"] = super::range_json(selection, full);
+        data["selected_expanded_range"] = indexed_range(&index, full, selection);
     }
     if let Some(occurrence) = selected_occurrence {
         data["selected_occurrence"] = occurrence;
@@ -1115,13 +1155,21 @@ fn expand_query(
     Ok(result)
 }
 
-fn indexed_range(
+pub(super) fn indexed_range(
     index: &crate::engine::language::span::LineIndex,
     text: &str,
     span: crate::engine::language::span::Span,
 ) -> Value {
-    let start = index.position(text, span.start);
-    let end = index.position(text, span.end);
+    position_range(
+        index.position(text, span.start),
+        index.position(text, span.end),
+    )
+}
+
+fn position_range(
+    start: crate::engine::language::span::Position,
+    end: crate::engine::language::span::Position,
+) -> Value {
     json!({"line":start.line+1,"column":start.character+1,"end_line":end.line+1,"end_column":end.character+1})
 }
 
@@ -1192,8 +1240,7 @@ pub(crate) fn selected_equation(
     }
     snapshot
         .report
-        .model_map
-        .equations
+        .equations()
         .iter()
         .enumerate()
         .find_map(|(index, row)| (equation_id(snapshot, row) == id).then_some(index))
@@ -1280,10 +1327,8 @@ fn equation_query(
         .analyses
         .values()
         .all(|analysis| analysis.coverage["complete"] == true);
-    let (rows, heterogeneous) =
-        crate::engine::analysis::equations::equation_collections(&snapshot.model);
-    let gap = crate::engine::analysis::equations::count_gap_with_rows(&snapshot.model, &rows);
-    let mut gap = super::count_gap_json(&gap);
+    let checked = snapshot.equations();
+    let mut gap = super::count_gap_json(&checked.gap);
     if params.agent_output {
         let names = gap["unreferenced_endogenous"]
             .as_array_mut()
@@ -1295,7 +1340,7 @@ fn equation_query(
     // The shared map supplies the accepted equation identity once, rather than
     // rescanning it for each projected row.
     let mut facts = HashMap::new();
-    for (index, fact) in snapshot.report.model_map.equations.iter().enumerate() {
+    for (index, fact) in snapshot.report.equations().iter().enumerate() {
         if crate::engine::control::cancelled() {
             break;
         }
@@ -1309,10 +1354,15 @@ fn equation_query(
                 .or_insert((index, fact));
         }
     }
-    let uses = symbol
+    let mut uses = symbol
         .as_ref()
         .map(|(model, binding)| model.references(binding, false))
         .unwrap_or_default();
+    // One binding can occur in thousands of equations. Search the captured
+    // execution order, since written positions can repeat in macro loops.
+    if !uses.is_sorted_by_key(|site| site.order) {
+        uses.sort_unstable_by_key(|site| site.order);
+    }
     let matches = |row: &crate::engine::analysis::equations::EquationRow,
                    dimension: Option<&str>| {
         let Some((fact_index, _)) = facts.get(&(dimension, row.index)) else {
@@ -1338,13 +1388,13 @@ fn equation_query(
                 .tags
                 .iter()
                 .any(|(tag, value)| row.tags.get(tag) != Some(value))
-            || symbol.is_some()
-                && !uses.iter().any(|use_| {
-                    snapshot.model.written_equations[*fact_index]
-                        .equation
-                        .active_tokens
-                        .contains(&use_.order)
-                }))
+            || symbol.is_some() && {
+                let range = &snapshot.model.written_equations[*fact_index]
+                    .equation
+                    .active_tokens;
+                let first = uses.partition_point(|site| site.order < range.start);
+                uses.get(first).is_none_or(|site| site.order >= range.end)
+            })
     };
     let serialize =
         |row: &crate::engine::analysis::equations::EquationRow,
@@ -1365,7 +1415,8 @@ fn equation_query(
             value["index_base"] = json!(0);
             value
         };
-    let selected = rows
+    let selected = checked
+        .rows
         .iter()
         .take_while(|_| !crate::engine::control::cancelled())
         .filter(|row| matches(row, None))
@@ -1376,16 +1427,16 @@ fn equation_query(
         .map(|row| {
             let origin = snapshot
                 .report
-                .aggregate_origins
+                .aggregate_origins()
                 .get(row.index)
                 .filter(|origin| origin.scope_index == row.index);
             serialize(row, None, origin)
         })
         .collect::<Vec<_>>();
     let mut data = json!({"count_gap":gap,"equations":aggregate});
-    if !heterogeneous.is_empty() {
+    if !checked.heterogeneous.is_empty() {
         let mut blocks = Vec::new();
-        for block in &heterogeneous {
+        for block in &checked.heterogeneous {
             if crate::engine::control::cancelled() {
                 break;
             }
@@ -1409,7 +1460,7 @@ fn equation_query(
                 .map(|(local_index, row)| {
                     let origin = snapshot
                         .report
-                        .heterogeneous_origins
+                        .heterogeneous_origins()
                         .get(block.block_index)
                         .and_then(|origins| origins.get(*local_index));
                     serialize(row, Some(&block.dimension), origin)
@@ -1425,18 +1476,13 @@ fn equation_query(
 
 type SemanticModel = crate::engine::analysis::symbols::SemanticModel;
 type Binding = crate::engine::analysis::symbols::Binding;
+type BindingSelection = Result<Option<Binding>, crate::engine::analysis::symbols::SelectionError>;
 
 fn semantic_selection(
     snapshot: &mut SourceSnapshot,
     params: &Params,
     rename: bool,
-) -> Result<
-    (
-        SemanticModel,
-        Result<Option<Binding>, crate::engine::analysis::symbols::SelectionError>,
-    ),
-    rmcp::ErrorData,
-> {
+) -> Result<(Arc<SemanticModel>, BindingSelection), rmcp::ErrorData> {
     use crate::engine::analysis::symbols::Selector;
     let name = if rename {
         params.old_name.as_deref()
@@ -1457,12 +1503,9 @@ fn semantic_selection(
             "Select exactly one symbol name, target or binding_id",
         ));
     }
-    let model = SemanticModel::capture(
-        &mut snapshot.workspace,
-        &snapshot.root,
-        snapshot.revision.clone(),
-    )
-    .map_err(|reason| rmcp::ErrorData::internal_error(reason.message, None))?;
+    let model = snapshot
+        .semantic_model()
+        .map_err(|reason| rmcp::ErrorData::internal_error(reason.message, None))?;
     let selected = if let Some(name) = name {
         model.select(Selector::Name(name))
     } else if let Some(id) = &params.binding_id {
@@ -1476,7 +1519,12 @@ fn semantic_selection(
         let text = snapshot
             .text(Some(file))
             .ok_or_else(|| invalid("target.file is unavailable"))?;
-        let byte = byte_position(text, target.line, target.column)?;
+        let byte = byte_position(
+            &snapshot.line_indexes[file],
+            text,
+            target.line,
+            target.column,
+        )?;
         model.select(Selector::Target { file, byte })
     };
     Ok((model, selected))
@@ -1522,7 +1570,7 @@ fn symbols(
         Ok(Some(binding)) => binding,
         Ok(None) => {
             let mut result = ToolResult::new(if rename {
-                json!({"text":snapshot.raw,"files":{}})
+                json!({"text":snapshot.raw.as_str(),"files":{}})
             } else {
                 json!({"references":[],"occurrences":[],"symbol":null})
             });
@@ -1579,8 +1627,8 @@ fn symbols(
                 .model
                 .written_declarations
                 .iter()
-                .zip(&snapshot.report.model_map.declarations)
-                .find(|(decl, source)| {
+                .enumerate()
+                .find(|(index, decl)| {
                     (binding.is_ordinary()
                         || matches!(
                             binding.kind.as_str(),
@@ -1588,14 +1636,16 @@ fn symbols(
                         ))
                         && model.model.name(decl.declaration.name) == binding.name
                         && binding.declaration.as_ref().is_some_and(|(file, span)| {
-                            source.segments.iter().any(|segment| {
-                                segment.file.as_deref().unwrap_or(&snapshot.root) == file
-                                    && segment.span.start <= span.start
-                                    && span.end <= segment.span.end
+                            snapshot.report.declaration(*index).is_some_and(|source| {
+                                source.segments.iter().any(|segment| {
+                                    segment.file.as_deref().unwrap_or(&snapshot.root) == file
+                                        && segment.span.start <= span.start
+                                        && span.end <= segment.span.end
+                                })
                             })
                         })
                 })
-                .map(|(decl, _)| decl);
+                .map(|(_, decl)| decl);
             data["long_name"] =
                 json!(declaration.and_then(|decl| decl.declaration.long_name.as_deref()));
             data["tex_name"] =
@@ -1604,10 +1654,8 @@ fn symbols(
             data["timing"] = if !binding.is_ordinary() {
                 Value::Null
             } else {
-                let timing =
-                    crate::engine::analysis::timing::classify_variable_timing(&model.model);
-                timing
-                    .get(&binding.name)
+                model
+                    .hover_timing(&binding.name)
                     .map(|fact| json!({"class":fact.class.label(),"offsets":fact.offsets}))
                     .unwrap_or(Value::Null)
             };
@@ -1619,9 +1667,9 @@ fn symbols(
         // not a claim that later native code retained that final value.
         if want("assignments") {
             let values = if binding.is_ordinary() {
-                crate::engine::analysis::assignment_values::assignment_values(&model.model)
+                snapshot.assignment_values(&model.model)
             } else {
-                Vec::new()
+                Arc::default()
             };
             let values: Vec<_> = values
                 .iter()
@@ -1673,7 +1721,7 @@ fn symbols(
     if rename {
         let replacement = params.new_name.as_deref().expect("validated replacement");
         if replacement == binding.name {
-            let mut result = ToolResult::new(json!({"text":snapshot.raw,"files":{}}));
+            let mut result = ToolResult::new(json!({"text":snapshot.raw.as_str(),"files":{}}));
             result.cause(
                 "unchanged",
                 "SAME_NAME",
@@ -1689,7 +1737,7 @@ fn symbols(
         {
             match SemanticModel::capture(&mut snapshot.workspace, owner, snapshot.revision.clone())
             {
-                Ok(model) => owners.push(model),
+                Ok(model) => owners.push(Arc::new(model)),
                 Err(reason) => return Ok(ToolResult::refused(reason.code, reason.message)),
             }
         }
@@ -1937,14 +1985,7 @@ fn catalog(
             result
         }
     };
-    project_and_page(
-        tool,
-        arguments,
-        params,
-        env!("CARGO_PKG_VERSION"),
-        &mut result,
-        None,
-    )?;
+    project_and_page(tool, arguments, params, None, &mut result, None)?;
     Ok(result.wire())
 }
 
@@ -1952,13 +1993,14 @@ fn project_and_page(
     tool: &str,
     arguments: &Value,
     params: &Params,
-    revision: &str,
+    snapshot: Option<&SourceSnapshot>,
     result: &mut ToolResult,
     prepared: Option<Pages>,
 ) -> Result<(), rmcp::ErrorData> {
     if result.proposal.is_some() {
         return Ok(());
     }
+    let revision = snapshot.map_or(env!("CARGO_PKG_VERSION"), |s| s.revision.as_str());
     let mut pages = match prepared
         .map(Ok)
         .unwrap_or_else(|| prepare_pages(tool, arguments, params, revision))
@@ -1975,7 +2017,19 @@ fn project_and_page(
             .as_array()
             .is_none_or(|roots| roots.iter().all(|root| root["complete"] == true))
     });
-    if params.agent_output {
+    if params.agent_output
+        && tool == "dynare_model_info"
+        && let Some(snapshot) = snapshot
+        && let Some(fields) = result.data.as_object_mut()
+    {
+        super::canonical::page_fields("", fields, complete, |key, value, complete| {
+            if MODEL_INFO_COLLECTIONS.contains(&key) {
+                *value = model_info_collection(snapshot, key, Some(&mut pages), complete);
+            } else {
+                super::canonical::page_collections(key, value, &mut pages, complete);
+            }
+        });
+    } else if params.agent_output {
         super::canonical::page_collections("", &mut result.data, &mut pages, complete);
     } else if let Some(rows) = result.data.as_array_mut() {
         pages.collection_with_coverage("rows", rows, complete);
@@ -2064,6 +2118,271 @@ mod tests {
             .map(|i| format!("#l{i}=y(-1); [name='e{i}'] y=l{i};\n"))
             .collect::<String>();
         json!({"kind":"text","text":format!("var y; model;\n{rows}end;")})
+    }
+
+    #[test]
+    fn expanded_subranges_reuse_one_index_and_keep_fragment_relative_navigation() {
+        // Selection, selected_expanded_range and navigation used to scan
+        // the same expansion separately. Shift only first-line columns.
+        use crate::engine::language::span::{INDEXED_BYTES, Span};
+        for separator in [" ", "\n", "\r\n"] {
+            let text = ["var y;", "model;", "y=1;", "y=y(-1)+2;", "y=3;", "end;"].join(separator);
+            let snapshot = super::super::source::resolve_source(
+                SourceInput::Text { text },
+                None,
+                &RequestControl::default(),
+            )
+            .unwrap();
+            let full = snapshot.report.effective_text();
+            let index = LineIndex::written(full);
+            let nav = snapshot.report.navigation();
+            for (first, last) in [(0, 0), (1, 2), (2, 2)] {
+                let selected = Span {
+                    start: nav[first].effective_span.start,
+                    end: nav[last].effective_span.end,
+                };
+                let expected = indexed_range(&index, full, selected);
+                let args = json!({"expanded_range":expected});
+                let params = serde_json::from_value(args.clone()).unwrap();
+                INDEXED_BYTES.set(0);
+                let result = expand_query(&snapshot, &params, &args, &mut None).unwrap();
+                let indexed = INDEXED_BYTES.get();
+                let fragment = &full[selected.start as usize..selected.end as usize];
+                assert_eq!(result.data["effective_text"], fragment);
+                assert_eq!(result.data["selected_expanded_range"], expected);
+                let rows = result.data["navigation"].as_array().unwrap();
+                assert_eq!(rows.len(), last - first + 1);
+                let relative = LineIndex::written(fragment);
+                for (row, original) in rows.iter().zip(&nav[first..=last]) {
+                    let range = original.effective_span;
+                    let span = Span {
+                        start: range.start - selected.start,
+                        end: range.end - selected.start,
+                    };
+                    assert_eq!(
+                        row["effective_range"],
+                        indexed_range(&relative, fragment, span)
+                    );
+                }
+                assert_eq!(indexed, full.len());
+            }
+        }
+    }
+
+    #[test]
+    fn local_sections_share_one_accepted_projection_and_captured_ranges() {
+        // A model_locals request rebuilt the entire structure, collected
+        // locals again for origins and reindexed the file at every row.
+        use crate::engine::analysis::model_info::MODEL_INFO_LOCAL_FACT_BUILDS;
+        use crate::engine::language::span::INDEXED_BYTES;
+        for newline in ["\n", "\r\n", "\r"] {
+            let text =
+                "// 🦉\nvar y;\nmodel;\n#a=y(-1);\n#b=a+1;\ny=b;\nend;\n".replace('\n', newline);
+            let mut snapshot = super::super::source::resolve_source(
+                SourceInput::Text { text },
+                None,
+                &RequestControl::default(),
+            )
+            .unwrap();
+            let whole = super::super::model_info_with_unit(&unit(&snapshot));
+            for sections in [
+                vec!["structure", "model_locals"],
+                vec!["model_locals"],
+                vec!["structure"],
+            ] {
+                let mut params = Params {
+                    agent_output: true,
+                    ..Default::default()
+                };
+                params.output.sections = sections.iter().map(|s| s.to_string()).collect();
+                MODEL_INFO_LOCAL_FACT_BUILDS.set(0);
+                INDEXED_BYTES.set(0);
+                let data = model_info(&mut snapshot, &params).unwrap();
+                if sections.contains(&"structure") {
+                    assert_eq!(data["structure"], whole);
+                }
+                if sections.contains(&"model_locals") {
+                    assert_eq!(data["model_locals"], whole["model_locals"]);
+                }
+                let definitions = &whole["model_locals"]["definitions"];
+                assert_eq!(definitions[0]["origin"]["line"], 4);
+                assert_eq!(definitions[1]["origin"]["line"], 5);
+                assert_eq!(definitions[1]["expression"], "a+1");
+                assert_eq!(MODEL_INFO_LOCAL_FACT_BUILDS.get(), 1);
+                assert_eq!(INDEXED_BYTES.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn model_info_renders_only_the_selected_rows_in_shared_page_order() {
+        // The public section order must be independent of the requested
+        // order and the same across pages, including source directives
+        // and inactive declarations that have no effective counterpart.
+        let text = "@#define FLAG=1\nvar y z; parameters rho beta; rho=0.8; beta=0.9;\n@#if FLAG\nmodel; y=rho*y(-1); z=beta*y; end;\n@#else\nvar inactive;\n@#endif\n";
+        let call = |args| {
+            super::super::canonical::dispatch("dynare_model_info", args, RequestControl::default())
+                .unwrap()
+                .structured_content
+                .unwrap()
+        };
+        const COLLECTIONS: [(&str, &str); 6] = [
+            ("/assignments", "assignments"),
+            ("/blocks", "blocks"),
+            ("/declarations", "declarations"),
+            (
+                "/source_structure/directives",
+                "source_structure.directives",
+            ),
+            ("/source_structure/items", "source_structure.items"),
+            ("/statements", "statements"),
+        ];
+        let query = json!({"source":{"kind":"text","text":text},
+            "sections":["statements","scope","source_structure","summary","declarations","blocks","assignments"],
+            "page_size":1000});
+        let whole = call(query.clone());
+        assert!(whole["selection"]["continuation"].is_null());
+        for size in [1, 3, 7] {
+            let mut args = query.clone();
+            args["page_size"] = json!(size);
+            let mut offsets = [0; COLLECTIONS.len()];
+            loop {
+                MODEL_ROW_PROJECTIONS.set(0);
+                super::super::source_views::ITEM_PROJECTIONS.set(0);
+                let page = call(args.clone());
+                let mut remaining = size;
+                let mut source_items = 0;
+                let mut effective = 0;
+                for (i, (path, key)) in COLLECTIONS.iter().enumerate() {
+                    let rows = page["data"].pointer(path).unwrap().as_array().unwrap();
+                    let expected = whole["data"].pointer(path).unwrap().as_array().unwrap();
+                    let from = offsets[i];
+                    let until = (from + remaining).min(expected.len());
+                    assert_eq!(rows, &expected[from..until], "{path}");
+                    let counts = &page["selection"]["collections"][key];
+                    assert_eq!(counts["offset"], from, "{key}");
+                    assert_eq!(counts["available_matches"], expected.len(), "{key}");
+                    offsets[i] = until;
+                    remaining -= rows.len();
+                    if key.starts_with("source_structure.") {
+                        source_items += rows.len();
+                    } else {
+                        effective += rows.len();
+                    }
+                }
+                assert_eq!(
+                    super::super::source_views::ITEM_PROJECTIONS.get(),
+                    source_items
+                );
+                assert_eq!(MODEL_ROW_PROJECTIONS.get(), effective);
+                assert_eq!(page["data"]["scope"], whole["data"]["scope"]);
+                assert_eq!(page["data"]["summary"], whole["data"]["summary"]);
+                assert_eq!(
+                    page["data"]["source_structure"]["coverage"],
+                    whole["data"]["source_structure"]["coverage"]
+                );
+                if page["selection"]["continuation"].is_null() {
+                    for (i, (path, _)) in COLLECTIONS.iter().enumerate() {
+                        assert_eq!(
+                            offsets[i],
+                            whole["data"]
+                                .pointer(path)
+                                .unwrap()
+                                .as_array()
+                                .unwrap()
+                                .len()
+                        );
+                    }
+                    break;
+                }
+                assert_eq!(remaining, 0);
+                args["expected_revision"] = page["inputs"][0]["revision"].clone();
+                args["continuation"] = page["selection"]["continuation"].clone();
+            }
+        }
+    }
+
+    fn written_pages(tool: &str, mut args: Value, collection: &str) -> Vec<Value> {
+        let mut rows = Vec::new();
+        loop {
+            super::super::source_views::ITEM_PROJECTIONS.set(0);
+            let result =
+                super::super::canonical::dispatch(tool, args.clone(), RequestControl::default())
+                    .unwrap()
+                    .structured_content
+                    .unwrap();
+            let page = result["data"][collection].as_array().unwrap();
+            assert_eq!(
+                super::super::source_views::ITEM_PROJECTIONS.get(),
+                page.len()
+            );
+            assert!(page.len() <= args["page_size"].as_u64().unwrap() as usize);
+            assert_eq!(
+                result["selection"]["collections"][collection]["offset"],
+                rows.len()
+            );
+            rows.extend(page.iter().cloned());
+            if result["selection"]["continuation"].is_null() {
+                assert_eq!(result["data"]["available_source_item_count"], rows.len());
+                break;
+            }
+            assert!(!page.is_empty());
+            args["expected_revision"] = result["inputs"][0]["revision"].clone();
+            args["continuation"] = result["selection"]["continuation"].clone();
+        }
+        let mut whole = args.clone();
+        for key in ["continuation", "expected_revision"] {
+            whole.as_object_mut().unwrap().remove(key);
+        }
+        whole["page_size"] = json!(1000);
+        let result = super::super::canonical::dispatch(tool, whole, RequestControl::default())
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["data"][collection].as_array(), Some(&rows));
+        rows
+    }
+
+    #[test]
+    fn written_symbol_pages_only_render_visible_candidates_after_deduplication() {
+        // A written target may also be found by declaration lookup. Preserve
+        // its first occurrence, including the namespace and availability.
+        for count in [1, 7, 24] {
+            let body = "parameters rho;\n".repeat(count);
+            let source = json!({"kind":"text","text":format!("@#if 0\n{body}@#endif\nparameters rho;\nrho=1;\n")});
+            for (symbol, expected) in [
+                (json!({"kind":"name","name":"rho"}), count + 1),
+                (json!({"kind":"name","name":"absent"}), 0),
+                (json!({"kind":"target","line":2,"column":12}), 1),
+            ] {
+                let args = json!({"source":source,"view":"source","symbol":symbol,"page_size":2});
+                let rows = written_pages("dynare_symbol_info", args, "candidates");
+                assert_eq!(rows.len(), expected);
+                assert!(
+                    rows.iter()
+                        .all(|row| row["name"] == "rho" && row["verified_binding"] == false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn written_equation_pages_only_construct_matching_rows_that_fit() {
+        // Filters and continuation offsets belong to the written view.
+        // A small page must not render every occurrence or discard totals.
+        let source = projection_source();
+        for name in [None, Some("e17"), Some("absent")] {
+            let mut args = json!({"source":source,"view":"source","page_size":3});
+            if let Some(name) = name {
+                args["name"] = json!(name);
+            }
+            let rows = written_pages("dynare_equations", args, "equation_templates");
+            if let Some(name) = name {
+                assert_eq!(rows.len(), usize::from(name == "e17"));
+            } else {
+                assert!(rows.len() > 3);
+            }
+        }
     }
 
     #[test]
@@ -2241,16 +2560,27 @@ mod tests {
     fn counted_equation_ids_keep_the_written_row_after_model_locals() {
         // Guards using a counted index in place of the source map's row index.
         let source = projection_source();
-        let selected = super::super::canonical::dispatch(
-            "dynare_equations",
-            json!({"source":source,"name":"e17"}),
-            RequestControl::default(),
-        )
-        .unwrap()
-        .structured_content
-        .unwrap();
-        let by_id = super::super::canonical::dispatch("dynare_equations",json!({"source":source,"equation":{"kind":"id","equation_id":selected["data"]["equations"][0]["equation_id"]},"expected_revision":selected["inputs"][0]["revision"]}),RequestControl::default()).unwrap().structured_content.unwrap();
-        assert_eq!(by_id["data"]["equations"], selected["data"]["equations"]);
+        for i in [0, 1, 2, 9, 16, 17, 30, 31] {
+            let name = format!("e{i}");
+            let selected = super::super::canonical::dispatch(
+                "dynare_equations",
+                json!({"source":source,"name":name}),
+                RequestControl::default(),
+            )
+            .unwrap()
+            .structured_content
+            .unwrap();
+            let rows = &selected["data"]["equations"];
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(rows[0]["name"], name);
+            let by_id = super::super::canonical::dispatch(
+                "dynare_equations",
+                json!({"source":source,"equation":{"kind":"id","equation_id":rows[0]["equation_id"]},
+                    "expected_revision":selected["inputs"][0]["revision"]}),
+                RequestControl::default(),
+            ).unwrap().structured_content.unwrap();
+            assert_eq!(&by_id["data"]["equations"], rows, "{name}");
+        }
     }
 
     #[test]
@@ -2308,11 +2638,29 @@ mod tests {
     }
     #[test]
     fn scalar_targets_reject_out_of_line_columns_and_keep_crlf_offsets() {
-        assert_eq!(byte_position("😀x\r\ny", 1, 2).unwrap(), 4);
-        assert_eq!(byte_position("😀x\r\ny", 2, 1).unwrap(), 7);
-        assert!(byte_position("😀x\r\ny", 1, 4).is_err());
-        assert!(byte_position("x", 0, 1).is_err());
-        assert!(byte_position("x", 2, 1).is_err());
+        // Coordinates emitted for a location must be accepted by target
+        // selectors, even when bare CR and CRLF occur in the same file.
+        for newline in ["\r\n", "\n", "\r"] {
+            let text = format!("😀x{newline}y\r\nπ{newline}");
+            let index = LineIndex::written(&text);
+            assert_eq!(byte_position(&index, &text, 1, 2).unwrap(), 4);
+            assert_eq!(
+                byte_position(&index, &text, 2, 1).unwrap() as usize,
+                text.find('y').unwrap()
+            );
+            assert_eq!(
+                byte_position(&index, &text, 3, 2).unwrap() as usize,
+                text.len() - newline.len()
+            );
+            assert_eq!(
+                byte_position(&index, &text, 4, 1).unwrap() as usize,
+                text.len()
+            );
+            assert!(byte_position(&index, &text, 1, 4).is_err());
+            assert!(byte_position(&index, &text, 4, 2).is_err());
+        }
+        assert!(byte_position(&LineIndex::written("x"), "x", 0, 1).is_err());
+        assert!(byte_position(&LineIndex::written("x"), "x", 2, 1).is_err());
     }
     #[test]
     fn selected_expansion_navigation_refers_to_the_returned_fragment() {
@@ -2326,15 +2674,18 @@ mod tests {
         );
         assert_eq!(selected["outcome"]["status"], "ok");
         let text = selected["data"]["effective_text"].as_str().unwrap();
+        let index = LineIndex::written(text);
         for row in selected["data"]["navigation"].as_array().unwrap() {
             let range = &row["effective_range"];
             let start = byte_position(
+                &index,
                 text,
                 range["line"].as_u64().unwrap() as u32,
                 range["column"].as_u64().unwrap() as u32,
             )
             .unwrap();
             let end = byte_position(
+                &index,
                 text,
                 range["end_line"].as_u64().unwrap() as u32,
                 range["end_column"].as_u64().unwrap() as u32,

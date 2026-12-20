@@ -693,56 +693,76 @@ mod tests {
     #[test]
     fn canonical_comparison_pages_every_requested_fact_and_keeps_owners() {
         // Guards structural budget bypass, duplicate traversal and dangling pointers.
-        let mut args = inputs();
-        args["sections"] = json!(["summary", "semantic", "references", "source", "navigation"]);
-        args["page_size"] = json!(1);
-        let mut identities = BTreeSet::new();
-        let mut names = BTreeSet::new();
-        let mut counts = BTreeMap::new();
-        for page in 0..100 {
-            let result = call(args.clone());
-            let data = &result["data"];
-            check_pointers(data);
-            let collections = result["selection"]["collections"].as_object().unwrap();
-            assert!(
-                collections
-                    .values()
-                    .map(|count| count["returned_count"].as_u64().unwrap())
-                    .sum::<u64>()
-                    <= 1
+        let mut unpaged = None;
+        for size in [1000, 1, 2, 3, 4, 5, 7] {
+            let mut args = inputs();
+            args["sections"] = json!(["summary", "semantic", "references", "source", "navigation"]);
+            args["page_size"] = json!(size);
+            let mut returned = BTreeMap::new();
+            let mut entries = Vec::new();
+            let mut identities = BTreeSet::new();
+            let mut names = BTreeSet::new();
+            let mut counts = BTreeMap::new();
+            for page in 0..100 {
+                let result = call(args.clone());
+                let data = &result["data"];
+                check_pointers(data);
+                let collections = result["selection"]["collections"].as_object().unwrap();
+                assert!(
+                    collections
+                        .values()
+                        .map(|count| count["returned_count"].as_u64().unwrap())
+                        .sum::<u64>()
+                        <= size
+                );
+                for (key, count) in collections {
+                    *returned.entry(key.clone()).or_insert(0_u64) +=
+                        count["returned_count"].as_u64().unwrap();
+                    assert_eq!(
+                        counts
+                            .entry(key.clone())
+                            .or_insert_with(|| count["available_matches"].clone()),
+                        &count["available_matches"]
+                    );
+                }
+                for row in data["semantic"]["rows"].as_array().unwrap() {
+                    assert!(identities.insert(row["snapshot_pointer"].clone().to_string()));
+                    entries.push(json!([row["snapshot_pointer"], row["name"]]));
+                    names.insert(row["name"].as_str().unwrap().to_owned());
+                }
+                for reference in data["semantic"]["references"].as_array().unwrap() {
+                    entries.push(json!([reference["snapshot_pointer"], reference["owners"]]));
+                    assert!(!reference["owners"].as_array().unwrap().is_empty());
+                    for owner in reference["owners"].as_array().unwrap() {
+                        assert!(owner.as_str().unwrap().starts_with('/'));
+                    }
+                }
+                if result["selection"]["continuation"].is_null() {
+                    break;
+                }
+                assert!(page < 99, "finite traversal");
+                args["continuation"] = result["selection"]["continuation"].clone();
+                args["expected_revision_a"] = result["inputs"][0]["revision"].clone();
+                args["expected_revision_b"] = result["inputs"][1]["revision"].clone();
+            }
+            assert_eq!(
+                names,
+                BTreeSet::from(["p".to_owned(), "q".to_owned(), "eq".to_owned()])
             );
-            for (key, count) in collections {
+            assert_eq!(counts["semantic.rows"], 3);
+            assert_eq!(counts["source_changes.files"], 1);
+            for (key, available) in counts {
                 assert_eq!(
-                    counts
-                        .entry(key.clone())
-                        .or_insert_with(|| count["available_matches"].clone()),
-                    &count["available_matches"]
+                    available, returned[&key],
+                    "collection={key} page size={size}"
                 );
             }
-            for row in data["semantic"]["rows"].as_array().unwrap() {
-                assert!(identities.insert(row["snapshot_pointer"].clone().to_string()));
-                names.insert(row["name"].as_str().unwrap().to_owned());
+            if let Some(expected) = &unpaged {
+                assert_eq!(&entries, expected, "page size={size}");
+            } else {
+                unpaged = Some(entries);
             }
-            for reference in data["semantic"]["references"].as_array().unwrap() {
-                assert!(!reference["owners"].as_array().unwrap().is_empty());
-                for owner in reference["owners"].as_array().unwrap() {
-                    assert!(owner.as_str().unwrap().starts_with('/'));
-                }
-            }
-            if result["selection"]["continuation"].is_null() {
-                break;
-            }
-            assert!(page < 99, "finite traversal");
-            args["continuation"] = result["selection"]["continuation"].clone();
-            args["expected_revision_a"] = result["inputs"][0]["revision"].clone();
-            args["expected_revision_b"] = result["inputs"][1]["revision"].clone();
         }
-        assert_eq!(
-            names,
-            BTreeSet::from(["p".to_owned(), "q".to_owned(), "eq".to_owned()])
-        );
-        assert_eq!(counts["semantic.rows"], 3);
-        assert_eq!(counts["source_changes.files"], 1);
     }
 
     #[test]

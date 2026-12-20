@@ -22,18 +22,22 @@ mod source_views;
 pub(crate) mod workspace_diagnose;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use rmcp::{ServerHandler, ServiceExt, tool_handler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::engine::analysis::equations::{CountGap, EquationRow, count_gap, explain_equation};
+use crate::engine::analysis::equations::{
+    CountGap, EquationRow, count_gap_with_rows, explain_equation,
+};
 use crate::engine::analysis::model_info::incomplete_model_status;
 use crate::engine::analysis::model_info::{
-    heterogeneous_dimension_names, model_info_json, related_files_json,
+    accepted_model_locals, heterogeneous_dimension_names, model_info_json_with_locals,
+    model_locals_json_with_facts, related_files_json,
 };
 use crate::engine::catalog::list_options;
 use crate::engine::comparison::{CompareSource, compare_models_with_sources};
@@ -46,9 +50,9 @@ use crate::engine::editing::extract::{
 };
 use crate::engine::editing::format::{FormatOutcome, format_outcome, parse_format_indent};
 use crate::engine::editing::refs::is_legal_ident;
-use crate::engine::language::expand::{EquationOrigin, ExpandReport, OriginFrame, expand_report};
+use crate::engine::language::expand::{EquationOrigin, OriginFrame, parse_and_expand};
 use crate::engine::language::model::Model;
-use crate::engine::language::parser::{normalize_newlines, parse};
+use crate::engine::language::parser::parse;
 use crate::engine::language::span::{LineIndex, Span};
 use crate::engine::workspace::Workspace;
 use crate::engine::workspace::include_resolver::normalize_uri;
@@ -138,11 +142,10 @@ fn overlay_files(
 }
 
 fn supplied_workspace(files: &HashMap<String, String>) -> Workspace {
-    Workspace::overlay_documents(
-        &files
-            .iter()
-            .map(|(key, text)| (key.clone(), text.clone()))
-            .collect(),
+    Workspace::overlay_documents_with_work_limit(
+        files.iter().collect::<BTreeMap<_, _>>(),
+        None,
+        Default::default(),
     )
 }
 
@@ -199,25 +202,28 @@ pub fn dynare_model_info(
 }
 
 fn model_info_with_unit(unit: &McpUnit) -> Value {
-    let mut info = model_info_json(&unit.model);
-    attach_model_local_origins(&mut info, unit);
+    let facts = accepted_model_locals(&unit.model);
+    let mut info = model_info_json_with_locals(&unit.model, &facts);
+    attach_model_local_origins(&mut info["model_locals"], unit, &facts);
     info
 }
 
-fn attach_model_local_origins(info: &mut Value, unit: &McpUnit) {
-    let facts = crate::engine::analysis::model_locals::ModelLocals::collect(&unit.model);
-    let Some(locals) = info.get_mut("model_locals") else {
-        return;
-    };
+fn model_locals_with_unit(unit: &McpUnit) -> Value {
+    let facts = accepted_model_locals(&unit.model);
+    let mut locals = model_locals_json_with_facts(&unit.model, &facts, None);
+    attach_model_local_origins(&mut locals, unit, &facts);
+    locals
+}
+
+fn attach_model_local_origins(
+    locals: &mut Value,
+    unit: &McpUnit,
+    facts: &crate::engine::analysis::model_locals::ModelLocals,
+) {
     if let Some(rows) = locals.get_mut("declarations").and_then(Value::as_array_mut) {
         for (row, declaration) in rows.iter_mut().zip(&facts.declarations) {
-            if let Some(source) = unit
-                .report
-                .model_map
-                .declarations
-                .get(declaration.declaration_index)
-            {
-                attach_local_source(row, source, unit);
+            if let Some(source) = unit.report.declaration(declaration.declaration_index) {
+                attach_local_source(row, &source, unit);
             }
         }
     }
@@ -225,8 +231,7 @@ fn attach_model_local_origins(info: &mut Value, unit: &McpUnit) {
         for (row, definition) in rows.iter_mut().zip(&facts.definitions) {
             if let Some(source) = unit
                 .report
-                .model_map
-                .equations
+                .equations()
                 .get(definition.equation_index)
                 .map(|occurrence| &occurrence.source)
             {
@@ -244,13 +249,13 @@ fn attach_local_source(
     let [segment] = source.segments.as_slice() else {
         return;
     };
-    let Some(text) = unit.source_for(segment.file.as_deref()) else {
+    let Some((text, index)) = unit.source_for(segment.file.as_deref()) else {
         return;
     };
     if segment.span.is_empty() || !span_fits(text, segment.span) {
         return;
     }
-    row["origin"] = range_json(segment.span, text);
+    row["origin"] = request::indexed_range(index, text, segment.span);
     if let Some(file_key) = unit.map_uri(segment.file.as_deref()) {
         row["origin_uri"] = json!(file_key);
     }
@@ -262,13 +267,13 @@ fn attach_local_source(
         let [segment] = frame.segments.as_slice() else {
             return;
         };
-        let Some(text) = unit.source_for(segment.file.as_deref()) else {
+        let Some((text, index)) = unit.source_for(segment.file.as_deref()) else {
             return;
         };
         if segment.span.is_empty() || !span_fits(text, segment.span) {
             return;
         }
-        let mut value = range_json(segment.span, text);
+        let mut value = request::indexed_range(index, text, segment.span);
         value["kind"] = json!(frame.kind);
         if let Some(variable) = &frame.variable {
             value["variable"] = json!(variable);
@@ -310,7 +315,7 @@ fn equations_with_unit(unit: &McpUnit, name: Option<&str>, index: Option<usize>)
     }
     let (rows, heterogeneous) =
         crate::engine::analysis::equations::equation_collections(&unit.model);
-    let gap = count_gap(&unit.model);
+    let gap = count_gap_with_rows(&unit.model, &rows);
     let mut out = json!({
         "equations": [],
         "count_gap": count_gap_json(&gap),
@@ -371,7 +376,7 @@ fn equations_with_unit(unit: &McpUnit, name: Option<&str>, index: Option<usize>)
                         .map(|(local_index, row)| {
                             let origin = unit
                                 .report
-                                .heterogeneous_origins
+                                .heterogeneous_origins()
                                 .get(block.block_index)
                                 .and_then(|origins| origins.get(local_index));
                             equation_row_json(row, origin, unit, name.is_some())
@@ -407,10 +412,10 @@ pub fn dynare_expand(
 }
 
 fn expand_with_unit(unit: &McpUnit) -> Value {
-    let has_heterogeneous = !unit.report.heterogeneous_origins.is_empty();
+    let has_heterogeneous = !unit.report.heterogeneous_origins().is_empty();
     let origins: Vec<Value> = unit
         .report
-        .origins
+        .origins()
         .iter()
         .map(|origin| {
             let mut v = json!({ "index": origin.index });
@@ -429,27 +434,29 @@ fn expand_with_unit(unit: &McpUnit) -> Value {
         })
         .collect();
     let mut result = json!({
-        "effective_text": unit.report.effective_text,
-        "n_equations": unit.report.n_equations,
-        "origins": origins,
+        "effective_text": unit.report.effective_text(),
+        "n_equations": unit.report.n_equations(),
         "navigation_schema_version": crate::engine::preview::preview_navigation::NAVIGATION_SCHEMA_VERSION,
         "root_file": unit.root_file,
         "revision": unit.revision,
         "complete": unit.complete,
-        "macro_messages": macro_messages_json(&unit.report.macro_messages, unit),
+        "macro_messages": macro_messages_json(unit.report.macro_messages(), unit),
     });
+    result["origins"] = Value::Array(origins);
     result["navigation"] = if unit.complete {
+        let effective =
+            std::cell::LazyCell::new(|| LineIndex::written(unit.report.effective_text()));
         crate::engine::preview::preview_navigation::navigation_json(
-            &unit.report,
-            |span| range_json(span, &unit.report.effective_text),
+            unit.report.full(),
+            |span| request::indexed_range(&effective, unit.report.effective_text(), span),
             |segment| {
-                let text = unit.source_for(segment.file.as_deref())?;
+                let (text, index) = unit.source_for(segment.file.as_deref())?;
                 if segment.span.is_empty() {
                     return None;
                 }
                 text.get(segment.span.start as usize..segment.span.end as usize)?;
-                let normalized = normalize_newlines(text);
-                let mut location = json!({"range":range_json(segment.span, &normalized)});
+                let mut location =
+                    json!({"range":request::indexed_range(index, text, segment.span)});
                 if let Some(file) = unit.map_uri(segment.file.as_deref()) {
                     location["file"] = json!(file);
                 } else if segment.file.is_some() {
@@ -473,9 +480,9 @@ fn expand_with_unit(unit: &McpUnit) -> Value {
         result["n_equations"] = json!(0);
     }
     if has_heterogeneous {
-        result["n_aggregate_equations"] = json!(unit.report.aggregate_origins.len());
+        result["n_aggregate_equations"] = json!(unit.report.aggregate_origins().len());
         result["n_heterogeneous_equations"] =
-            json!(unit.report.n_equations - unit.report.aggregate_origins.len());
+            json!(unit.report.n_equations() - unit.report.aggregate_origins().len());
         result["heterogeneity_dimensions"] = Value::Array(
             heterogeneous_dimension_names(&unit.model)
                 .into_iter()
@@ -483,7 +490,7 @@ fn expand_with_unit(unit: &McpUnit) -> Value {
                     let name = unit.model.name(dimension);
                     let count = unit
                         .report
-                        .origins
+                        .origins()
                         .iter()
                         .filter(|origin| origin.dimension.as_deref() == Some(name))
                         .count();
@@ -570,12 +577,68 @@ thread_local! {
     static EQUATION_ROW_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Transport adapters borrow a snapshot when available. Direct calls retain
+// the same lazy per-document indexes used by parsing and include lookup.
+#[derive(Clone)]
+struct UnitText {
+    text: Arc<String>,
+    lines: crate::engine::language::span::SourceLines,
+}
+
+impl UnitText {
+    fn indexed(&self) -> (&str, &LineIndex) {
+        let index = self
+            .lines
+            .get_or_init(|| Arc::new(LineIndex::written(&self.text)));
+        (&self.text, index)
+    }
+}
+
+enum UnitSources<'a> {
+    Checked(&'a source::SourceSnapshot),
+    Direct {
+        root: UnitText,
+        files: BTreeMap<String, UnitText>,
+    },
+}
+
+impl UnitSources<'_> {
+    fn exact(&self, file: Option<&str>) -> Option<(&str, &LineIndex)> {
+        match self {
+            Self::Checked(snapshot) => {
+                let key = file.unwrap_or(&snapshot.root);
+                Some((snapshot.sources.get(key)?, snapshot.line_indexes.get(key)?))
+            }
+            Self::Direct { root, files } => Some(match file {
+                Some(file) => files.get(file)?.indexed(),
+                None => root.indexed(),
+            }),
+        }
+    }
+
+    fn caller_name<'a>(&'a self, file: &'a str) -> &'a str {
+        fn resolve<'a, T>(files: &'a BTreeMap<String, T>, file: &'a str) -> &'a str {
+            if files.contains_key(file) {
+                return file;
+            }
+            use crate::engine::workspace::include_resolver::supplied_path_key;
+            let key = supplied_path_key(file);
+            files
+                .keys()
+                .find(|name| supplied_path_key(name) == key)
+                .map_or(file, String::as_str)
+        }
+        match self {
+            Self::Checked(snapshot) => resolve(&snapshot.sources, file),
+            Self::Direct { files, .. } => resolve(files, file),
+        }
+    }
+}
+
 struct McpUnit<'a> {
-    model: Cow<'a, Model>,
-    report: Cow<'a, ExpandReport>,
-    raw: String,
-    files: Option<HashMap<String, String>>,
-    sources: HashMap<String, String>,
+    model: Arc<Model>,
+    report: Arc<crate::engine::workspace::ReportSnapshot>,
+    sources: UnitSources<'a>,
     root_file: Option<String>,
     revision: String,
     complete: bool,
@@ -611,11 +674,11 @@ impl McpUnit<'_> {
                 let origin = if code == "E061" {
                     Some((self.root_file.as_deref(), span))
                 } else {
-                    self.files.is_none().then_some((None, span))
+                    self.root_file.is_none().then_some((None, span))
                 };
                 if let Some((file, span)) = origin {
-                    if let Some(text) = self.source_for(file) {
-                        row["range"] = range_json(span, text);
+                    if let Some((text, index)) = self.source_for(file) {
+                        row["range"] = request::indexed_range(index, text, span);
                     }
                     if let Some(file) = self.map_uri(file) {
                         row["file"] = json!(file);
@@ -636,18 +699,30 @@ impl McpUnit<'_> {
 
     fn free(file_content: &str) -> Self {
         use std::hash::{Hash, Hasher};
-        let report = expand_report(file_content);
+        let (model, report) = parse_and_expand(file_content);
         let includes_complete =
             crate::engine::language::macro_expand::required_includes_complete(file_content);
         let complete = report.navigation_complete && includes_complete;
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         file_content.hash(&mut hash);
+        let root = if let Some(source) = &model.macro_source {
+            UnitText {
+                text: Arc::clone(&source.original),
+                lines: Arc::clone(&source.lines),
+            }
+        } else {
+            UnitText {
+                text: Arc::new(file_content.to_owned()),
+                lines: Default::default(),
+            }
+        };
         Self {
-            model: Cow::Owned(parse(file_content)),
-            report: Cow::Owned(report),
-            raw: normalize_newlines(file_content),
-            files: None,
-            sources: HashMap::new(),
+            model: Arc::new(model),
+            report: Arc::new(crate::engine::workspace::ReportSnapshot::new(report)),
+            sources: UnitSources::Direct {
+                root,
+                files: BTreeMap::new(),
+            },
             root_file: None,
             revision: format!("{:016x}", hash.finish()),
             complete,
@@ -661,44 +736,30 @@ impl McpUnit<'_> {
         let mut ws = supplied_workspace(&workspace_files);
         let revision = ws.input_revision(active).unwrap_or_default();
         let model = ws
-            .get_effective_model(active)
-            .cloned()
-            .unwrap_or_else(|| parse(file_content));
-        let report = ws
-            .expand_report(active)
-            .cloned()
-            .unwrap_or_else(|| ExpandReport {
-                model_map: Default::default(),
-                complete: false,
-                navigation_complete: false,
-                effective_text: String::new(),
-                navigation: Vec::new(),
-                n_equations: 0,
-                origins: Vec::new(),
-                aggregate_origins: Vec::new(),
-                heterogeneous_origins: Vec::new(),
-                aggregate_row_origins: Vec::new(),
-                heterogeneous_row_origins: Vec::new(),
-                macro_messages: Vec::new(),
-            });
-        let mut sources = HashMap::new();
+            .effective_model_snapshot(active)
+            .unwrap_or_else(|| Arc::new(parse(file_content)));
+        let report = ws.capture_report(active).unwrap_or_default();
         let includes_complete = ws.includes_complete(active);
-        let complete =
-            report.navigation_complete && includes_complete && ws.input_snapshot_is_current(active);
+        let complete = report.navigation_complete()
+            && includes_complete
+            && ws.input_snapshot_is_current(active);
         let reasons = (!complete).then(|| {
             comparison_incomplete_reasons(&mut ws, active, &model, Some(&workspace_files))
         });
-        for uri in ws.document_uris() {
-            if let Some(src) = ws.get_source(&uri) {
-                sources.insert(uri, src.to_string());
-            }
-        }
+        let files: BTreeMap<_, _> = workspace_files
+            .into_iter()
+            .map(|(file, text)| {
+                let (text, lines) = ws
+                    .written_input(&file)
+                    .unwrap_or_else(|| (Arc::new(text), Default::default()));
+                (file, UnitText { text, lines })
+            })
+            .collect();
+        let root = files[active].clone();
         Self {
-            model: Cow::Owned(model),
-            report: Cow::Owned(report),
-            raw: normalize_newlines(file_content),
-            files: Some(workspace_files),
-            sources,
+            model,
+            report,
+            sources: UnitSources::Direct { root, files },
             root_file: Some(active.to_string()),
             revision,
             complete,
@@ -707,44 +768,31 @@ impl McpUnit<'_> {
         }
     }
 
-    fn source_for(&self, origin_uri: Option<&str>) -> Option<&str> {
-        match origin_uri {
-            None => Some(self.raw.as_str()),
-            Some(uri) => {
-                if let Some(src) = self.sources.get(uri) {
-                    return Some(src.as_str());
-                }
-                let files = self.files.as_ref()?;
-                files
-                    .iter()
-                    .find(|(name, _)| {
-                        crate::engine::workspace::include_resolver::supplied_path_key(name)
-                            == crate::engine::workspace::include_resolver::supplied_path_key(uri)
-                    })
-                    .map(|(_, content)| content.as_str())
-            }
-        }
+    fn source_for(&self, file: Option<&str>) -> Option<(&str, &LineIndex)> {
+        self.sources.exact(file).or_else(|| {
+            let name = self.sources.caller_name(file?);
+            self.sources.exact(Some(name))
+        })
     }
 
-    fn map_uri(&self, origin_uri: Option<&str>) -> Option<String> {
-        let uri = origin_uri?;
-        let files = self.files.as_ref()?;
-        Some(related_file_path(Path::new(uri), files))
+    fn map_uri(&self, file: Option<&str>) -> Option<String> {
+        self.root_file.as_ref()?;
+        Some(self.sources.caller_name(file?).to_owned())
     }
 }
 
 fn origin_for<'a>(unit: &'a McpUnit<'_>, index: usize) -> Option<&'a EquationOrigin> {
     unit.report
-        .aggregate_origins
+        .aggregate_origins()
         .get(index)
         .filter(|origin| origin.scope_index == index)
 }
 
 fn attach_origin(target: &mut Value, origin: &EquationOrigin, unit: &McpUnit) {
-    let Some(src) = unit.source_for(origin.origin_uri.as_deref()) else {
+    let Some((src, index)) = unit.source_for(origin.origin_uri.as_deref()) else {
         return;
     };
-    target["origin"] = range_json(origin.origin_span, src);
+    target["origin"] = request::indexed_range(index, src, origin.origin_span);
     if let Some(uri) = unit.map_uri(origin.origin_uri.as_deref()) {
         target["origin_uri"] = json!(uri);
     }
@@ -774,8 +822,8 @@ fn publish_origin_frames_json(frames: &[Value]) -> bool {
 }
 
 fn origin_frame_json(frame: &OriginFrame, unit: &McpUnit) -> Option<Value> {
-    let src = unit.source_for(frame.origin_uri.as_deref())?;
-    let mut v = range_json(frame.origin_span, src);
+    let (src, index) = unit.source_for(frame.origin_uri.as_deref())?;
+    let mut v = request::indexed_range(index, src, frame.origin_span);
     v["kind"] = json!(frame.kind);
     if let Some(variable) = &frame.variable {
         v["variable"] = json!(variable);
@@ -797,15 +845,15 @@ fn macro_messages_json(
         messages
             .iter()
             .map(|message| {
-                let text = message
-                    .file
-                    .as_deref()
-                    .and_then(|file| unit.sources.get(file).map(String::as_str))
-                    .unwrap_or(unit.raw.as_str());
+                let (text, index) = unit
+                    .sources
+                    .exact(message.file.as_deref())
+                    .or_else(|| unit.sources.exact(None))
+                    .expect("unit has root text");
                 let mut row = json!({
                     "kind": message.kind,
                     "message": message.message,
-                    "location": range_json(message.span, text),
+                    "location": request::indexed_range(index, text, message.span),
                 });
                 if let Some(file) = &message.file {
                     row["file"] = json!(file);
@@ -814,18 +862,6 @@ fn macro_messages_json(
             })
             .collect::<Vec<_>>()
     )
-}
-
-fn range_json(span: Span, text: &str) -> Value {
-    let index = LineIndex::new(text);
-    let start = index.position(text, span.start);
-    let end = index.position(text, span.end);
-    json!({
-        "line": start.line + 1,
-        "column": start.character + 1,
-        "end_line": end.line + 1,
-        "end_column": end.character + 1,
-    })
 }
 
 /// Shared structural and semantic comparison JSON, without solver results.
@@ -971,10 +1007,14 @@ fn comparison_incomplete_reasons(
             .map(|cause| {
                 let mut reason = cause.outcome_json();
                 let location = |site: &crate::engine::workspace::IncludeSite| {
-                    let text = workspace.source_for_normalized_key(&site.file)?;
-                    let mut result = json!({"range":range_json(site.span, text)});
+                    let (text, lines) = workspace.written_input(&site.file)?;
+                    let input = UnitText { text, lines };
+                    let (text, index) = input.indexed();
+                    let mut result =
+                        json!({"range":request::indexed_range(index, text, site.span)});
                     if let Some(files) = files {
-                        result["file"] = json!(related_file_path(Path::new(&site.file), files));
+                        result["file"] =
+                            json!(related_file_path(Path::new(&site.file), files.keys()));
                     }
                     Some(result)
                 };
@@ -1201,15 +1241,14 @@ fn related_files_in_workspace(active_file: &str, files: &HashMap<String, String>
         .unwrap_or_default();
 
     related_files_json(&includes, &companions, |path| {
-        related_file_path(path, files)
+        related_file_path(path, files.keys())
     })
 }
 
-fn related_file_path(resolved: &Path, files: &HashMap<String, String>) -> String {
+fn related_file_path<'a>(resolved: &Path, mut names: impl Iterator<Item = &'a String>) -> String {
     let key =
         crate::engine::workspace::include_resolver::supplied_path_key(&resolved.to_string_lossy());
-    files
-        .keys()
+    names
         .find(|orig| crate::engine::workspace::include_resolver::supplied_path_key(orig) == key)
         .cloned()
         .unwrap_or_else(|| resolved.to_string_lossy().into_owned())
@@ -1240,7 +1279,7 @@ pub async fn run_stdio() {
 }
 
 fn diagnostics_to_json(text: &str, diags: &[Diagnostic]) -> Vec<McpDiagnostic> {
-    let index = LineIndex::new(text);
+    let index = LineIndex::written(text);
     diags
         .iter()
         .filter(|d| !is_dropped_code(&d.code))
@@ -1267,60 +1306,117 @@ fn diagnostics_to_json_with_origins(
     set: &crate::engine::diagnostics::DiagnosticSet,
     files: &HashMap<String, String>,
 ) -> Vec<McpDiagnostic> {
-    set.diagnostics
-        .iter()
-        .enumerate()
-        .filter(|(_, diag)| !is_dropped_code(&diag.code))
-        .map(|(i, diag)| {
-            let owner = set.origins.get(i).and_then(Option::as_ref);
-            let (text, file, span) = match owner {
-                Some(owner) => {
-                    let key = files.keys().find(|key| {
-                        crate::engine::workspace::include_resolver::normalize_uri(key) == owner.file
-                    });
-                    (
-                        owner.text.as_ref(),
-                        (owner.file != set.root)
-                            .then(|| key.cloned().unwrap_or_else(|| owner.file.clone())),
-                        owner.span,
-                    )
-                }
-                None => (root_text, None, diag.span),
-            };
-            let index = LineIndex::new(text);
-            let start = index.position(text, span.start);
-            let end = index.position(text, span.end);
-            McpDiagnostic {
-                file,
-                line: start.line + 1,
-                column: start.character + 1,
-                end_line: end.line + 1,
-                end_column: end.character + 1,
-                severity: mcp_severity(diag.severity).to_string(),
-                code: diag.code.clone(),
-                message: diag.message.clone(),
-                related: related_json(diag, root_text, |file| {
-                    Some(
-                        files
-                            .keys()
-                            .find(|key| normalize_uri(key) == file)
-                            .cloned()
-                            .unwrap_or_else(|| file.to_string()),
-                    )
-                }),
-            }
-        })
-        .collect()
+    DiagnosticView::new(root_text, set, files.keys()).all()
 }
 
+/// One mapper for a checked root. Filtering needs only written file names.
+/// Coordinates are resolved only for emitted diagnostics, once per source.
+struct DiagnosticView<'a> {
+    root_text: &'a str,
+    set: &'a crate::engine::diagnostics::DiagnosticSet,
+    keys: Vec<&'a str>,
+    aliases: std::cell::OnceCell<HashMap<String, &'a str>>,
+    snapshot: Option<&'a source::SourceSnapshot>,
+    indexes: HashMap<&'a str, Cow<'a, LineIndex>>,
+}
+
+impl<'a> DiagnosticView<'a> {
+    fn new(
+        root_text: &'a str,
+        set: &'a crate::engine::diagnostics::DiagnosticSet,
+        keys: impl Iterator<Item = &'a String>,
+    ) -> Self {
+        Self {
+            root_text,
+            set,
+            keys: keys.map(String::as_str).collect(),
+            aliases: std::cell::OnceCell::new(),
+            snapshot: None,
+            indexes: HashMap::new(),
+        }
+    }
+
+    fn for_snapshot(
+        snapshot: &'a source::SourceSnapshot,
+        set: &'a crate::engine::diagnostics::DiagnosticSet,
+    ) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            ..Self::new(&snapshot.raw, set, snapshot.sources.keys())
+        }
+    }
+
+    fn alias<'b>(&'b self, file: &'b str) -> &'b str {
+        self.aliases
+            .get_or_init(|| {
+                let mut aliases = HashMap::new();
+                for &key in &self.keys {
+                    aliases.entry(normalize_uri(key)).or_insert(key);
+                }
+                aliases
+            })
+            .get(file)
+            .copied()
+            .unwrap_or(file)
+    }
+
+    fn file(&self, index: usize) -> Option<&str> {
+        let owner = self.set.origins.get(index)?.as_ref()?;
+        (owner.file != self.set.root).then(|| self.alias(&owner.file))
+    }
+
+    fn project(&mut self, index: usize) -> McpDiagnostic {
+        let diag = &self.set.diagnostics[index];
+        let file = self.file(index).map(str::to_owned);
+        let (key, text, span) = match self.set.origins.get(index).and_then(Option::as_ref) {
+            Some(owner) => (owner.file.as_str(), owner.text.as_ref(), owner.span),
+            None => (self.set.root.as_str(), self.root_text, diag.span),
+        };
+        let lines = self.indexes.entry(key).or_insert_with(|| {
+            if let Some(snapshot) = self.snapshot {
+                let source = file.as_deref().unwrap_or(&snapshot.root);
+                if snapshot.text(Some(source)) == Some(text)
+                    && let Some(lines) = snapshot.line_indexes.get(source)
+                {
+                    return Cow::Borrowed(lines);
+                }
+            }
+            Cow::Owned(LineIndex::written(text))
+        });
+        let start = lines.position(text, span.start);
+        let end = lines.position(text, span.end);
+        McpDiagnostic {
+            file,
+            line: start.line + 1,
+            column: start.character + 1,
+            end_line: end.line + 1,
+            end_column: end.character + 1,
+            severity: mcp_severity(diag.severity).to_string(),
+            code: diag.code.clone(),
+            message: diag.message.clone(),
+            related: related_json(diag, self.root_text, |file| {
+                Some(self.alias(file).to_owned())
+            }),
+        }
+    }
+
+    fn all(mut self) -> Vec<McpDiagnostic> {
+        self.set
+            .diagnostics
+            .iter()
+            .enumerate()
+            .filter(|(_, diagnostic)| !is_dropped_code(&diagnostic.code))
+            .map(|(index, _)| self.project(index))
+            .collect()
+    }
+}
 pub(crate) fn related_json(
     diag: &Diagnostic,
     text: &str,
     alias: impl Fn(&str) -> Option<String>,
 ) -> Vec<Value> {
     let location = |site: &crate::engine::diagnostics::DiagnosticOrigin| {
-        let normalized = normalize_newlines(&site.text);
-        let index = LineIndex::new(&normalized);
+        let index = LineIndex::written(&site.text);
         let start = index.position(&site.text, site.span.start);
         let end = index.position(&site.text, site.span.end);
         let mut row = json!({"line":start.line+1,"column":start.character+1,"end_line":end.line+1,"end_column":end.character+1});
@@ -1418,7 +1514,7 @@ pub fn dynare_extract(
     tags: &HashMap<String, String>,
     dimension: Option<&str>,
 ) -> Result<Value, &'static str> {
-    let request = ExtractRequest {
+    let mut request = ExtractRequest {
         file_content: file_content.to_string(),
         active_file: active_file.map(str::to_string),
         files: files
@@ -1438,11 +1534,36 @@ pub fn dynare_extract(
     match extract(&request) {
         Err(ExtractError::EmptySelector) => Err(EMPTY_SELECTOR),
         Ok(result) => {
-            let overlaid = active_file
-                .zip(nonempty_map(files))
-                .map(|(active, map)| overlay_files(file_content, active, map));
-            let files = overlaid.as_ref().or(files);
-            Ok(extract_json(&result, file_content, files))
+            // Direct library callers do not have a checked source snapshot.
+            // Reuse the caller map and build an index only on its first use.
+            if let Some(active) = active_file.filter(|_| !request.files.is_empty()) {
+                request
+                    .files
+                    .insert(active.to_owned(), request.file_content);
+            }
+            let mut indexes = BTreeMap::new();
+            Ok(extract_json(&result, false, |file, span| {
+                let (written, entry) = match (file, files) {
+                    (Some(file), Some(_)) => {
+                        let key = extraction_key(&request.files, file);
+                        (
+                            key,
+                            key.and_then(|key| request.files.get_key_value(key))
+                                .map(|(key, text)| (Some(key.as_str()), text.as_str())),
+                        )
+                    }
+                    _ => (file, Some((None, file_content))),
+                };
+                let range = entry
+                    .filter(|(_, text)| span_fits(text, span))
+                    .map(|(key, text)| {
+                        let index = indexes
+                            .entry(key)
+                            .or_insert_with(|| LineIndex::written(text));
+                        request::indexed_range(index, text, span)
+                    });
+                extract_location(written, range)
+            }))
         }
     }
 }
@@ -1497,8 +1618,8 @@ fn workspace_diagnose_message(err: WorkspaceDiagnoseError) -> &'static str {
 
 fn extract_json(
     result: &ExtractResult,
-    file_content: &str,
-    files: Option<&HashMap<String, String>>,
+    text_response: bool,
+    mut location: impl FnMut(Option<&str>, Span) -> Value,
 ) -> Value {
     let selected_equations: Vec<Value> = result
         .selected_equations
@@ -1517,59 +1638,48 @@ fn extract_json(
     let origins: Vec<Value> = result
         .origins
         .iter()
-        .map(|origin| extract_origin_json(origin, file_content, files))
+        .map(|origin| {
+            let mut row = extract_origin_json(origin, &mut location);
+            // Text-mode MCP clients receive an explicit null for an absent
+            // stack. File maps and direct library calls omit the field.
+            if text_response && origin.frames.is_empty() {
+                row["frames"] = Value::Null;
+            }
+            row
+        })
         .collect();
     let omitted_context: Vec<Value> = result
         .omitted_context
         .iter()
         .map(|item| json!({ "kind": item.kind, "detail": item.detail }))
         .collect();
-    json!({
+    let mut data = json!({
         "status": extract_status(result.status),
         "fragment": result.fragment,
-        "selected_equations": selected_equations,
-        "origins": origins,
-        "omitted_context": omitted_context,
         "explanation": result.explanation,
-    })
+    });
+    data["selected_equations"] = Value::Array(selected_equations);
+    data["origins"] = Value::Array(origins);
+    data["omitted_context"] = Value::Array(omitted_context);
+    data
 }
 
 fn extract_origin_json(
     origin: &crate::engine::editing::extract::ExtractOrigin,
-    file_content: &str,
-    files: Option<&HashMap<String, String>>,
+    location: &mut dyn FnMut(Option<&str>, Span) -> Value,
 ) -> Value {
-    let text = extract_source(origin.file.as_deref(), file_content, files);
-    let mut value = match text {
-        Some(text) if span_fits(text, origin.span) => range_json(origin.span, text),
-        _ => json!({
-            "line": null,
-            "column": null,
-            "end_line": null,
-            "end_column": null,
-        }),
-    };
+    let mut value = location(origin.file.as_deref(), origin.span);
     value["domain"] = json!(domain_name(origin.domain));
     value["dimension"] = json!(origin.dimension);
     value["index"] = json!(origin.index);
     value["role"] = json!(role_name(origin.role));
-    value["file"] = json!(extract_caller_file(origin.file.as_deref(), files));
     if !origin.frames.is_empty() {
-        value["frames"] = json!(
+        value["frames"] = Value::Array(
             origin
                 .frames
                 .iter()
                 .map(|frame| {
-                    let frame_text = extract_source(frame.file.as_deref(), file_content, files);
-                    let mut row = match frame_text {
-                        Some(text) if span_fits(text, frame.span) => range_json(frame.span, text),
-                        _ => json!({
-                            "line": null,
-                            "column": null,
-                            "end_line": null,
-                            "end_column": null,
-                        }),
-                    };
+                    let mut row = location(frame.file.as_deref(), frame.span);
                     row["kind"] = json!(frame.kind);
                     if let Some(variable) = &frame.variable {
                         row["variable"] = json!(variable);
@@ -1577,10 +1687,9 @@ fn extract_origin_json(
                     if let Some(value) = &frame.value {
                         row["value"] = json!(value);
                     }
-                    row["file"] = json!(extract_caller_file(frame.file.as_deref(), files));
                     row
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
         );
     }
     value
@@ -1591,47 +1700,23 @@ fn span_fits(text: &str, span: Span) -> bool {
     end <= text.len() && text.is_char_boundary(span.start as usize) && text.is_char_boundary(end)
 }
 
-fn extract_source<'a>(
-    file: Option<&str>,
-    file_content: &'a str,
-    files: Option<&'a HashMap<String, String>>,
-) -> Option<&'a str> {
-    let Some(file) = file else {
-        return Some(file_content);
-    };
-    let Some(files) = files else {
-        return Some(file_content);
-    };
-    if let Some(text) = files.get(file) {
-        return Some(text);
-    }
-    let wanted = normalize_uri(file);
-    let mut hits = files.iter().filter(|(key, _)| normalize_uri(key) == wanted);
-    let first = hits.next()?;
-    if hits.next().is_some() {
-        return None;
-    }
-    Some(first.1)
+fn extract_location(file: Option<&str>, range: Option<Value>) -> Value {
+    let mut row = range
+        .unwrap_or_else(|| json!({"line":null,"column":null,"end_line":null,"end_column":null}));
+    row["file"] = json!(file);
+    row
 }
 
-fn extract_caller_file(
-    file: Option<&str>,
-    files: Option<&HashMap<String, String>>,
-) -> Option<String> {
-    let file = file?;
-    let Some(files) = files else {
-        return Some(file.to_string());
-    };
+/// Prefer the exact caller spelling. A missing alias omits the filename;
+/// ambiguous aliases keep the original spelling without claiming a range.
+fn extraction_key<'a, T>(files: &'a BTreeMap<String, T>, file: &'a str) -> Option<&'a str> {
     if files.contains_key(file) {
-        return Some(file.to_string());
+        return Some(file);
     }
     let wanted = normalize_uri(file);
     let mut hits = files.keys().filter(|key| normalize_uri(key) == wanted);
     let first = hits.next()?;
-    if hits.next().is_some() {
-        return Some(file.to_string());
-    }
-    Some(first.clone())
+    Some(if hits.next().is_some() { file } else { first })
 }
 
 fn extract_status(status: ExtractStatus) -> &'static str {
@@ -2011,6 +2096,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_include_reasons_use_the_indexes_of_their_own_files() {
+        // Projecting a comparison failure used to reindex each file in
+        // every include chain even after the same request read that input.
+        use crate::engine::language::span::INDEXED_BYTES;
+        for newline in ["\n", "\r\n", "\r"] {
+            let files = HashMap::from([
+                (
+                    "root.mod".to_owned(),
+                    format!("// 🦉{newline}@#include \"one.inc\"{newline}"),
+                ),
+                (
+                    "one.inc".to_owned(),
+                    format!("// one{newline}{newline}@#include \"missing.inc\"{newline}"),
+                ),
+            ]);
+            let mut workspace = supplied_workspace(&files);
+            let model = workspace.effective_model_snapshot("root.mod").unwrap();
+            for (file, text) in &files {
+                workspace.written_index(file, text);
+            }
+            INDEXED_BYTES.set(0);
+            let reasons =
+                comparison_incomplete_reasons(&mut workspace, "root.mod", &model, Some(&files));
+            let row = &reasons[0];
+            assert_eq!(row["file"], "one.inc", "{row}");
+            assert_eq!(row["range"]["line"], 3);
+            assert_eq!(row["include_chain"][0]["file"], "root.mod");
+            assert_eq!(row["include_chain"][0]["range"]["line"], 2);
+            assert_eq!(INDEXED_BYTES.get(), 0);
+        }
+    }
+
+    #[test]
+    fn direct_queries_index_each_written_input_and_effective_text_once() {
+        // Navigation rebuilt both indexes at every equation and normalized
+        // the file again at each target. Keep byte-preserving CR handling.
+        use crate::engine::language::span::INDEXED_BYTES;
+        for newline in ["\n", "\r\n", "\r"] {
+            let body: String = (0..48).map(|i| format!("y=y(-1)+{i};\n")).collect();
+            let text = format!("// 🦉\nvar y;\nmodel;\n{body}end;\n").replace('\n', newline);
+            let root = "@#include \"body.inc\"\n";
+            let files = HashMap::from([
+                ("root.mod".to_string(), "stale".to_string()),
+                ("body.inc".to_string(), text.clone()),
+            ]);
+            for unit in [
+                McpUnit::free(&text),
+                McpUnit::mapped(root, "root.mod", &files),
+            ] {
+                INDEXED_BYTES.set(0);
+                let expanded = expand_with_unit(&unit);
+                let origins = expanded["origins"].as_array().unwrap();
+                assert_eq!(origins.len(), 48);
+                for (i, row) in origins.iter().enumerate() {
+                    assert_eq!(row["origin"]["line"], 4 + i);
+                    assert_eq!(row["origin"]["column"], 1);
+                }
+                let limit = text.len() + root.len() + unit.report.effective_text().len();
+                assert!(
+                    INDEXED_BYTES.get() <= limit,
+                    "{} > {limit}",
+                    INDEXED_BYTES.get()
+                );
+                INDEXED_BYTES.set(0);
+                let rows = equations_with_unit(&unit, None, None);
+                assert_eq!(rows["equations"].as_array().unwrap().len(), origins.len());
+                assert_eq!(INDEXED_BYTES.get(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn compare_modes_are_exclusive_and_require_explicit_inputs() {
         let repository_path = std::env::temp_dir()
             .join("models")
@@ -2098,11 +2255,38 @@ mod tests {
 
     #[test]
     fn input_schemas_use_the_offline_compatible_draft() {
-        for tool in canonical::advertised_tools(true) {
-            assert_eq!(
-                tool.input_schema.get("$schema"),
-                Some(&json!("http://json-schema.org/draft-07/schema#"))
-            );
+        // A newer schema dialect or a dangling definition can silently drop
+        // a tool from native offline discovery. Resolve every generated link
+        // in the schema of the tool advertising it, in both protocol modes.
+        fn check_links(root: &serde_json::Value, node: &serde_json::Value) {
+            match node {
+                serde_json::Value::Object(object) => {
+                    if let Some(reference) = object.get("$ref") {
+                        let pointer = reference
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix('#')
+                            .unwrap_or_else(|| panic!("external reference {reference}"));
+                        assert!(root.pointer(pointer).is_some(), "missing {reference}");
+                    }
+                    for child in object.values() {
+                        check_links(root, child);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        check_links(root, child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for structured in [false, true] {
+            for tool in canonical::advertised_tools(structured) {
+                let root = serde_json::Value::Object((*tool.input_schema).clone());
+                assert_eq!(root["$schema"], "http://json-schema.org/draft-07/schema#");
+                check_links(&root, &root);
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::source::{RequestControl, ReusableSource, SourceInput, SourceSnapshot};
+use super::source::{RequestControl, ReusableSource, SourceError, SourceInput, SourceSnapshot};
 use crate::engine::analysis_configuration::AnalysisConfiguration;
 use crate::engine::comparison::compare_navigation::PreparedComparison;
 use crate::retained_memory::{self as memory, Owner, Scope};
@@ -112,6 +112,11 @@ pub(super) fn reset_work() {
     #[cfg(any(test, feature = "mcp-perf"))]
     {
         crate::engine::language::parser::PARSE_EXPANDED_BUILDS.with(|count| count.set(0));
+        crate::engine::analysis::named_callbacks::CALLBACK_BUILDS.with(|count| count.set(0));
+        crate::engine::analysis::symbols::SEMANTIC_CAPTURES.with(|count| count.set(0));
+        crate::engine::analysis::assignment_values::ASSIGNMENT_TRACES.set(0);
+        crate::engine::diagnostics::ORIGIN_CHECKS.with(|count| count.set(0));
+        crate::engine::diagnostics::check_parse::PARSE_CHECKS.with(|count| count.set(0));
         crate::engine::workspace::INPUT_FILE_READS.with(|count| count.set(0));
     }
 }
@@ -120,6 +125,11 @@ fn work() -> Value {
     #[cfg(any(test, feature = "mcp-perf"))]
     {
         json!({"parse_builds":crate::engine::language::parser::PARSE_EXPANDED_BUILDS.with(std::cell::Cell::get),
+        "callback_builds":crate::engine::analysis::named_callbacks::CALLBACK_BUILDS.with(std::cell::Cell::get),
+        "semantic_captures":crate::engine::analysis::symbols::SEMANTIC_CAPTURES.with(std::cell::Cell::get),
+        "assignment_traces":crate::engine::analysis::assignment_values::ASSIGNMENT_TRACES.get(),
+        "origin_checks":crate::engine::diagnostics::ORIGIN_CHECKS.with(std::cell::Cell::get),
+        "parse_checks":crate::engine::diagnostics::check_parse::PARSE_CHECKS.with(std::cell::Cell::get),
         "input_checks":crate::engine::workspace::INPUT_FILE_READS.with(std::cell::Cell::get)})
     }
     #[cfg(not(any(test, feature = "mcp-perf")))]
@@ -144,7 +154,6 @@ struct Limits {
     bytes: usize,
     entries: usize,
     idle: Duration,
-    min_comparison_time: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -152,7 +161,6 @@ impl Default for Limits {
             bytes: 128 * 1024 * 1024,
             entries: 4,
             idle: Duration::from_secs(30),
-            min_comparison_time: Duration::from_millis(20),
         }
     }
 }
@@ -162,18 +170,64 @@ struct Entry {
     source: ReusableSource,
     comparison: Option<RetainedComparison>,
     owner: Arc<Owner>,
+    paired: Option<Box<PairedSource>>,
     used: Instant,
+}
+
+// A comparison can join two already checked, independently allocated
+// sources. Either model may grow lazy facts under the active owner.
+// Lease, charge and retire both together. Pairs cannot form chains.
+struct PairedSource {
+    key: String,
+    source: ReusableSource,
+    owner: Arc<Owner>,
+}
+
+impl Entry {
+    fn slots(&self) -> usize {
+        1 + usize::from(self.paired.is_some())
+    }
+
+    fn charge(&self) -> usize {
+        self.owner
+            .bytes()
+            .saturating_add(self.paired.as_ref().map_or(0, |other| other.owner.bytes()))
+    }
+
+    fn matches(&self, key: &str) -> bool {
+        self.key == key || self.paired.as_ref().is_some_and(|other| other.key == key)
+    }
+
+    fn overlaps(&self, entry: &Self) -> bool {
+        self.matches(&entry.key)
+            || entry
+                .paired
+                .as_ref()
+                .is_some_and(|other| self.matches(&other.key))
+    }
 }
 
 struct RetainedComparison {
     revisions: [String; 2],
     value: PreparedComparison,
+    after: Option<AfterSeed>,
+}
+
+pub(super) struct AfterSeed {
+    key: String,
+    pub(super) source: ReusableSource,
 }
 struct State {
     entries: Vec<Entry>,
     closed: bool,
     retiring: usize,
     retiring_bytes: usize,
+}
+
+impl State {
+    fn slots(&self) -> usize {
+        self.entries.iter().map(Entry::slots).sum()
+    }
 }
 
 struct Retirement {
@@ -217,7 +271,7 @@ impl Store {
     fn charge(&self, state: &State) -> usize {
         state.entries.iter().fold(
             self.owner.bytes().saturating_add(state.retiring_bytes),
-            |bytes, entry| bytes.saturating_add(entry.owner.bytes()),
+            |bytes, entry| bytes.saturating_add(entry.charge()),
         )
     }
 
@@ -227,19 +281,36 @@ impl Store {
         }
     }
 
-    fn take(&self, key: &str) -> Option<Entry> {
+    fn take(&self, key: &str, allow_pair: bool) -> Option<Entry> {
         self.expire();
         let mut state = self.locked();
         if state.closed {
             return None;
         }
-        let index = state.entries.iter().position(|entry| entry.key == key)?;
-        Some(state.entries.remove(index))
+        let index = state
+            .entries
+            .iter()
+            .position(|entry| (allow_pair || entry.paired.is_none()) && entry.matches(key))?;
+        let mut entry = state.entries.remove(index);
+        drop(state);
+        if entry.key != key {
+            let other = entry.paired.as_mut().expect("matched the paired source");
+            std::mem::swap(&mut entry.key, &mut other.key);
+            std::mem::swap(&mut entry.source, &mut other.source);
+            // A prepared graph was checked for the old Before input.
+            drop(entry.comparison.take());
+        }
+        Some(entry)
     }
 
     fn publish(&self, mut entry: Entry) -> bool {
-        // Preserve the ordinary source entry when the optional comparison exceeds
-        // the connection budget on its own. Drop the graph before taking the store lock.
+        // Shed the second source first, then the graph. The ordinary source
+        // can still serve other tools. Drop large values outside the store lock.
+        if !self.entry_fits(&entry)
+            && let Some(comparison) = &mut entry.comparison
+        {
+            drop(comparison.after.take());
+        }
         if !self.entry_fits(&entry) {
             drop(entry.comparison.take());
         }
@@ -254,17 +325,17 @@ impl Store {
             {
                 return false;
             }
-            if let Some(index) = state.entries.iter().position(|old| old.key == entry.key) {
+            while let Some(index) = state.entries.iter().position(|old| old.overlaps(&entry)) {
                 retired.push(state.entries.remove(index));
             }
             while !state.entries.is_empty()
-                && (state.entries.len() >= self.limits.entries
-                    || self.charge(&state).saturating_add(entry.owner.bytes()) > self.limits.bytes)
+                && (state.slots() + entry.slots() > self.limits.entries
+                    || self.charge(&state).saturating_add(entry.charge()) > self.limits.bytes)
             {
                 retired.push(state.entries.remove(0));
             }
             if retired.is_empty() {
-                if state.entries.len() >= self.limits.entries {
+                if state.slots() + entry.slots() > self.limits.entries {
                     return false;
                 }
                 state.entries.push(entry);
@@ -277,8 +348,9 @@ impl Store {
         if state.closed
             || state.retiring > 0
             || !memory::installed()
-            || state.entries.len() >= self.limits.entries
-            || self.charge(&state).saturating_add(entry.owner.bytes()) > self.limits.bytes
+            || state.entries.iter().any(|old| old.overlaps(&entry))
+            || state.slots() + entry.slots() > self.limits.entries
+            || self.charge(&state).saturating_add(entry.charge()) > self.limits.bytes
         {
             return false;
         }
@@ -287,13 +359,13 @@ impl Store {
     }
 
     fn entry_fits(&self, entry: &Entry) -> bool {
-        entry.owner.bytes().saturating_add(self.owner.bytes()) <= self.limits.bytes
+        entry.charge().saturating_add(self.owner.bytes()) <= self.limits.bytes
     }
 
     fn begin_retirement(state: &mut State, entries: Vec<Entry>) -> Retirement {
-        let bytes = entries.iter().fold(0usize, |total, entry| {
-            total.saturating_add(entry.owner.bytes())
-        });
+        let bytes = entries
+            .iter()
+            .fold(0usize, |total, entry| total.saturating_add(entry.charge()));
         if !entries.is_empty() {
             state.retiring += 1;
             state.retiring_bytes = state.retiring_bytes.saturating_add(bytes);
@@ -343,7 +415,7 @@ impl Store {
             self.finish_retirement(retirement);
             let (entries, bytes) = {
                 let state = self.locked();
-                (state.entries.len(), self.charge(&state))
+                (state.slots(), self.charge(&state))
             };
             self.emit(json!({"event":"expire","entries":entries,"retained_bytes":bytes,"budget_bytes":self.limits.bytes}));
         }
@@ -450,7 +522,7 @@ impl Session {
             state.used = true;
         }
         let key = fingerprint(input, control, analysis)?;
-        let seed = self.store.take(&key);
+        let seed = self.store.take(&key, true);
         if let Some(entry) = &seed {
             let owner = Arc::clone(&entry.owner);
             memory::select(Arc::clone(&owner));
@@ -466,33 +538,106 @@ impl Session {
             session: Arc::clone(self),
             key,
             seed,
+            predecessor: std::cell::OnceCell::new(),
         })
     }
 
-    pub(super) fn take_comparison(&self, revisions: [&str; 2]) -> Option<PreparedComparison> {
-        let mut state = self.locked();
-        let entry = state.candidate.as_mut()?;
-        if entry
-            .comparison
-            .as_ref()?
-            .revisions
-            .each_ref()
-            .map(String::as_str)
-            != revisions
-        {
+    /// Use the exact checked After input when it has its own cache key.
+    /// A miss keeps the normal comparison path and its source sharing.
+    pub(super) fn checked_after(
+        &self,
+        input: &SourceInput,
+        expected: Option<&str>,
+        control: &RequestControl,
+        analysis: Option<&AnalysisConfiguration>,
+    ) -> Option<Result<SourceSnapshot, SourceError>> {
+        if !self.locked().hit {
             return None;
         }
-        entry.comparison.take().map(|comparison| comparison.value)
+        let key = fingerprint(input, control, analysis)?;
+        let saved = {
+            let mut state = self.locked();
+            let entry = state.candidate.as_mut()?;
+            if entry.key == key || entry.paired.as_ref().is_some_and(|other| other.key != key) {
+                return None;
+            }
+            entry.paired.take()
+        };
+        let mut other = match saved {
+            Some(other) => other,
+            None => {
+                let entry = self.store.take(&key, false)?;
+                Box::new(PairedSource {
+                    key: entry.key,
+                    source: entry.source,
+                    owner: entry.owner,
+                })
+            }
+        };
+        let mut result = other
+            .source
+            .reacquire(input.clone(), expected, control, analysis);
+        if let Ok(snapshot) = &mut result {
+            other.source = snapshot.reusable(Some(other.source));
+        }
+        self.locked().candidate.as_mut()?.paired = Some(other);
+        Some(result)
     }
 
-    pub(super) fn worth_retaining_comparison(&self, elapsed: Duration) -> bool {
-        elapsed >= self.store.limits.min_comparison_time
+    pub(super) fn take_comparison_after(
+        &self,
+        revisions: [&str; 2],
+        input: &SourceInput,
+        control: &RequestControl,
+        analysis: Option<&AnalysisConfiguration>,
+    ) -> Option<AfterSeed> {
+        let seed = {
+            let mut state = self.locked();
+            let comparison = state.candidate.as_mut()?.comparison.as_mut()?;
+            if comparison.revisions != revisions {
+                return None;
+            }
+            comparison.after.take()?
+        };
+        // The caller still reopens the disk capture, including absent lookups,
+        // and validates both revisions before taking the prepared comparison.
+        (fingerprint(input, control, analysis)? == seed.key).then_some(seed)
     }
 
-    pub(super) fn retain_comparison(&self, revisions: [&str; 2], value: PreparedComparison) {
+    pub(super) fn take_comparison(&self, revisions: [&str; 2]) -> Option<PreparedComparison> {
+        let comparison = {
+            let mut state = self.locked();
+            let entry = state.candidate.as_mut()?;
+            if entry.comparison.as_ref()?.revisions != revisions {
+                return None;
+            }
+            entry.comparison.take()?
+        };
+        Some(comparison.value)
+    }
+
+    pub(super) fn retain_comparison(
+        &self,
+        revisions: [&str; 2],
+        value: PreparedComparison,
+        after: Option<(&SourceInput, SourceSnapshot, Option<AfterSeed>)>,
+        control: &RequestControl,
+        analysis: Option<&AnalysisConfiguration>,
+    ) {
+        let after = after.and_then(|(input, mut snapshot, seed)| {
+            let (key, previous) = match seed {
+                Some(seed) => (seed.key, Some(seed.source)),
+                None => (fingerprint(input, control, analysis)?, None),
+            };
+            Some(AfterSeed {
+                key,
+                source: snapshot.reusable(previous),
+            })
+        });
         let mut comparison = Some(RetainedComparison {
             revisions: revisions.map(str::to_owned),
             value,
+            after,
         });
         if let Some(entry) = self.locked().candidate.as_mut() {
             std::mem::swap(&mut entry.comparison, &mut comparison);
@@ -517,7 +662,9 @@ impl Session {
                     .as_ref()
                     .is_some_and(|value| value["outcome"]["status"] != "refused")
         });
-        let entry_bytes = owner.bytes();
+        let entry_bytes = candidate
+            .as_ref()
+            .map_or_else(|| owner.bytes(), Entry::charge);
         let admitted = {
             let _measurement = measure(Phase::Publish);
             if successful && !cancelled.load(Ordering::Relaxed) {
@@ -533,7 +680,7 @@ impl Session {
         if self.store.trace {
             let (entries, retained_bytes) = {
                 let state = self.store.locked();
-                (state.entries.len(), self.store.charge(&state))
+                (state.slots(), self.store.charge(&state))
             };
             self.store
             .emit(json!({"event":"complete","hit":hit,"admitted":admitted,
@@ -547,26 +694,95 @@ pub(super) struct Lease {
     session: Arc<Session>,
     key: String,
     seed: Option<Entry>,
+    predecessor: std::cell::OnceCell<Box<PairedSource>>,
 }
 impl Lease {
+    pub(super) fn try_literal_edit(
+        &self,
+        workspace: &mut crate::Workspace,
+        root: &str,
+        control: &RequestControl,
+    ) -> Option<(&ReusableSource, crate::workspace::LiteralEdit)> {
+        if self.seed.is_some()
+            || self.predecessor.get().is_some()
+            || self.session.store.limits.entries < 2
+        {
+            return None;
+        }
+        // Never hold the store lock during source checks. A concurrent
+        // exact hit, eviction or close wins over speculative edit reuse.
+        let store = &self.session.store;
+        let recent = {
+            let state = store.locked();
+            state
+                .entries
+                .last()
+                .filter(|e| e.paired.is_none() && e.comparison.is_none())
+                .and_then(|e| e.source.preceding_body(root))
+        };
+        let previous = recent?.upgrade()?;
+        let edit = workspace.reuse_literal_edit(root, &previous, || {
+            if control.check().is_err() {
+                return false;
+            }
+            let mut state = store.locked();
+            if state.closed
+                || !state.entries.last().is_some_and(|e| {
+                    e.used.elapsed() < store.limits.idle
+                        && e.paired.is_none()
+                        && e.comparison.is_none()
+                        && e.source
+                            .preceding_body(root)
+                            .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&previous)))
+                })
+            {
+                return false;
+            }
+            let entry = state.entries.pop().expect("checked predecessor");
+            drop(state);
+            self.predecessor
+                .set(Box::new(PairedSource {
+                    key: entry.key,
+                    source: entry.source,
+                    owner: entry.owner,
+                }))
+                .is_ok()
+        })?;
+        Some((&self.predecessor.get()?.source, edit))
+    }
+
     pub(super) fn source(&self) -> Option<&ReusableSource> {
         self.seed.as_ref().map(|entry| &entry.source)
     }
-    pub(super) fn complete(self, snapshot: &SourceSnapshot, control: &RequestControl) {
+    pub(super) fn complete(self, snapshot: &mut SourceSnapshot, control: &RequestControl) {
         let _measurement = measure(Phase::Capture);
         if control.check().is_err() {
             return;
         }
-        let source = snapshot.reusable();
-        // The key was prepared before selecting a hit's owner. Clone it now so
-        // every allocation retained by this entry belongs to the selected owner.
-        let key = self.key.clone();
-        let comparison = self.seed.and_then(|entry| entry.comparison);
+        // Keep the key allocated by the selected owner. On a hit the newly
+        // calculated fingerprint predates that selection.
+        let (key, previous, comparison, paired) = match self.seed {
+            Some(entry) => (
+                entry.key,
+                Some(entry.source),
+                entry.comparison,
+                entry.paired,
+            ),
+            None => (self.key, None, None, self.predecessor.into_inner()),
+        };
+        let fresh = previous.is_none();
+        let source = snapshot.reusable(previous);
+        // Only a newly claimed predecessor can supply a literal edit.
+        // A cache hit may instead be paired with an unrelated comparison.
+        if fresh && let Some(prior) = &paired {
+            snapshot.reuse_literal_equations(&prior.source);
+        }
         let mut state = self.session.locked();
         state.candidate = Some(Entry {
             key,
             source,
             comparison,
+            paired,
             owner: Arc::clone(&state.owner),
             used: Instant::now(),
         });

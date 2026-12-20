@@ -13,12 +13,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::engine::analysis::assignment_values::{AssignmentValue, assignment_values};
+use crate::engine::analysis::equations::{
+    self, CountGap, EquationRow, HeterogeneousEquationBlockRows,
+};
+use crate::engine::analysis::symbols::{Refusal, SemanticModel};
 use crate::engine::analysis_configuration::{
     AnalysisConfiguration, SourceStructure, SourceStructureQuery,
 };
+use crate::engine::diagnostics::DiagnosticSet;
+use crate::engine::language::model::Model;
 use crate::engine::language::span::{LineIndex, Span};
-use crate::engine::language::{expand::ExpandReport, model::Model};
 use crate::engine::macro_work::MacroWorkLimit;
+use crate::engine::workspace::ReportSnapshot;
 use crate::engine::workspace::include_resolver::{normalize_uri, supplied_path_key};
 use crate::engine::workspace::{InputGuard, InputStamps, Workspace};
 
@@ -82,17 +89,14 @@ fn capture_boundary(boundary: CaptureBoundary) {
 
 fn captured_owners_current(
     workspace: &Workspace,
-    proofs: &BTreeMap<String, (String, InputStamps)>,
+    proofs: &[InputStamps],
 ) -> Result<(), SourceError> {
     #[cfg(feature = "mcp-reuse")]
     let _measurement = super::retention::measure(super::retention::Phase::Proof);
     workspace
         .check_cancelled()
         .map_err(|_| SourceError::failure("CANCELLED", "The request was cancelled"))?;
-    if proofs
-        .values()
-        .any(|(_, proof)| !workspace.inputs_match(proof))
-    {
+    if proofs.iter().any(|proof| !workspace.inputs_match(proof)) {
         return Err(SourceError::failure(
             "INPUT_CHANGED",
             "An analyzed source or lookup changed during capture. No model facts were returned under refreshed input guards. Repeat the request.",
@@ -302,11 +306,29 @@ impl SourceError {
 
 pub struct SourceAnalysis {
     pub model: Arc<Model>,
-    pub report: Arc<ExpandReport>,
+    pub report: Arc<ReportSnapshot>,
     pub coverage: Value,
 }
 
+/// Retained with the checked-out workspace and charged to its existing
+/// allocation owner. Filters, pages, edit proposals and caller controls never
+/// enter these cells.
+#[derive(Default)]
+pub(super) struct CheckedFacts {
+    symbols: std::sync::OnceLock<Arc<SemanticModel>>,
+    diagnostics: std::sync::OnceLock<Arc<DiagnosticSet>>,
+    equations: std::sync::OnceLock<Arc<CheckedEquations>>,
+    assignments: std::sync::OnceLock<Arc<Vec<AssignmentValue>>>,
+}
+
+pub(super) struct CheckedEquations {
+    pub rows: Vec<EquationRow>,
+    pub heterogeneous: Vec<HeterogeneousEquationBlockRows>,
+    pub gap: CountGap,
+}
+
 pub struct SourceSnapshot {
+    pub(super) facts: Option<Arc<CheckedFacts>>,
     pub source_structure: Option<SourceStructure>,
     pub(crate) source_declaration: Option<crate::engine::workspace::DeclarationLookup>,
     pub workspace: Workspace,
@@ -316,10 +338,10 @@ pub struct SourceSnapshot {
     pub owner_roots: Vec<String>,
     pub revision: String,
     pub model: Arc<Model>,
-    pub report: Arc<ExpandReport>,
-    pub raw: String,
-    pub sources: BTreeMap<String, String>,
-    pub line_indexes: BTreeMap<String, LineIndex>,
+    pub report: Arc<ReportSnapshot>,
+    pub raw: Arc<String>,
+    pub sources: BTreeMap<String, Arc<String>>,
+    pub line_indexes: BTreeMap<String, Arc<LineIndex>>,
     pub analyses: BTreeMap<String, SourceAnalysis>,
     pub inputs: Value,
     pub guards: Vec<InputGuard>,
@@ -363,16 +385,44 @@ pub(super) struct ReusableSource {
     workspace: Workspace,
     root: String,
     owner_roots: Vec<String>,
-    #[cfg(test)]
+    revision: String,
+    facts: Arc<CheckedFacts>,
     model: std::sync::Weak<Model>,
 }
 
 #[cfg(feature = "mcp-reuse")]
 impl ReusableSource {
+    pub(super) fn preceding_body(&self, root: &str) -> Option<std::sync::Weak<Model>> {
+        if root != self.root || self.owner_roots.len() != 1 {
+            return None;
+        }
+        self.workspace
+            .supplied_body_for_edit(root)
+            .filter(|model| model.ptr_eq(&self.model))
+    }
+
     #[cfg(test)]
     pub(super) fn model_weak(&self) -> std::sync::Weak<Model> {
         self.model.clone()
     }
+    pub(super) fn reacquire(
+        &self,
+        input: SourceInput,
+        expected: Option<&str>,
+        control: &RequestControl,
+        analysis: Option<&AnalysisConfiguration>,
+    ) -> Result<SourceSnapshot, SourceError> {
+        resolve_source_inspection_reusing(
+            Acquisition::Input(input, None),
+            expected,
+            control,
+            analysis,
+            None,
+            None,
+            Some(self.view()),
+        )
+    }
+
     fn view(&self) -> ReuseView<'_> {
         ReuseView {
             workspace: &self.workspace,
@@ -384,16 +434,139 @@ impl ReusableSource {
 }
 
 impl SourceSnapshot {
+    pub(super) fn comparison_model(&self) -> crate::engine::comparison::ComparisonModel<'_> {
+        let inspected = self
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.equations.get())
+            .map(|checked| (checked.rows.as_slice(), checked.heterogeneous.as_slice()));
+        crate::engine::comparison::ComparisonModel::new(&self.model, inspected)
+    }
+
+    pub(super) fn assignment_values(&self, model: &Arc<Model>) -> Arc<Vec<AssignmentValue>> {
+        // The symbol view can capture its own model. Share only a trace
+        // proved on this exact snapshot, never one from a literal edit.
+        let facts = self
+            .facts
+            .as_ref()
+            .filter(|_| Arc::ptr_eq(model, &self.model));
+        if let Some(values) = facts.and_then(|facts| facts.assignments.get()) {
+            return Arc::clone(values);
+        }
+        let values = Arc::new(assignment_values(model));
+        if let Some(facts) = facts
+            && !crate::engine::control::cancelled()
+        {
+            let _ = facts.assignments.set(Arc::clone(&values));
+        }
+        values
+    }
+
+    pub(super) fn equations(&self) -> Arc<CheckedEquations> {
+        if let Some(rows) = self.facts.as_ref().and_then(|facts| facts.equations.get()) {
+            return Arc::clone(rows);
+        }
+        let (rows, heterogeneous) = equations::equation_collections(&self.model);
+        let gap = equations::count_gap_with_rows(&self.model, &rows);
+        let checked = Arc::new(CheckedEquations {
+            rows,
+            heterogeneous,
+            gap,
+        });
+        if let Some(facts) = &self.facts
+            && !crate::engine::control::cancelled()
+        {
+            let _ = facts.equations.set(Arc::clone(&checked));
+        }
+        checked
+    }
+
+    pub(super) fn semantic_model(&mut self) -> Result<Arc<SemanticModel>, Refusal> {
+        if let Some(model) = self.facts.as_ref().and_then(|facts| facts.symbols.get()) {
+            return Ok(Arc::clone(model));
+        }
+        let Some(facts) = &self.facts else {
+            return SemanticModel::capture(&mut self.workspace, &self.root, self.revision.clone())
+                .map(Arc::new);
+        };
+        let model = Arc::new(SemanticModel::capture_with_documents(
+            &mut self.workspace,
+            &self.root,
+            self.revision.clone(),
+            crate::engine::workspace::SourceDocument::use_current_request,
+        )?);
+        if Arc::ptr_eq(&model.model, &self.model) {
+            let _ = facts.symbols.set(Arc::clone(&model));
+        }
+        Ok(model)
+    }
+
+    pub(super) fn diagnostics(
+        &mut self,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Arc<DiagnosticSet>, crate::engine::control::Cancelled> {
+        if let Some(set) = self
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.diagnostics.get())
+        {
+            return crate::engine::control::run(Some(Arc::clone(cancelled)), || Arc::clone(set));
+        }
+        let set = Arc::new(
+            crate::engine::diagnostics::check_in_workspace_with_origins_controlled(
+                &mut self.workspace,
+                &self.root,
+                cancelled,
+            )?,
+        );
+        if let Some(facts) = &self.facts {
+            let _ = facts.diagnostics.set(Arc::clone(&set));
+        }
+        Ok(set)
+    }
+
+    /// The lease holds both standalone models and both allocation owners.
+    /// The parser proved a value-only edit at unchanged offsets. The rows
+    /// and count gap contain only equation, declaration and timing facts.
+    /// Revision IDs, source locations and selectors are projected anew.
     #[cfg(feature = "mcp-reuse")]
-    pub(super) fn reusable(&self) -> ReusableSource {
+    pub(super) fn reuse_literal_equations(&self, prior: &ReusableSource) {
+        if !self.model.history.literal_edits.is_empty()
+            && let Some(rows) = prior.facts.equations.get()
+            && let Some(facts) = &self.facts
+        {
+            let _ = facts.equations.set(Arc::clone(rows));
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    pub(super) fn reusable(&mut self, previous: Option<ReusableSource>) -> ReusableSource {
+        // A disk key identifies a request, not its current contents. The
+        // capture has already checked every owner, guard and expected revision.
+        let model = Arc::downgrade(&self.model);
+        let facts = if let Some(old) =
+            previous.filter(|old| old.revision == self.revision && old.model.ptr_eq(&model))
+        {
+            // The original entry is already isolated and control-free. Only
+            // inspection can have acquired more documents or lookup facts.
+            if self.source_structure.is_none() && self.source_declaration.is_none() {
+                self.facts = Some(Arc::clone(&old.facts));
+                return old;
+            }
+            old.facts
+        } else {
+            Arc::default()
+        };
         let mut workspace = self.workspace.snapshot_with_root_settings(&self.root);
         workspace.clear_request_cancellation();
+        self.facts = Some(Arc::clone(&facts));
         ReusableSource {
             workspace,
             root: self.root.clone(),
             owner_roots: self.owner_roots.clone(),
-            #[cfg(test)]
-            model: Arc::downgrade(&self.model),
+            facts,
+            revision: self.revision.clone(),
+            model,
         }
     }
     pub fn range(&self, file: &str, span: Span) -> Option<Value> {
@@ -409,7 +582,7 @@ impl SourceSnapshot {
     pub fn text(&self, file: Option<&str>) -> Option<&str> {
         self.sources
             .get(file.unwrap_or(&self.root))
-            .map(String::as_str)
+            .map(|text| text.as_str())
     }
 
     pub fn written_file(&self, file: Option<&str>) -> Option<String> {
@@ -459,13 +632,13 @@ pub(super) fn resolve_source_configured_reusing(
     previous: Option<(&SourceSnapshot, bool)>,
 ) -> Result<SourceSnapshot, SourceError> {
     resolve_source_inspection_reusing(
-        input,
+        Acquisition::Input(input, None),
         expected_revision,
         control,
         analysis,
         inspection,
         None,
-        previous,
+        previous.map(|(snapshot, exact)| ReuseView::snapshot(snapshot, exact)),
     )
 }
 
@@ -477,7 +650,7 @@ pub(super) fn resolve_source_inspecting(
     inspection: Option<&super::source_views::Inspection>,
 ) -> Result<SourceSnapshot, SourceError> {
     resolve_source_inspection_reusing(
-        input,
+        Acquisition::Input(input, None),
         expected_revision,
         control,
         analysis,
@@ -488,58 +661,7 @@ pub(super) fn resolve_source_inspecting(
 }
 
 fn resolve_source_inspection_reusing(
-    input: SourceInput,
-    expected_revision: Option<&str>,
-    control: &RequestControl,
-    analysis: Option<&AnalysisConfiguration>,
-    inspection: Option<&SourceStructureQuery>,
-    declaration_target: Option<&super::request::Target>,
-    previous: Option<(&SourceSnapshot, bool)>,
-) -> Result<SourceSnapshot, SourceError> {
-    #[cfg(test)]
-    let probe = super::reuse_probe::Checkout::new(
-        &input,
-        control,
-        analysis,
-        inspection.is_some(),
-        previous.is_none(),
-    );
-    #[cfg(test)]
-    let previous = previous.or_else(|| probe.previous());
-    let previous = previous.map(|(snapshot, exact)| ReuseView::snapshot(snapshot, exact));
-    #[cfg(feature = "mcp-reuse")]
-    let lease = control
-        .retention
-        .as_ref()
-        .and_then(|session| session.checkout(&input, control, analysis, previous.is_none()));
-    #[cfg(feature = "mcp-reuse")]
-    let previous = previous.or_else(|| {
-        lease
-            .as_ref()
-            .and_then(|lease| lease.source().map(ReusableSource::view))
-    });
-    let result = resolve_source_configured_inner(
-        input,
-        expected_revision,
-        control,
-        analysis,
-        inspection,
-        declaration_target,
-        previous,
-    );
-    #[cfg(test)]
-    if let Ok(snapshot) = &result {
-        probe.retain(snapshot, control);
-    }
-    #[cfg(feature = "mcp-reuse")]
-    if let (Some(lease), Ok(snapshot)) = (lease, &result) {
-        lease.complete(snapshot, control);
-    }
-    result
-}
-
-fn resolve_source_configured_inner(
-    input: SourceInput,
+    acquisition: Acquisition<'_>,
     expected_revision: Option<&str>,
     control: &RequestControl,
     analysis: Option<&AnalysisConfiguration>,
@@ -547,21 +669,221 @@ fn resolve_source_configured_inner(
     declaration_target: Option<&super::request::Target>,
     previous: Option<ReuseView<'_>>,
 ) -> Result<SourceSnapshot, SourceError> {
+    let Acquisition::Input(input, _) = &acquisition else {
+        // Only the first root checks out a retention entry. Siblings use
+        // its charged documents within this request, under the same owner.
+        return resolve_source_configured_inner(
+            acquisition,
+            expected_revision,
+            control,
+            analysis,
+            inspection,
+            declaration_target,
+            SourceReuse {
+                previous: None,
+                #[cfg(feature = "mcp-reuse")]
+                lease: None,
+            },
+        );
+    };
+    #[cfg(test)]
+    let probe = super::reuse_probe::Checkout::new(
+        input,
+        control,
+        analysis,
+        inspection.is_some(),
+        previous.is_none(),
+    );
+    #[cfg(test)]
+    let previous = previous.or_else(|| {
+        probe
+            .previous()
+            .map(|(snapshot, exact)| ReuseView::snapshot(snapshot, exact))
+    });
+    #[cfg(feature = "mcp-reuse")]
+    let lease = control
+        .retention
+        .as_ref()
+        .and_then(|session| session.checkout(input, control, analysis, previous.is_none()));
+    #[cfg(feature = "mcp-reuse")]
+    let previous = previous.or_else(|| {
+        lease
+            .as_ref()
+            .and_then(|lease| lease.source().map(ReusableSource::view))
+    });
+    let disk = matches!(input, SourceInput::Disk { .. });
+    let acquire = || {
+        resolve_source_configured_inner(
+            acquisition,
+            expected_revision,
+            control,
+            analysis,
+            inspection,
+            declaration_target,
+            SourceReuse {
+                previous,
+                #[cfg(feature = "mcp-reuse")]
+                lease: lease.as_ref(),
+            },
+        )
+    };
+    let result = if disk {
+        crate::engine::workspace::include_resolver::read_verified_keys(acquire, |_| {
+            control.check()?;
+            Err(SourceError::failure(
+                "INPUT_CHANGED",
+                "A source path changed during acquisition. Repeat the request.",
+            ))
+        })
+    } else {
+        acquire()
+    };
+    #[cfg(test)]
+    if let Ok(snapshot) = &result {
+        probe.retain(snapshot, control);
+    }
+    #[cfg(feature = "mcp-reuse")]
+    let mut result = result;
+    #[cfg(feature = "mcp-reuse")]
+    if let (Some(lease), Ok(snapshot)) = (lease, &mut result) {
+        lease.complete(snapshot, control);
+    }
+    result
+}
+
+struct SourceReuse<'a> {
+    previous: Option<ReuseView<'a>>,
+    #[cfg(feature = "mcp-reuse")]
+    lease: Option<&'a super::retention::Lease>,
+}
+
+/// One request owns a supplied map. The first exact root consumes the file
+/// buffers. After validation even a stale root leaves the inputs available
+/// for siblings, without handing them its settings or execution state.
+pub(super) struct BatchMap {
+    files: BTreeMap<String, String>,
+    checked: Option<Box<Workspace>>,
+    include_dirs: Vec<String>,
+}
+
+impl BatchMap {
+    pub(super) fn new(files: BTreeMap<String, String>, include_dirs: Vec<String>) -> Self {
+        Self {
+            files,
+            checked: None,
+            include_dirs,
+        }
+    }
+
+    pub(super) fn contains(&self, root: &str) -> bool {
+        match &self.checked {
+            Some(map) => map.source_for_normalized_key(root).is_some(),
+            None => self.files.contains_key(root),
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        root: &str,
+        expected_revision: Option<&str>,
+        control: &RequestControl,
+        analysis: Option<&AnalysisConfiguration>,
+    ) -> Result<SourceSnapshot, SourceError> {
+        let include_dirs = self.include_dirs.clone();
+        let root = root.to_owned();
+        let acquisition = if let Some(checked) = &self.checked {
+            Acquisition::BatchMap {
+                checked,
+                root,
+                include_dirs,
+            }
+        } else {
+            let input = SourceInput::Map {
+                root,
+                files: std::mem::take(&mut self.files),
+                root_text: None,
+                include_dirs,
+                owner_roots: Vec::new(),
+            };
+            Acquisition::Input(input, Some(self))
+        };
+        resolve_source_inspection_reusing(
+            acquisition,
+            expected_revision,
+            control,
+            analysis,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+enum Acquisition<'a> {
+    Input(SourceInput, Option<&'a mut BatchMap>),
+    BatchMap {
+        checked: &'a Workspace,
+        root: String,
+        include_dirs: Vec<String>,
+    },
+}
+
+fn resolve_source_configured_inner(
+    input: Acquisition<'_>,
+    expected_revision: Option<&str>,
+    control: &RequestControl,
+    analysis: Option<&AnalysisConfiguration>,
+    inspection: Option<&SourceStructureQuery>,
+    declaration_target: Option<&super::request::Target>,
+    reuse: SourceReuse<'_>,
+) -> Result<SourceSnapshot, SourceError> {
+    let previous = reuse.previous;
     #[cfg(feature = "mcp-reuse")]
     let _measurement = super::retention::measure(super::retention::Phase::Source);
     control.check()?;
+    // Transport buffers predate the session's allocation owner. A fresh
+    // overlay (including a paired comparison source) can outlive this call,
+    // so allocate its contents under the checked-out owner. Hits already
+    // have charged documents. With retention off the workspace can move them.
+    let overlay_text = |text: String| {
+        #[cfg(feature = "mcp-reuse")]
+        if control.retention.is_some() {
+            return text.clone();
+        }
+        text
+    };
+    let map_root = |mut workspace: Workspace,
+                    root: String,
+                    owners: Vec<String>,
+                    include_dirs: Vec<String>,
+                    reused: bool| {
+        let paths: Vec<_> = include_dirs
+            .iter()
+            .map(|dir| PathBuf::from(supplied_path_key(dir)))
+            .collect();
+        for owner in &owners {
+            workspace.set_root_search_paths(owner, paths.clone());
+        }
+        let root_file = Some(root.clone());
+        (
+            workspace,
+            root,
+            owners,
+            "map",
+            include_dirs,
+            root_file,
+            reused,
+        )
+    };
     let (mut workspace, root, owner_roots, kind, include_dirs, root_file, reused) = match input {
-        SourceInput::Text { text } => {
-            check_files(
-                &BTreeMap::from([(TEXT_ROOT.into(), text.clone())]),
-                &control.limits,
-            )?;
+        Acquisition::Input(SourceInput::Text { text }, _) => {
+            check_files(std::iter::once(&text), &control.limits)?;
             let cached = previous
                 .and_then(|previous| previous.copy_for(TEXT_ROOT, &[TEXT_ROOT.into()], control));
             let reused = cached.is_some();
             let mut workspace = cached.unwrap_or_else(|| {
                 Workspace::overlay_documents_with_work_limit(
-                    &BTreeMap::from([(TEXT_ROOT.to_owned(), text)]),
+                    [(TEXT_ROOT, overlay_text(text))],
                     Some(Arc::clone(&control.cancelled)),
                     control.macro_work_limit,
                 )
@@ -578,13 +900,16 @@ fn resolve_source_configured_inner(
                 reused,
             )
         }
-        SourceInput::Map {
-            root,
-            mut files,
-            root_text,
-            include_dirs,
-            owner_roots,
-        } => {
+        Acquisition::Input(
+            SourceInput::Map {
+                root,
+                mut files,
+                root_text,
+                include_dirs,
+                owner_roots,
+            },
+            batch,
+        ) => {
             if files.is_empty() || !files.contains_key(&root) {
                 return Err(SourceError::invalid(
                     "Map source requires a nonempty files map and an exact existing root key",
@@ -606,40 +931,32 @@ fn resolve_source_configured_inner(
             if let Some(text) = root_text {
                 files.insert(root.clone(), text);
             }
-            check_files(&files, &control.limits)?;
+            check_files(files.values(), &control.limits)?;
             validate_paths(&include_dirs)?;
             let cached = previous.and_then(|previous| previous.copy_for(&root, &owners, control));
             let reused = cached.is_some();
-            let mut workspace = cached.unwrap_or_else(|| {
+            let workspace = cached.unwrap_or_else(|| {
                 Workspace::overlay_documents_with_work_limit(
-                    &files,
+                    files
+                        .into_iter()
+                        .map(|(file, text)| (file, overlay_text(text))),
                     Some(Arc::clone(&control.cancelled)),
                     control.macro_work_limit,
                 )
             });
-            let paths: Vec<_> = include_dirs
-                .iter()
-                .map(|dir| PathBuf::from(supplied_path_key(dir)))
-                .collect();
-            for owner in &owners {
-                workspace.set_root_search_paths(owner, paths.clone());
+            if let Some(batch) = batch {
+                batch.checked = Some(Box::new(workspace.supplied_batch_workspace()));
             }
-            let root_file = Some(root.clone());
-            (
-                workspace,
-                root,
-                owners,
-                "map",
-                include_dirs,
-                root_file,
-                reused,
-            )
+            map_root(workspace, root, owners, include_dirs, reused)
         }
-        SourceInput::Disk {
-            root,
-            include_dirs,
-            owner_roots,
-        } => {
+        Acquisition::Input(
+            SourceInput::Disk {
+                root,
+                include_dirs,
+                owner_roots,
+            },
+            _,
+        ) => {
             let supplied = checked_owners(&root, owner_roots);
             if supplied.len() > control.limits.max_roots {
                 return Err(SourceError::failure(
@@ -684,6 +1001,20 @@ fn resolve_source_configured_inner(
                 reused,
             )
         }
+        Acquisition::BatchMap {
+            checked,
+            root,
+            include_dirs,
+        } => {
+            let owners = vec![root.clone()];
+            map_root(
+                checked.supplied_batch_workspace(),
+                root,
+                owners,
+                include_dirs,
+                false,
+            )
+        }
     };
     if owner_roots.len() > control.limits.max_roots {
         return Err(SourceError::failure(
@@ -691,6 +1022,7 @@ fn resolve_source_configured_inner(
             "The checked owner count exceeds the request root limit",
         ));
     }
+    workspace.set_diagnostic_roots(&owner_roots);
     workspace.set_cancellation(Arc::clone(&control.cancelled));
     workspace.set_source_limits(
         control.limits.max_file_bytes,
@@ -699,6 +1031,33 @@ fn resolve_source_configured_inner(
     );
     if !reused && let Some(previous) = previous {
         workspace.reuse_comparison_sources(previous.workspace, previous.root);
+    }
+    #[cfg(feature = "mcp-reuse")]
+    let mut literal_predecessor = None;
+    #[cfg(feature = "mcp-reuse")]
+    if !reused && analysis.is_none() && kind != "disk" && owner_roots.len() == 1 {
+        if let Some(before) = previous {
+            // Both supplied drafts already belong to this request. If a
+            // continuation retains After it stays under Before's owner,
+            // so no independent cache entry needs to be claimed.
+            if control.retention.is_some()
+                && !before.exact_input
+                && before.root == root
+                && before.owner_roots == owner_roots
+                && let Some(model) = before
+                    .workspace
+                    .supplied_body_for_edit(&root)
+                    .and_then(|weak| weak.upgrade())
+            {
+                literal_predecessor = workspace
+                    .reuse_literal_edit(&root, &model, || control.check().is_ok())
+                    .map(|edit| (before.workspace, edit));
+            }
+        } else if let Some(lease) = reuse.lease {
+            literal_predecessor = lease
+                .try_literal_edit(&mut workspace, &root, control)
+                .map(|(entry, edit)| (&entry.workspace, edit));
+        }
     }
     if reused || analysis.is_some() {
         workspace
@@ -717,8 +1076,15 @@ fn resolve_source_configured_inner(
                 })])
             })?;
     }
+    // A single owner without inspection has one synchronous read. Its revision
+    // captures every input and the final exact-byte check covers the model,
+    // metadata and negative lookups together. Inspection and additional owners
+    // can refresh the workspace, so keep their separate boundary checks.
+    let read =
+        (inspection.is_none() && owner_roots.len() == 1).then(|| workspace.begin_input_read());
     let mut analyses = BTreeMap::new();
-    let mut owner_proofs = BTreeMap::new();
+    let mut root_revision = None;
+    let mut owner_proofs = Vec::new();
     let mut guards = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for owner in &owner_roots {
@@ -727,10 +1093,12 @@ fn resolve_source_configured_inner(
             control.check()?;
             return Err(acquisition_error(&workspace, owner));
         };
-        owner_proofs.insert(
-            owner.clone(),
-            (owner_revision, workspace.input_stamps(owner)),
-        );
+        if owner == &root {
+            root_revision = Some(owner_revision);
+        }
+        if read.is_none() {
+            owner_proofs.push(workspace.input_stamps(owner));
+        }
         let model = workspace.effective_model_snapshot(owner).ok_or_else(|| {
             control
                 .check()
@@ -738,14 +1106,18 @@ fn resolve_source_configured_inner(
                 .unwrap_or_else(|| acquisition_error(&workspace, owner))
         })?;
         control.check()?;
-        let report = workspace.expand_report_snapshot(owner).ok_or_else(|| {
+        #[cfg(feature = "mcp-reuse")]
+        if let Some((prior, edit)) = literal_predecessor.take() {
+            workspace.reuse_literal_report(owner, prior, edit);
+        }
+        let report = workspace.capture_report(owner).ok_or_else(|| {
             control
                 .check()
                 .err()
                 .unwrap_or_else(|| acquisition_error(&workspace, owner))
         })?;
         control.check()?;
-        let snapshot_current = {
+        let snapshot_current = read.is_some() || {
             #[cfg(feature = "mcp-reuse")]
             let _measurement = super::retention::measure(super::retention::Phase::Proof);
             workspace.input_snapshot_is_current(owner)
@@ -756,7 +1128,9 @@ fn resolve_source_configured_inner(
                 "Source inputs changed while reading them; repeat the request",
             ));
         }
-        captured_owners_current(&workspace, &owner_proofs)?;
+        if owner_proofs.len() > 1 {
+            captured_owners_current(&workspace, &owner_proofs)?;
+        }
         let includes_complete = workspace.includes_complete(owner);
         let causes = crate::engine::control::run(Some(Arc::clone(&control.cancelled)), || {
             crate::engine::analysis::model_info::incomplete_causes(&mut workspace, owner, &model)
@@ -766,11 +1140,10 @@ fn resolve_source_configured_inner(
             let mut reason = cause.outcome_json();
             let location = |site: &crate::engine::workspace::IncludeSite| {
                 let raw = workspace.source_for_normalized_key(&site.file)?;
-                let normalized = crate::engine::language::parser::normalize_newlines(raw);
-                normalized.get(site.span.start as usize..site.span.end as usize)?;
-                let index = LineIndex::new(&normalized);
-                let start = index.position(&normalized, site.span.start);
-                let end = index.position(&normalized, site.span.end);
+                raw.get(site.span.start as usize..site.span.end as usize)?;
+                let index = workspace.written_index(&site.file, raw);
+                let start = index.position(raw, site.span.start);
+                let end = index.position(raw, site.span.end);
                 Some(json!({"file":if kind=="text" {Value::Null}else {json!(site.file)},
                     "range":{"line":start.line+1,"column":start.character+1,"end_line":end.line+1,"end_column":end.character+1}}))
             };
@@ -785,7 +1158,7 @@ fn resolve_source_configured_inner(
         let complete =
             crate::engine::analysis::model_info::incomplete_model_status(&model, includes_complete)
                 .is_none()
-                && report.navigation_complete;
+                && report.navigation_complete();
         let work_limits = crate::engine::analysis::model_info::macro_work_limits(
             &model,
             (kind != "text").then_some(owner.as_str()),
@@ -829,81 +1202,86 @@ fn resolve_source_configured_inner(
                 "Checked source bytes or lookup candidate count exceeds the request source limit",
             ));
         }
-        for key in workspace.snapshot_sources(owner).keys() {
-            if let Some(text) = workspace.source_for_normalized_key(key) {
-                sources.insert(key.clone(), text.to_owned());
-            }
+        for (key, text) in workspace.snapshot_texts(owner) {
+            sources.entry(key).or_insert_with(|| Arc::clone(text));
         }
         control.complete_phase("Analyze source");
     }
+    let root_revision = root_revision.expect("checked owners include the root");
     #[cfg(test)]
     if inspection.is_some() {
         capture_boundary(CaptureBoundary::SourceStructure);
     }
-    captured_owners_current(&workspace, &owner_proofs)?;
-    let mut source_structure = inspection
-        .map(|query| workspace.source_structure(&root, query))
-        .transpose()
-        .map_err(|error| SourceError::failure(error.code, error.message))?;
-    captured_owners_current(&workspace, &owner_proofs)?;
+    let mut source_structure = if let Some(query) = inspection {
+        captured_owners_current(&workspace, &owner_proofs)?;
+        let structure = workspace
+            .source_structure(&root, query)
+            .map_err(|error| SourceError::failure(error.code, error.message))?;
+        captured_owners_current(&workspace, &owner_proofs)?;
+        Some(structure)
+    } else {
+        None
+    };
     if source_structure
         .as_ref()
         .and_then(|structure| structure.analysis_revision.as_deref())
-        .is_some_and(|revision| revision != owner_proofs[&root].0)
+        .is_some_and(|revision| revision != root_revision)
     {
         return Err(SourceError::failure(
             "INPUT_CHANGED",
             "Source inspection refreshed the analyzed input identity. No earlier model facts were returned. Repeat the request.",
         ));
     }
-    let source_declaration =
-        if let (Some(target), Some(structure)) = (declaration_target, source_structure.as_ref()) {
-            let file = structure
-                .files
-                .iter()
-                .find(|file| {
-                    target.file.as_ref().map_or(file.file == root_file, |key| {
-                        file.file.as_ref() == Some(key)
+    let source_declaration = if let (Some(target), Some(structure)) =
+        (declaration_target, source_structure.as_ref())
+    {
+        let file = structure
+            .files
+            .iter()
+            .find(|file| {
+                target.file.as_ref().map_or(file.file == root_file, |key| {
+                    file.file.as_ref() == Some(key)
+                })
+            })
+            .ok_or_else(|| {
+                SourceError::invalid(
+                    "The written target file is unavailable under this source policy.",
+                )
+            })?;
+        let index = workspace.written_index(file.file.as_deref().unwrap_or(&root), &file.text);
+        let byte = super::request::byte_position(&index, &file.text, target.line, target.column)
+            .map_err(|error| SourceError::invalid(error.message.to_string()))?;
+        file.inventory
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.span.start <= byte && byte < item.span.end)
+            .min_by_key(|(_, item)| item.span.end - item.span.start)
+            .filter(|(index, item)| {
+                use crate::engine::analysis_configuration::SourceAvailability;
+                file.inventory
+                    .name_use(item, byte)
+                    .is_some_and(|(_, site)| site.is_some_and(|site| site.declaration))
+                    || file.availability.get(*index).is_none_or(|row| {
+                        matches!(
+                            row.availability,
+                            SourceAvailability::Inactive | SourceAvailability::Unknown
+                        )
                     })
-                })
-                .ok_or_else(|| {
-                    SourceError::invalid(
-                        "The written target file is unavailable under this source policy.",
-                    )
-                })?;
-            let byte = super::request::byte_position(&file.text, target.line, target.column)
-                .map_err(|error| SourceError::invalid(error.message.to_string()))?;
-            file.inventory
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.span.start <= byte && byte < item.span.end)
-                .min_by_key(|(_, item)| item.span.end - item.span.start)
-                .filter(|(index, item)| {
-                    use crate::engine::analysis_configuration::SourceAvailability;
-                    file.inventory
-                        .name_use(item, byte)
-                        .is_some_and(|(_, site)| site.is_some_and(|site| site.declaration))
-                        || file.availability.get(*index).is_none_or(|row| {
-                            matches!(
-                                row.availability,
-                                SourceAvailability::Inactive | SourceAvailability::Unknown
-                            )
-                        })
-                })
-                .filter(|(_, item)| file.inventory.name_use(item, byte).is_some())
-                .map(|(_, item)| {
-                    workspace.written_declaration_at_use(
-                        &root,
-                        file.file.as_deref().unwrap_or(&root),
-                        file,
-                        item,
-                        byte,
-                    )
-                })
-        } else {
-            None
-        };
+            })
+            .filter(|(_, item)| file.inventory.name_use(item, byte).is_some())
+            .map(|(_, item)| {
+                workspace.written_declaration_at_use(
+                    &root,
+                    file.file.as_deref().unwrap_or(&root),
+                    file,
+                    item,
+                    byte,
+                )
+            })
+    } else {
+        None
+    };
     if let Some(lookup) = &source_declaration {
         for guard in &lookup.guards {
             guards.insert(guard.file.clone(), guard.clone());
@@ -944,7 +1322,7 @@ fn resolve_source_configured_inner(
         for source in &lookup.sources {
             sources
                 .entry(source.file.clone())
-                .or_insert_with(|| source.text.as_str().to_owned());
+                .or_insert_with(|| Arc::clone(&source.text));
         }
     }
     if let Some(structure) = &source_structure {
@@ -954,7 +1332,7 @@ fn resolve_source_configured_inner(
         for file in &structure.files {
             sources.insert(
                 file.file.clone().unwrap_or_else(|| root.clone()),
-                file.text.as_str().to_owned(),
+                Arc::clone(&file.text),
             );
         }
     }
@@ -975,18 +1353,20 @@ fn resolve_source_configured_inner(
             "Checked source and lookup candidate count exceeds the request file limit",
         ));
     }
-    for owner in &owner_roots {
-        control.check()?;
-        let snapshot_current = {
-            #[cfg(feature = "mcp-reuse")]
-            let _measurement = super::retention::measure(super::retention::Phase::Proof);
-            workspace.input_snapshot_is_current(owner)
-        };
-        if !snapshot_current {
-            return Err(SourceError::failure(
-                "INPUT_CHANGED",
-                "Source inputs changed while reading the checked owners; repeat the request",
-            ));
+    if read.is_none() {
+        for owner in &owner_roots {
+            control.check()?;
+            let snapshot_current = {
+                #[cfg(feature = "mcp-reuse")]
+                let _measurement = super::retention::measure(super::retention::Phase::Proof);
+                workspace.input_snapshot_is_current(owner)
+            };
+            if !snapshot_current {
+                return Err(SourceError::failure(
+                    "INPUT_CHANGED",
+                    "Source inputs changed while reading the checked owners; repeat the request",
+                ));
+            }
         }
     }
     let guards: Vec<_> = guards.into_values().collect();
@@ -1003,18 +1383,37 @@ fn resolve_source_configured_inner(
             "Source or lookup facts changed while capturing this request; repeat the request.",
         ));
     }
-    captured_owners_current(&workspace, &owner_proofs)?;
+    if read.is_none() {
+        captured_owners_current(&workspace, &owner_proofs)?;
+    }
     let metadata = workspace
         .analysis_metadata(&root)
         .map_err(|error| SourceError::failure(error.code, error.message))?;
-    captured_owners_current(&workspace, &owner_proofs)?;
-    if metadata.revision != owner_proofs[&root].0 {
+    if let Some(read) = read {
+        #[cfg(feature = "mcp-reuse")]
+        let _measurement = super::retention::measure(super::retention::Phase::Proof);
+        if !read.is_current(&workspace) {
+            control.check()?;
+            return Err(SourceError::failure(
+                "INPUT_CHANGED",
+                "Source inputs changed while capturing analysis metadata. Repeat the request.",
+            ));
+        }
+    } else {
+        captured_owners_current(&workspace, &owner_proofs)?;
+    }
+    if metadata.revision != root_revision {
         return Err(SourceError::failure(
             "INPUT_CHANGED",
             "Analysis metadata refreshed the analyzed input identity. No earlier model facts were returned. Repeat the request.",
         ));
     }
     let mut identity = json!({"source_policy":kind,"root":root_file,"owner_roots":owner_roots,"include_dirs":include_dirs,"macro_work_limit":control.macro_work_limit,"guards":guards,"configuration_id":metadata.selection.configuration_id,"source_structure_revision":source_structure.as_ref().map(|source| &source.revision)});
+    for owner in &owner_roots {
+        if let Some(aliases) = workspace.input_aliases_at(owner) {
+            identity["lookup_aliases"][owner] = json!(aliases);
+        }
+    }
     if let Some(lookup) = &source_declaration {
         identity["source_declaration_resolutions"] = json!(lookup.resolutions);
     }
@@ -1045,10 +1444,11 @@ fn resolve_source_configured_inner(
     }
     let line_indexes = sources
         .iter()
-        .map(|(file, text)| (file.clone(), LineIndex::new(text)))
+        .map(|(file, text)| (file.clone(), workspace.written_index(file, text)))
         .collect();
     control.check()?;
     Ok(SourceSnapshot {
+        facts: None,
         source_structure,
         source_declaration,
         workspace,
@@ -1084,9 +1484,9 @@ fn checked_owners(root: &str, owners: Vec<String>) -> Vec<String> {
     out
 }
 
-fn validate_paths(paths: &[String]) -> Result<(), SourceError> {
+fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a String>) -> Result<(), SourceError> {
     if paths
-        .iter()
+        .into_iter()
         .any(|path| path.contains('\0') || path.is_empty())
     {
         Err(SourceError::invalid(
@@ -1098,7 +1498,7 @@ fn validate_paths(paths: &[String]) -> Result<(), SourceError> {
 }
 
 fn validate_aliases(files: &BTreeMap<String, String>) -> Result<(), SourceError> {
-    validate_paths(&files.keys().cloned().collect::<Vec<_>>())?;
+    validate_paths(files.keys())?;
     let mut identities = BTreeSet::new();
     for key in files.keys() {
         let lookup = supplied_path_key(key);
@@ -1111,7 +1511,10 @@ fn validate_aliases(files: &BTreeMap<String, String>) -> Result<(), SourceError>
     Ok(())
 }
 
-fn check_files(files: &BTreeMap<String, String>, limits: &SourceLimits) -> Result<(), SourceError> {
+fn check_files<'a>(
+    files: impl ExactSizeIterator<Item = &'a String>,
+    limits: &SourceLimits,
+) -> Result<(), SourceError> {
     let mut bytes = 0usize;
     if files.len() > limits.max_files {
         return Err(SourceError::failure(
@@ -1119,7 +1522,7 @@ fn check_files(files: &BTreeMap<String, String>, limits: &SourceLimits) -> Resul
             "Supplied file count exceeds the request file limit",
         ));
     }
-    for text in files.values() {
+    for text in files {
         if text.len() > limits.max_file_bytes
             || text.len() > limits.max_source_bytes.saturating_sub(bytes)
         {
@@ -1173,6 +1576,82 @@ mod tests {
         match resolve_source(input, None, control) {
             Ok(_) => panic!("source unexpectedly accepted"),
             Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn acquired_supplied_text_moves_to_the_workspace_without_a_second_buffer() {
+        // A consumed text or map request need not duplicate all its files
+        // on the way to the workspace. Keep the provided keys and bytes.
+        for prefix in ["", "/* 🧮 */\r\n", &format!("// {}\n", "x".repeat(8192))] {
+            for mode in ["text", "map", "override"] {
+                let text = format!("{prefix}{MODEL}");
+                let original = text.as_ptr();
+                let path = "Models/X.mod";
+                let input = match mode {
+                    "text" => SourceInput::Text { text },
+                    "map" => SourceInput::Map {
+                        root: path.into(),
+                        files: BTreeMap::from([(path.into(), text)]),
+                        root_text: None,
+                        include_dirs: vec![],
+                        owner_roots: vec![],
+                    },
+                    _ => SourceInput::Map {
+                        root: path.into(),
+                        files: BTreeMap::from([(path.into(), "var stale;".into())]),
+                        root_text: Some(text),
+                        include_dirs: vec![],
+                        owner_roots: vec![],
+                    },
+                };
+                let snapshot = resolve_source(input, None, &RequestControl::default()).unwrap();
+                let actual = snapshot
+                    .workspace
+                    .source_for_normalized_key(&snapshot.root)
+                    .unwrap();
+                assert_eq!(actual, format!("{prefix}{MODEL}"));
+                assert_eq!(actual.as_ptr(), original, "{mode}");
+                assert_eq!(snapshot.raw.as_ptr(), original, "root copy for {mode}");
+                assert_eq!(
+                    snapshot.sources[&snapshot.root].as_ptr(),
+                    original,
+                    "captured source copy for {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn supplied_map_diagnostics_do_not_resolve_keys_as_host_paths_or_editor_uris() {
+        // Names that resemble a Windows path or an untitled LSP document
+        // are still supplied caller keys. Only executed includes in this map
+        // can contribute facts, even when a diagnostic needs an origin.
+        use crate::engine::workspace::include_resolver::PATH_LOOKUPS;
+        for prefix in ["", "Models/", "C:\\temp\\", "untitled:/", "dygnosis-text:/"] {
+            let root = format!("{prefix}root.mod");
+            let child = format!("{prefix}piece.inc");
+            let files = [
+                (
+                    root.as_str(),
+                    "var y;\nmodel;\n@#include \"piece.inc\"\nend;\n",
+                ),
+                (child.as_str(), "y=unknown;\n"),
+            ];
+            let control = RequestControl::default();
+            PATH_LOOKUPS.set(0);
+            let mut capture = resolve_source(mapped(&root, &files), None, &control).unwrap();
+            let set = capture.diagnostics(&control.cancelled).unwrap();
+            assert_eq!(PATH_LOOKUPS.get(), 0, "host lookup for {root}");
+            assert!(
+                set.diagnostics
+                    .iter()
+                    .zip(&set.origins)
+                    .any(|(d, origin)| d.code == "E020"
+                        && origin.as_ref().is_some_and(|o| o.file == child)),
+                "{root} {:?}",
+                set.diagnostics
+            );
         }
     }
 
@@ -1290,6 +1769,48 @@ mod tests {
         assert_eq!(result.code, "CANCELLED");
         assert_eq!(control.progress.completed.load(Ordering::SeqCst), 0);
     }
+    #[test]
+    fn comparisons_of_parameter_values_can_share_boundaries_but_not_executions() {
+        // A coefficient or name edit must reach After with a new revision even
+        // if the standalone lexer can use the Before token buffer unchanged.
+        use crate::engine::language::lexer::TOKENIZED_BYTES;
+        let control = RequestControl::default();
+        for named in [true, false] {
+            let input = |value: &str| {
+                let text = format!("var x; parameters rho; rho={value}; model; x=rho*x(-1); end;");
+                if named {
+                    mapped("a.mod", &[("a.mod", &text)])
+                } else {
+                    SourceInput::Text { text }
+                }
+            };
+            let before = resolve_source(input(".7"), None, &control).unwrap();
+            for value in [".9", ".0", "12", "-2"] {
+                let reference = resolve_source(input(value), None, &control).unwrap();
+                TOKENIZED_BYTES.set(0);
+                let after = resolve_source_configured_reusing(
+                    input(value),
+                    None,
+                    &control,
+                    None,
+                    None,
+                    Some((&before, false)),
+                )
+                .unwrap();
+                if value.starts_with('.') {
+                    assert_eq!(TOKENIZED_BYTES.get(), 0, "{named} {value}");
+                }
+                assert_ne!(before.revision, after.revision);
+                assert_eq!(after.inputs, reference.inputs);
+                assert_eq!(after.model.source, reference.model.source);
+                let assignment = &after.model.param_assignments[0].expression;
+                assert_eq!(assignment, &reference.model.param_assignments[0].expression);
+                assert_ne!(assignment, &before.model.param_assignments[0].expression);
+                assert!(!Arc::ptr_eq(&before.model, &after.model));
+            }
+        }
+    }
+
     #[test]
     fn reused_analysis_uses_the_next_requests_cancellation() {
         // A completed worker cancels its flag on disposal. That flag must not
@@ -1584,6 +2105,122 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn single_owner_reads_once_for_acquisition_and_once_for_return() {
+        // Extra checks used to re-open every candidate between metadata and
+        // the model it describes. Edits, including negative lookups becoming
+        // present, must still invalidate the entire snapshot on the final read.
+        use crate::engine::workspace::INPUT_FILE_READS;
+        for copies in [1, 3, 12] {
+            let fixture = DiskFixture::new();
+            fixture.write("root.mod", &format!(
+                "var y;\n@#for i in 1:{copies}\n@#include \"piece.inc\"\n@#endfor\nmodel; y=0; end;\n"
+            ));
+            fixture.write("piece.inc", "// comment a\n");
+            let input = SourceInput::Disk {
+                root: fixture.key("root.mod"),
+                include_dirs: vec![],
+                owner_roots: vec![],
+            };
+            let control = RequestControl::default();
+            let original = resolve_source(input.clone(), None, &control).unwrap();
+            let acquire = || {
+                resolve_source_configured_reusing(
+                    input.clone(),
+                    Some(&original.revision),
+                    &control,
+                    None,
+                    None,
+                    Some((&original, true)),
+                )
+            };
+            INPUT_FILE_READS.set(0);
+            let fresh = acquire().unwrap();
+            assert_eq!(fresh.inputs, original.inputs, "copies={copies}");
+            let paths = fresh.guards.len();
+            assert!(
+                INPUT_FILE_READS.get() <= 2 * paths,
+                "copies={copies} paths={paths} observations={}",
+                INPUT_FILE_READS.get()
+            );
+            for name in ["piece.inc", "root_steadystate.m"] {
+                let path = fixture.0.join(name);
+                let err = with_capture_hook(
+                    CaptureBoundary::AnalysisMetadata,
+                    move || std::fs::write(path, "// comment b\n").unwrap(),
+                    acquire,
+                )
+                .err()
+                .expect("edits during capture must be refused");
+                assert_eq!(err.code, "INPUT_CHANGED", "{name} copies={copies}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.0.join(name)).unwrap(),
+                    "// comment b\n"
+                );
+                fixture.write("piece.inc", "// comment a\n");
+            }
+        }
+    }
+
+    // Final comparison validation used to observe the same disk path up
+    // to four times and must still reject a change on either side.
+    #[test]
+    fn comparison_rechecks_the_current_union_once_per_boundary() {
+        use crate::engine::workspace::INPUT_FILE_READS;
+        use crate::mcp::multi_request::validate_supplied_comparison;
+        let control = RequestControl::default();
+        for same_root in [false, true] {
+            for change in ["body.inc", "left.mod", "right.mod", "left_steadystate.m"] {
+                if same_root && change == "right.mod" {
+                    continue;
+                }
+                let fixture = DiskFixture::new();
+                for name in ["left.mod", "right.mod"] {
+                    fixture.write(name, "@#include \"body.inc\"\nmodel; x=0; end;");
+                }
+                fixture.write("body.inc", "var x;");
+                let capture = |name: &str| {
+                    resolve_source(
+                        SourceInput::Disk {
+                            root: fixture.key(name),
+                            include_dirs: vec![],
+                            owner_roots: vec![],
+                        },
+                        None,
+                        &control,
+                    )
+                    .unwrap()
+                };
+                let before = capture("left.mod");
+                let after = capture(if same_root { "left.mod" } else { "right.mod" });
+                let paths: std::collections::BTreeSet<_> = before
+                    .guards
+                    .iter()
+                    .chain(&after.guards)
+                    .map(|g| &g.file)
+                    .collect();
+                INPUT_FILE_READS.set(0);
+                validate_supplied_comparison(&before, &after, &control)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(INPUT_FILE_READS.get(), paths.len(), "{same_root} {change}");
+                fixture.write(change, "var z;");
+                let error = validate_supplied_comparison(&before, &after, &control)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error["code"], "INPUT_CHANGED", "{same_root} {change}");
+            }
+        }
+        // Equal logical keys do not imply a common disk owner in supplied maps.
+        let map = |src| resolve_source(mapped("a.mod", &[("a.mod", src)]), None, &control).unwrap();
+        let (a, b) = (map(MODEL), map("var y; model; y=1; end;"));
+        INPUT_FILE_READS.set(0);
+        validate_supplied_comparison(&a, &b, &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!(INPUT_FILE_READS.get(), a.guards.len() + b.guards.len());
+    }
+
     struct DiskFixture(PathBuf);
     impl DiskFixture {
         fn new() -> Self {
@@ -1670,9 +2307,13 @@ mod tests {
         let snapshot = resolve_source(input, None, &RequestControl::default()).unwrap();
         assert_eq!(snapshot.root, root);
         assert!(snapshot.sources.contains_key(child));
+        for (file, text) in &snapshot.sources {
+            let written = snapshot.workspace.source_for_normalized_key(file).unwrap();
+            assert_eq!(text.as_ptr(), written.as_ptr(), "copied {file}");
+        }
         assert!(snapshot.sources.contains_key("Search\\./extra.inc"));
         assert_eq!(
-            snapshot.raw,
+            snapshot.raw.as_str(),
             "@#include \"parts/../parts/child.inc\"\n@#include \"extra.inc\"\nmodel; x=0; end;"
         );
         assert!(declared(&snapshot.model, "beta"));
@@ -1680,7 +2321,7 @@ mod tests {
         assert!(
             snapshot
                 .report
-                .model_map
+                .model_map()
                 .declarations
                 .iter()
                 .flat_map(|source| &source.segments)
@@ -2007,7 +2648,8 @@ mod tests {
         assert_eq!(
             resolve_source(input, None, &RequestControl::default())
                 .unwrap()
-                .raw,
+                .raw
+                .as_str(),
             ""
         );
     }

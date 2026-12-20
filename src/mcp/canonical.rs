@@ -2,7 +2,7 @@
 //! in the shared request workers and engine.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -13,6 +13,7 @@ use super::request::{ExpandedRange, LineRange, Target};
 use super::result::{Detail, Pages, ResultOptions, ToolResult};
 use super::source::{RequestControl, SourceInput};
 use crate::engine::analysis_configuration::AnalysisConfiguration;
+use crate::engine::catalog::syntax::{self, SyntaxQuery, SyntaxRecord};
 
 pub(super) const TOOL_NAMES: &[&str] = &[
     "dynare_syntax",
@@ -59,7 +60,7 @@ enum EquationSelector {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum BatchInput {
+pub(super) enum BatchInput {
     ConfiguredSources {
         jobs: Vec<ConfiguredSource>,
     },
@@ -85,9 +86,9 @@ enum BatchInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ConfiguredSource {
-    source: SourceInput,
-    analysis: AnalysisConfiguration,
+pub(super) struct ConfiguredSource {
+    pub(super) source: SourceInput,
+    pub(super) analysis: AnalysisConfiguration,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -430,8 +431,17 @@ pub(super) fn dispatch(
             "{tool} does not accept {key}; use the advertised version-3 schema"
         )));
     }
-    let params: Params =
-        serde_json::from_value(arguments.clone()).map_err(|e| invalid(e.to_string()))?;
+    // Decode source bodies once, by value. The checked revision binds
+    // them for paging. Only selectors and options pass to the adapters.
+    let options = Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "source" | "batch" | "comparison"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    let params: Params = serde_json::from_value(std::mem::replace(&mut arguments, options))
+        .map_err(|e| invalid(e.to_string()))?;
     if params
         .page_size
         .is_some_and(|size| !(1..=1000).contains(&size))
@@ -472,57 +482,33 @@ pub(super) fn dispatch(
     }
     if tool == "dynare_diagnose" {
         let object = arguments.as_object_mut().unwrap();
-        object.remove("batch");
-        object.remove("source");
         object.remove("expected_revision");
-        let batch = if let Some(batch) = &params.batch {
+        let batch = if let Some(batch) = params.batch {
             if params.expected_revision.is_some() {
                 return Err(invalid(
                     "A batch uses expected_revisions keyed by root, not expected_revision",
                 ));
             }
-            match batch {
-                BatchInput::ConfiguredSources { jobs } => {
-                    json!({"configured_sources":jobs.iter().map(|job|json!({"source":job.source,"analysis":job.analysis})).collect::<Vec<_>>()})
-                }
-                BatchInput::Map {
-                    files,
-                    roots,
-                    include_dirs,
-                    exclude_paths,
-                } => {
-                    json!({"files":files,"roots":roots,"include_dirs":include_dirs,"exclude_paths":exclude_paths})
-                }
-                BatchInput::Paths {
-                    paths,
-                    include_dirs,
-                    exclude_paths,
-                } => {
-                    json!({"paths":paths,"include_dirs":include_dirs,"exclude_paths":exclude_paths})
-                }
-                BatchInput::Sources { sources } => json!({"sources":sources}),
-            }
+            batch
         } else {
             if !params.expected_revisions.is_empty() {
                 return Err(invalid(
                     "One source uses expected_revision, not expected_revisions",
                 ));
             }
-            let source = params.source.as_ref().unwrap();
-            let root = match source {
-                SourceInput::Text { .. } => "input:1",
-                SourceInput::Map { root, .. } | SourceInput::Disk { root, .. } => root,
-            };
-            if let Some(expected) = &params.expected_revision {
+            let source = params.source.unwrap();
+            if let Some(expected) = params.expected_revision {
+                let root = match &source {
+                    SourceInput::Text { .. } => "input:1",
+                    SourceInput::Map { root, .. } | SourceInput::Disk { root, .. } => root,
+                };
                 object.insert("expected_revisions".into(), json!({root:expected}));
             }
-            json!({"sources":[source]})
+            BatchInput::Sources {
+                sources: vec![source],
+            }
         };
-        arguments
-            .as_object_mut()
-            .unwrap()
-            .extend(batch.as_object().unwrap().clone());
-        return super::multi_request::dispatch_batch(arguments, control);
+        return super::multi_request::dispatch_batch(arguments, control, Some(batch));
     }
     if tool == "dynare_compare_models" {
         if let Some(analysis) = arguments.as_object_mut().unwrap().remove("analysis_a") {
@@ -531,7 +517,6 @@ pub(super) fn dispatch(
         if let Some(analysis) = arguments.as_object_mut().unwrap().remove("analysis_b") {
             arguments["analysis_after"] = analysis;
         }
-        arguments.as_object_mut().unwrap().remove("comparison");
         match params
             .comparison
             .ok_or_else(|| invalid("comparison is required"))?
@@ -565,9 +550,7 @@ pub(super) fn dispatch(
             }
         }
     }
-    if params.source.is_none() {
-        return Err(invalid("source is required"));
-    }
+    let input = params.source.ok_or_else(|| invalid("source is required"))?;
     let object = arguments.as_object_mut().unwrap();
     if let Some(selector) = params.symbol {
         object.remove("symbol");
@@ -664,7 +647,7 @@ pub(super) fn dispatch(
     } else {
         tool
     };
-    super::request::dispatch_agent(actual, arguments, control)
+    super::request::dispatch_agent(actual, arguments, control, input)
 }
 
 fn output(params: &Params) -> ResultOptions {
@@ -676,23 +659,23 @@ fn output(params: &Params) -> ResultOptions {
     }
 }
 
+enum ReferenceRows<'a> {
+    Syntax(&'a [syntax::Form]),
+    Diagnostics(&'a [&'a super::DiagnosticCodeItem]),
+}
+
 fn reference_result(
-    tool: &str,
+    rows: ReferenceRows<'_>,
     params: &Params,
     arguments: &Value,
     mut result: ToolResult,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
+    let (tool, revision) = match rows {
+        ReferenceRows::Syntax(_) => ("dynare_syntax", syntax_revision()),
+        ReferenceRows::Diagnostics(_) => ("dynare_diagnostic_info", env!("CARGO_PKG_VERSION")),
+    };
     let options = output(params);
-    let mut pages = match Pages::new(
-        &format!("v3:{tool}"),
-        if tool == "dynare_syntax" {
-            syntax_revision()
-        } else {
-            env!("CARGO_PKG_VERSION")
-        },
-        arguments,
-        &options,
-    ) {
+    let mut pages = match Pages::new(&format!("v3:{tool}"), revision, arguments, &options) {
         Ok(pages) => pages,
         Err(message) if message.starts_with("INPUT_CHANGED") => {
             return Ok(ToolResult::refused("INPUT_CHANGED", message).wire());
@@ -705,7 +688,34 @@ fn reference_result(
         .reasons
         .iter()
         .any(|reason| reason.code == "VALUE_REFERENCE_INCOMPLETE");
-    page_collections("", &mut result.data, &mut pages, complete);
+    match rows {
+        ReferenceRows::Syntax(forms) => {
+            // A single matching form can own nested pages of options and choices.
+            // A single returned form on an index page must never become that owner.
+            let index =
+                (forms.len() > 1).then(|| pages.projection_range("forms", forms.len(), complete));
+            page_collections("", &mut result.data, &mut pages, complete);
+            if let Some(range) = index {
+                result.data["forms"] = Value::Array(
+                    forms[range]
+                        .iter()
+                        .map(|form| index_form(form.record()))
+                        .collect(),
+                );
+            }
+        }
+        ReferenceRows::Diagnostics(codes) if !result.data.is_null() => {
+            let range = pages.projection_range("diagnostics", codes.len(), complete);
+            let mut diagnostics = json!(codes[range]);
+            if let Some(code) = &params.code
+                && let Some(row) = diagnostics.get_mut(0)
+            {
+                row["explanation"] = json!(super::dynare_explain(code));
+            }
+            result.data["diagnostics"] = diagnostics;
+        }
+        ReferenceRows::Diagnostics(_) => {}
+    }
     result.selection = pages.finish(&options);
     Ok(result.wire())
 }
@@ -720,7 +730,6 @@ fn syntax_revision() -> &'static str {
 }
 
 fn syntax(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::ErrorData> {
-    use crate::engine::catalog::syntax::{self, SyntaxQuery};
     if let Some(slot) = params.slot.as_deref() {
         if params.option.is_some() {
             return Err(invalid(
@@ -790,40 +799,37 @@ fn syntax(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::Er
         option: params.option.clone(),
         slot: params.slot.clone(),
     };
-    let found = syntax::query(&query);
-    let exact_option =
-        params.name.is_some() && found.records.len() == 1 && found.records[0].kind == "option";
-    let mut missing = Vec::new();
+    let found = syntax::select(&query);
+    let single = match found.records.as_ref() {
+        [form] => Some(form.record()),
+        _ => None,
+    };
+    let mut missing: Vec<_> = found
+        .missing_meanings()
+        .map(|(parent, option, name)| format!("{parent}.{option}={name}"))
+        .collect();
     let mut unresolved = Vec::new();
-    for row in &found.records {
-        if let Some(value) = &row.value
-            && value.description.is_empty()
-        {
-            missing.push(format!(
-                "{}.{}={}",
+    if params.name.is_some()
+        && let Some(row) = single
+        && row.kind == "option"
+        && let Some(domain) = &row.value_domain
+    {
+        if !domain.complete {
+            unresolved.push(format!(
+                "{}.{}: {}",
                 row.parent.as_deref().unwrap_or_default(),
-                row.option.as_deref().unwrap_or_default(),
-                row.name
+                row.name,
+                domain.gaps.join("; ")
             ));
         }
-        if exact_option && let Some(domain) = &row.value_domain {
-            if !domain.complete {
-                unresolved.push(format!(
-                    "{}.{}: {}",
+        for value in &domain.choices {
+            if value.description.is_empty() {
+                missing.push(format!(
+                    "{}.{}={}",
                     row.parent.as_deref().unwrap_or_default(),
                     row.name,
-                    domain.gaps.join("; ")
+                    value.value
                 ));
-            }
-            for value in &domain.choices {
-                if value.description.is_empty() {
-                    missing.push(format!(
-                        "{}.{}={}",
-                        row.parent.as_deref().unwrap_or_default(),
-                        row.name,
-                        value.value
-                    ));
-                }
             }
         }
     }
@@ -855,25 +861,25 @@ fn syntax(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::Er
         unresolved.sort_unstable();
         unresolved.dedup();
     }
-    let mut result = ToolResult::new(
-        json!({"forms":found.records,"available_contexts":found.available_contexts}),
-    );
+    let mut result = ToolResult::new(json!({"available_contexts":found.available_contexts}));
+    if found.records.len() <= 1 {
+        result.data["forms"] = json!(single.as_slice());
+    }
     if let Some(row) = owner {
         result.data["option_domain"] = domain_summary(row);
     }
     if !slot_settings.is_empty() {
         result.data["slot_domains"] = json!(slot_settings);
     }
-    let empty = result.data["forms"].as_array().is_none_or(Vec::is_empty);
+    let empty = found.records.is_empty();
     if params.option.is_some() && owner.is_none() {
         let command = params.parent.as_deref().unwrap_or_default();
         let option = params.option.as_deref().unwrap_or_default();
-        let known_command = syntax::records().iter().any(|row| {
+        let known_command = syntax::named(command).any(|row| {
             row.name.eq_ignore_ascii_case(command)
                 && matches!(row.kind.as_str(), "command" | "block" | "declaration")
         });
-        let known_option = syntax::records()
-            .iter()
+        let known_option = syntax::named(option)
             .any(|row| row.kind == "option" && row.name.eq_ignore_ascii_case(option));
         result.cause("refused", if known_command && known_option {"WRONG_CONTEXT"} else {"UNKNOWN_SYNTAX"},
             format!("No reference entry was found for option '{option}' under '{command}'. No values were returned. Check the command and option, or omit option to inspect the command."));
@@ -881,11 +887,9 @@ fn syntax(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::Er
         && let Some(slot) = params.slot.as_deref()
         && written_slot.is_none()
     {
-        let known_slot = syntax::records()
-            .iter()
-            .any(|row| row.slot.as_deref() == Some(slot));
+        let known_slot = syntax::known_slot(slot);
         let known_parent = params.parent.as_deref().is_none_or(|parent| {
-            syntax::records().iter().any(|row| {
+            syntax::named(parent).any(|row| {
                 row.name.eq_ignore_ascii_case(parent)
                     && matches!(row.kind.as_str(), "command" | "block" | "declaration")
             })
@@ -972,29 +976,32 @@ fn syntax(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::Er
             });
         }
     }
-    if result.data["forms"]
-        .as_array()
-        .is_some_and(|forms| forms.len() > 1)
-    {
-        for form in result.data["forms"].as_array_mut().unwrap() {
-            if let Some(options) = form.as_object_mut().unwrap().remove("options") {
-                form["option_count"] = json!(options.as_array().map_or(0, Vec::len));
-            }
-            if let Some(domain) = form.get_mut("value_domain").and_then(Value::as_object_mut)
-                && let Some(choices) = domain.remove("choices")
-            {
-                domain.insert(
-                    "choice_count".into(),
-                    json!(choices.as_array().map_or(0, Vec::len)),
-                );
-            }
-        }
-    }
-    reference_result("dynare_syntax", params, arguments, result)
+    reference_result(
+        ReferenceRows::Syntax(&found.records),
+        params,
+        arguments,
+        result,
+    )
 }
 
-fn domain_summary(row: &crate::engine::catalog::syntax::SyntaxRecord) -> Value {
+fn index_form(row: &SyntaxRecord) -> Value {
+    let mut form = json!(row);
+    let object = form.as_object_mut().expect("syntax form object");
+    object.remove("options");
+    object.insert("option_count".into(), json!(row.options.len()));
+    if let Some(domain) = object.get_mut("value_domain") {
+        summarize_domain(domain);
+    }
+    form
+}
+
+fn domain_summary(row: &SyntaxRecord) -> Value {
     let mut domain = serde_json::to_value(&row.value_domain).expect("value domain");
+    summarize_domain(&mut domain);
+    domain
+}
+
+fn summarize_domain(domain: &mut Value) {
     if let Some(object) = domain.as_object_mut()
         && let Some(choices) = object.remove("choices")
     {
@@ -1003,59 +1010,130 @@ fn domain_summary(row: &crate::engine::catalog::syntax::SyntaxRecord) -> Value {
             json!(choices.as_array().map_or(0, Vec::len)),
         );
     }
-    domain
 }
 
 fn diagnostic_info(params: &Params, arguments: &Value) -> Result<CallToolResult, rmcp::ErrorData> {
-    let mut rows = serde_json::to_value(super::dynare_list_diagnostic_codes()).unwrap();
-    rows.as_array_mut().unwrap().retain(|row| {
-        params.code.as_ref().is_none_or(|code| row["code"] == *code)
-            && params.kind.as_ref().is_none_or(|kind| row["kind"] == *kind)
-            && params.severity.as_ref().is_none_or(|severity| {
-                row["code"].as_str().is_some_and(|code| {
-                    code.starts_with(match severity.to_ascii_uppercase().as_str() {
-                        "ERROR" => "E",
-                        "WARNING" => "W",
-                        "INFORMATION" => "I",
-                        "HINT" => "H",
-                        _ => "?",
-                    })
-                })
-            })
-            && params.search.as_ref().is_none_or(|search| {
-                row.to_string()
-                    .to_lowercase()
-                    .contains(&search.to_lowercase())
-            })
+    static CODES: LazyLock<Vec<super::DiagnosticCodeItem>> =
+        LazyLock::new(super::dynare_list_diagnostic_codes);
+    // Search has always included the lowercased JSON field names and escapes.
+    static SEARCH: LazyLock<Vec<String>> = LazyLock::new(|| {
+        CODES
+            .iter()
+            .map(|row| json!(row).to_string().to_lowercase())
+            .collect()
     });
-    if let Some(code) = &params.code {
-        if !crate::engine::diagnostics::explain::known_codes().contains(&code.as_str()) {
-            return reference_result(
-                "dynare_diagnostic_info",
-                params,
-                arguments,
-                ToolResult::refused(
-                    "UNKNOWN_CODE",
-                    format!(
-                        "Diagnostic code {code} is not in the current catalog. Search or omit code to inspect known codes."
-                    ),
+    if let Some(code) = &params.code
+        && !CODES.iter().any(|row| row.code == *code)
+    {
+        return reference_result(
+            ReferenceRows::Diagnostics(&[]),
+            params,
+            arguments,
+            ToolResult::refused(
+                "UNKNOWN_CODE",
+                format!(
+                    "Diagnostic code {code} is not in the current catalog. Search or omit code to inspect known codes."
                 ),
-            );
-        }
-        if let Some(row) = rows.as_array_mut().unwrap().first_mut() {
-            row["explanation"] = json!(super::dynare_explain(code));
-        }
+            ),
+        );
     }
+    let prefix =
+        params
+            .severity
+            .as_ref()
+            .map(|severity| match severity.to_ascii_uppercase().as_str() {
+                "ERROR" => 'E',
+                "WARNING" => 'W',
+                "INFORMATION" => 'I',
+                "HINT" => 'H',
+                _ => '?',
+            });
+    let search = params.search.as_deref().map(str::to_lowercase);
+    let rows: Vec<_> = CODES
+        .iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            params.code.as_ref().is_none_or(|code| row.code == *code)
+                && params.kind.as_ref().is_none_or(|kind| row.kind == *kind)
+                && prefix.is_none_or(|prefix| row.code.starts_with(prefix))
+                && search
+                    .as_ref()
+                    .is_none_or(|search| SEARCH[*index].contains(search))
+        })
+        .map(|(_, row)| row)
+        .collect();
     reference_result(
-        "dynare_diagnostic_info",
+        ReferenceRows::Diagnostics(&rows),
         params,
         arguments,
-        ToolResult::new(json!({"diagnostics":rows})),
+        ToolResult::new(json!({})),
     )
 }
 
 /// Page nested fact collections with one response allowance. Syntax forms are
 /// selected before their option lists; edit proposals are never visited here.
+/// Walk object fields in wire order so deferred rows share the same
+/// coverage rules, exclusions and allowance as prebuilt collections.
+pub(super) fn page_fields(
+    path: &str,
+    object: &mut serde_json::Map<String, Value>,
+    complete: bool,
+    mut visit: impl FnMut(&str, &mut Value, bool),
+) {
+    let complete = object
+        .get("source_coverage")
+        .or_else(|| {
+            object
+                .contains_key("source_item_count")
+                .then(|| object.get("coverage"))
+                .flatten()
+        })
+        .and_then(|coverage| coverage.get("complete"))
+        .and_then(Value::as_bool)
+        .unwrap_or(complete);
+    for (key, value) in object.iter_mut() {
+        if [
+            "proposal",
+            "inputs",
+            "edits",
+            "range",
+            "coverage",
+            "summary",
+            "root_revisions",
+            "signatures",
+            "aliases",
+            "contexts",
+            "grammar_sources",
+            "manual_sources",
+            "runtime_sources",
+            "applicability",
+            "open_rules",
+            "gaps",
+            "value_rules",
+            "available_contexts",
+            "segments",
+            "origin_frames",
+            "tags",
+            "declaration",
+            "definition",
+            "scope",
+            "analysis",
+            "source_coverage",
+        ]
+        .contains(&key.as_str())
+            || key == "forms" && (path.ends_with("value_domain") || path.ends_with("option_domain"))
+        {
+            continue;
+        }
+        let next = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        visit(&next, value, complete);
+    }
+}
+
 pub(super) fn page_collections(path: &str, value: &mut Value, pages: &mut Pages, complete: bool) {
     match value {
         Value::Array(rows) => {
@@ -1092,61 +1170,9 @@ pub(super) fn page_collections(path: &str, value: &mut Value, pages: &mut Pages,
                 pages.collection_with_coverage(collection, rows, complete);
             }
         }
-        Value::Object(object) => {
-            let complete = object
-                .get("source_coverage")
-                .or_else(|| {
-                    object
-                        .contains_key("source_item_count")
-                        .then(|| object.get("coverage"))
-                        .flatten()
-                })
-                .and_then(|coverage| coverage.get("complete"))
-                .and_then(Value::as_bool)
-                .unwrap_or(complete);
-            for (key, value) in object.iter_mut() {
-                if [
-                    "proposal",
-                    "inputs",
-                    "edits",
-                    "range",
-                    "coverage",
-                    "summary",
-                    "root_revisions",
-                    "signatures",
-                    "aliases",
-                    "contexts",
-                    "grammar_sources",
-                    "manual_sources",
-                    "runtime_sources",
-                    "applicability",
-                    "open_rules",
-                    "gaps",
-                    "value_rules",
-                    "available_contexts",
-                    "segments",
-                    "origin_frames",
-                    "tags",
-                    "declaration",
-                    "definition",
-                    "scope",
-                    "analysis",
-                    "source_coverage",
-                ]
-                .contains(&key.as_str())
-                    || key == "forms"
-                        && (path.ends_with("value_domain") || path.ends_with("option_domain"))
-                {
-                    continue;
-                }
-                let next = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
-                page_collections(&next, value, pages, complete);
-            }
-        }
+        Value::Object(object) => page_fields(path, object, complete, |next, value, complete| {
+            page_collections(next, value, pages, complete);
+        }),
         _ => {}
     }
 }
@@ -1592,6 +1618,157 @@ mod tests {
         value
     }
 
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn an_over_limit_query_never_copies_the_source_to_reject_it() {
+        use crate::retained_memory::{Owner, Scope};
+
+        // The input already belongs to the transport. Repeating decoding
+        // and validation used to duplicate the entire file several times
+        // before the ordinary source limit could reject it.
+        let text = "🧮".repeat(128 * 1024);
+        for source in [
+            source(&text),
+            json!({"kind":"map","root":"x.mod","files":{"x.mod":text}}),
+            json!({"kind":"map","root":"x.mod","files":{"x.mod":""},"root_text":text}),
+        ] {
+            for tool in ["dynare_model_info", "dynare_equations"] {
+                let mut control = RequestControl::default();
+                control.limits.max_file_bytes = text.len() - 1;
+                let args = json!({"source":source});
+                let owner = Owner::new();
+                let initial = owner.peak_bytes();
+                let result = {
+                    let _scope = Scope::enter(owner.clone());
+                    dispatch(tool, args, control)
+                        .unwrap()
+                        .structured_content
+                        .unwrap()
+                };
+                let peak = owner.peak_bytes() - initial;
+                assert_eq!(result["outcome"]["status"], "refused", "{result}");
+                let reason = &result["outcome"]["reasons"][0];
+                assert_eq!(reason["code"], "SOURCE_LIMIT");
+                assert!(reason["message"].as_str().unwrap().contains("source limit"));
+                assert!(peak < text.len(), "{tool} allocated {peak} bytes");
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn a_diagnosis_rejects_oversized_roots_without_reencoding_the_batch() {
+        use crate::retained_memory::{Owner, Scope};
+
+        // Repackaging a source or copying the map for each root could multiply
+        // memory before the refusal, including the root_text overlay.
+        let text = "🧮".repeat(128 * 1024);
+        let map = json!({"kind":"map","root":"x.mod","files":{"x.mod":""},"root_text":text});
+        for args in [
+            json!({"source":source(&text)}),
+            json!({"source":map}),
+            json!({"batch":{"kind":"sources","sources":[map]}}),
+            json!({"batch":{"kind":"map","roots":["x.mod"],"files":{"x.mod":text}}}),
+            json!({"batch":{"kind":"map","roots":["x.mod","y.mod"],"files":{"x.mod":text,"y.mod":MODEL}}}),
+        ] {
+            let mut control = RequestControl::default();
+            control.limits.max_file_bytes = text.len() - 1;
+            let owner = Owner::new();
+            let initial = owner.peak_bytes();
+            let result = {
+                let _scope = Scope::enter(owner.clone());
+                dispatch("dynare_diagnose", args, control)
+                    .unwrap()
+                    .structured_content
+                    .unwrap()
+            };
+            let peak = owner.peak_bytes() - initial;
+            let row = &result["data"]["roots"][0];
+            assert_eq!(row["status"], "unfinished", "{result}");
+            assert_eq!(row["code"], "SOURCE_LIMIT");
+            assert!(row["failure"].as_str().unwrap().contains("source limit"));
+            assert!(peak < text.len(), "diagnosis allocated {peak} bytes");
+        }
+    }
+
+    #[test]
+    fn a_stale_map_root_cannot_consume_the_remaining_inputs() {
+        // A failed revision check can occur after acquiring the map. Each
+        // later root must still see its exact text and its own include search.
+        for prefix in ["", "inputs/", "α\\"] {
+            let a = format!("{prefix}a.mod");
+            let b = format!("{prefix}b.mod");
+            let missing = format!("{prefix}absent.mod");
+            let mut files = json!({"common/body.inc":MODEL});
+            files[&a] = json!("var a; model; a=1; end;");
+            files[&b] = json!("@#include \"body.inc\"\n");
+            let mut args = json!({"batch":{"kind":"map","roots":[b,missing,a,b],
+                "files":files,"include_dirs":["common"]}});
+            let baseline = call("dynare_diagnose", args.clone());
+            assert_eq!(baseline["data"]["summary"]["checked"], 2, "{baseline}");
+            for (index, stale) in [&a, &b].into_iter().enumerate() {
+                let valid = 1 - index;
+                let mut revisions = json!({});
+                revisions[&a] = baseline["inputs"][0]["revision"].clone();
+                revisions[&b] = baseline["inputs"][1]["revision"].clone();
+                revisions[stale] = json!("0".repeat(64));
+                args["expected_revisions"] = revisions;
+                let checked = call("dynare_diagnose", args.clone());
+                assert_eq!(checked["data"]["summary"]["checked"], 1, "{checked}");
+                assert_eq!(checked["inputs"][0], baseline["inputs"][valid]);
+                let reports = checked["data"]["roots"].as_array().unwrap();
+                assert!(
+                    reports
+                        .iter()
+                        .any(|row| row["root"] == *stale && row["code"] == "INPUT_CHANGED")
+                );
+                assert!(
+                    reports
+                        .iter()
+                        .any(|row| row["root"] == missing && row["code"] == "ROOT_NOT_FOUND")
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn batch_map_roots_do_not_each_keep_a_copy_of_unused_files() {
+        use crate::retained_memory::{Owner, Scope};
+
+        // An unused file must not cost one buffer per root while completed
+        // checks wait for the final batch validation and rendering.
+        let unused = "🧮".repeat(128 * 1024);
+        for count in [6, 12] {
+            let roots: Vec<_> = (0..count).map(|i| format!("models/r{i}.mod")).collect();
+            let run = |padding: &str| {
+                let mut files = json!({"shared/body.inc":MODEL, "unused.inc":padding});
+                for root in &roots {
+                    files[root] = json!("@#include \"body.inc\"\n");
+                }
+                let args = json!({"batch":{"kind":"map","roots":roots,"files":files,
+                    "include_dirs":["shared"]}});
+                let owner = Owner::new();
+                let initial = owner.peak_bytes();
+                let result = {
+                    let _scope = Scope::enter(owner.clone());
+                    call("dynare_diagnose", args)
+                };
+                assert_eq!(result["data"]["summary"]["checked"], count, "{result}");
+                (result, owner.peak_bytes() - initial)
+            };
+            let (small, low) = run("");
+            let (large, high) = run(&unused);
+            assert_eq!(small["data"], large["data"]);
+            assert_eq!(small["inputs"], large["inputs"]);
+            let extra = high.saturating_sub(low);
+            assert!(
+                extra <= unused.len() * 3,
+                "{count} roots allocated {extra} extra bytes"
+            );
+        }
+    }
+
     // Guards a compact default still computing and returning every name list.
     #[test]
     fn model_default_is_scalar_and_source_relationships_are_available_on_demand() {
@@ -1901,6 +2078,45 @@ mod tests {
                 .unwrap()
                 .contains("a")
         );
+    }
+
+    #[test]
+    fn syntax_pages_resolve_details_only_for_returned_records() {
+        // The page budget must constrain detail lookups too. The directory
+        // still supplies the complete match count and publication order.
+        for key in [
+            json!({}),
+            json!({"kind":"option"}),
+            json!({"parent":"estimation"}),
+            json!({"search":"Forecast"}),
+            json!({"search":"model", "kind":"option"}),
+        ] {
+            let expected = syntax::query(&serde_json::from_value(key.clone()).unwrap());
+            for size in [1, 5, 13] {
+                let mut args = key.clone();
+                args["page_size"] = json!(size);
+                syntax::DETAIL_ROWS.set(0);
+                let result = call("dynare_syntax", args);
+                let reads = syntax::DETAIL_ROWS.get();
+                let rows = result["data"]["forms"].as_array().unwrap();
+                assert_eq!(rows.len(), size);
+                assert_eq!(
+                    result["selection"]["collections"]["forms"]["available_matches"],
+                    expected.records.len()
+                );
+                assert_eq!(
+                    result["data"]["available_contexts"],
+                    json!(expected.available_contexts)
+                );
+                for (row, record) in rows.iter().zip(&expected.records) {
+                    assert_eq!(row, &index_form(record));
+                }
+                assert!(
+                    reads <= rows.len(),
+                    "{reads} detail reads for {size} rows of {key}"
+                );
+            }
+        }
     }
 
     // Guards source-free language and diagnostic queries being split across

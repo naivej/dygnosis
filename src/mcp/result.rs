@@ -108,37 +108,43 @@ impl ToolResult {
         if let Some(coverage) = &self.coverage {
             collect_work_limits(coverage, None, &mut self.limits);
         }
-        let mut value = serde_json::to_value(&self).expect("result object");
         let build = |value: Value, status: &str| {
             let mut result = CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
             result.structured_content = Some(value);
             result.is_error = Some(status == "refused");
             result
         };
-        let full = build(value.clone(), &self.outcome.status);
+        // The large JSON subtrees already have their wire representation.
+        // Move them into the envelope. The size fallback omits all three.
+        let data = self.data.take();
+        let selection = self.selection.take();
+        let proposal = self.proposal.take();
+        let had_proposal = proposal.is_some()
+            || data
+                .get("actions")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| row.get("proposal").is_some()));
+        let mut envelope = serde_json::to_value(&self).expect("result object");
+        envelope["data"] = data;
+        envelope["selection"] = selection.unwrap_or_default();
+        envelope["proposal"] = proposal.unwrap_or_default();
+        let full = build(envelope, &self.outcome.status);
         let size = serde_json::to_vec(&full)
             .expect("complete wire result")
             .len()
             + 512;
-        let mut proposal_withheld = false;
-        if size > OUTPUT_BYTES {
-            let had_proposal = self.proposal.is_some()
-                || self
-                    .data
-                    .get("actions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|r| r.get("proposal").is_some()));
-            proposal_withheld = had_proposal;
-            self.data = Value::Null;
-            self.proposal = None;
-            self.selection = None;
-            self.cause(if had_proposal || self.outcome.status=="refused" { "refused" } else { "partial" }, "OUTPUT_LIMIT",
+        if size <= OUTPUT_BYTES {
+            return full;
+        }
+        drop(full);
+        self.cause(if had_proposal || self.outcome.status=="refused" { "refused" } else { "partial" }, "OUTPUT_LIMIT",
                 if had_proposal { "The complete edit proposal exceeds the output limit. No edits were returned. Select a smaller action or model owner set." }
                 else { "The requested detail exceeds the output limit. No result rows were returned. Request compact detail, selected sections or a bounded page." });
-            self.limits.push(json!({"code":"OUTPUT_LIMIT","ceiling_bytes":OUTPUT_BYTES,"requested_bytes":size,"omitted":"result detail"}));
-            value = serde_json::to_value(&self).expect("limited result object");
-        }
-        let limited = build(value, &self.outcome.status);
+        self.limits.push(json!({"code":"OUTPUT_LIMIT","ceiling_bytes":OUTPUT_BYTES,"requested_bytes":size,"omitted":"result detail"}));
+        let limited = build(
+            serde_json::to_value(&self).expect("limited result object"),
+            &self.outcome.status,
+        );
         if serde_json::to_vec(&limited)
             .expect("limited wire result")
             .len()
@@ -158,7 +164,7 @@ impl ToolResult {
                 code: "OUTPUT_LIMIT".into(),
                 message: format!(
                     "The result and its metadata exceed the output limit. No facts or proposal are available. Input guards and coverage were omitted; original outcome codes remain in limits. {}",
-                    if proposal_withheld {
+                    if had_proposal {
                         "Select a smaller action or model owner set; edit proposals cannot be paged."
                     } else {
                         "Use compact detail, selected sections or a smaller page."
@@ -277,6 +283,44 @@ pub(crate) struct Pages {
     projected: std::collections::HashSet<String>,
 }
 
+/// Filtered collections learn their total during the selection walk. Count
+/// every match but only construct the rows in the current cursor window.
+pub(super) struct PageRows<'a> {
+    pages: Option<&'a mut Pages>,
+    name: &'a str,
+    window: std::ops::Range<usize>,
+    total: usize,
+    rows: Vec<Value>,
+}
+
+impl<'a> PageRows<'a> {
+    pub(super) fn new(pages: Option<&'a mut Pages>, name: &'a str) -> Self {
+        let window = pages.as_ref().map_or(0..usize::MAX, |p| p.window(name));
+        Self {
+            pages,
+            name,
+            window,
+            total: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, render: impl FnOnce() -> Value) {
+        if self.window.contains(&self.total) {
+            self.rows.push(render());
+        }
+        self.total += 1;
+    }
+
+    pub(super) fn finish(self, complete: bool) -> (usize, Vec<Value>) {
+        if let Some(pages) = self.pages {
+            let selected = pages.projection_range(self.name, self.total, complete);
+            debug_assert_eq!(selected.len(), self.rows.len());
+        }
+        (self.total, self.rows)
+    }
+}
+
 impl Pages {
     pub fn new(
         tool: &str,
@@ -290,9 +334,10 @@ impl Pages {
         {
             return Err("page_size must be a whole number from 1 to 1000".into());
         }
-        let mut query = query.clone();
-        if let Some(object) = query.as_object_mut() {
-            for key in [
+        // Discard source payloads by key, before copying the small public
+        // filter set. The checked revision already binds their exact contents.
+        let filters = if let Some(object) = query.as_object() {
+            const OMIT: &[&str] = &[
                 "continuation",
                 "expected_revision",
                 "expected_revisions",
@@ -308,16 +353,20 @@ impl Pages {
                 "file_content_b",
                 "files_a",
                 "files_b",
-            ] {
-                object.remove(key);
-            }
-        }
-        let mut filters = query.clone();
-        if let Some(object) = filters.as_object_mut() {
-            for key in ["detail", "sections", "page_size"] {
-                object.remove(key);
-            }
-        }
+                "detail",
+                "sections",
+                "page_size",
+            ];
+            Value::Object(
+                object
+                    .iter()
+                    .filter(|(key, _)| !OMIT.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            )
+        } else {
+            query.clone()
+        };
         let query = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!({"filters":filters,"sections":options.sections,"detail":options.detail,"page_size":options.page_size})).expect("query JSON")));
         let cursor = if let Some(token) = &options.continuation {
             let cursor: Cursor =
@@ -391,21 +440,21 @@ impl Pages {
         self.collection_range(name, total, complete)
     }
 
+    fn window(&self, name: &str) -> std::ops::Range<usize> {
+        let start = self.cursor.offsets.get(name).copied().unwrap_or(0);
+        let allowance = self.remaining.or(self.size).unwrap_or(usize::MAX);
+        start..start.saturating_add(allowance)
+    }
+
     fn collection_range(
         &mut self,
         name: &str,
         total: usize,
         complete: bool,
     ) -> std::ops::Range<usize> {
-        let offset = self
-            .cursor
-            .offsets
-            .get(name)
-            .copied()
-            .unwrap_or(0)
-            .min(total);
-        let allowance = self.remaining.or(self.size).unwrap_or(total);
-        let end = offset.saturating_add(allowance).min(total);
+        let window = self.window(name);
+        let offset = window.start.min(total);
+        let end = window.end.min(total);
         if let Some(remaining) = &mut self.remaining {
             *remaining = remaining.saturating_sub(end - offset);
         }

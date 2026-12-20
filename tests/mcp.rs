@@ -2644,3 +2644,109 @@ fn dynare_related_files_synthetic_prior_and_irf() {
         "{rows}"
     );
 }
+
+#[test]
+fn extracting_a_local_chain_keeps_each_dependency_once_in_its_own_scope() {
+    // A later block may extend a local chain. Shared reads must neither
+    // duplicate its definitions nor import another dimension's namesakes.
+    for count in [1, 2, 5, 11] {
+        let names: Vec<_> = (0..count).map(|i| format!("aux_{i}")).collect();
+        for aggregate_first in [false, true] {
+            let mut source =
+                String::from("heterogeneity_dimension h;\nvar y;\nvar(heterogeneity=h) hy;\n");
+            for aggregate in [aggregate_first, !aggregate_first] {
+                let (block, lhs, seed) = if aggregate {
+                    ("model;", "y", 53)
+                } else {
+                    ("model(heterogeneity=h);", "hy", 71)
+                };
+                for (i, name) in names.iter().enumerate() {
+                    let rhs = if i == 0 {
+                        seed.to_string()
+                    } else {
+                        format!("{} + aux_0", names[i - 1])
+                    };
+                    source += &format!("{block}\n#{name} = {rhs};\nend;\n");
+                }
+                let last = names.last().unwrap();
+                source += &format!(
+                    "{block}\n#unused = 42;\n[name='{lhs}_tag']\n{lhs} = {last} + {last};\nend;\n"
+                );
+            }
+            for (lhs, dimension, value) in [("y", None, 53), ("hy", Some("h"), 71)] {
+                let selected = dynare_extract(
+                    &source,
+                    None,
+                    None,
+                    &[format!("{lhs}_tag")],
+                    &HashMap::new(),
+                    dimension,
+                )
+                .expect("all selected dependencies are available");
+                let fragment = selected["fragment"].as_str().unwrap();
+                assert!(
+                    fragment.contains(&format!("#aux_0 = {value};")),
+                    "{fragment}"
+                );
+                let info = dynare_model_info(fragment, None, None);
+                let definitions = info["model_locals"]["definitions"].as_array().unwrap();
+                assert_eq!(
+                    definitions
+                        .iter()
+                        .map(|row| row["name"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    names,
+                    "{fragment}"
+                );
+                assert!(
+                    definitions
+                        .iter()
+                        .all(|row| row["dimension"] == json!(dimension)),
+                    "{fragment}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn either_occbin_order_exposes_all_tagged_rows_and_one_policy_equation() {
+    // A name lookup must not collapse regimes. Conversely the equation gap
+    // counts their single policy and excludes model-local definitions.
+    for order in [["relax", "bind"], ["bind", "relax"]] {
+        for locals in [0, 1, 4] {
+            for newline in ["\n", "\r\n"] {
+                let definitions = (0..locals)
+                    .map(|i| format!("#helper{i}={i};\n"))
+                    .collect::<String>();
+                let cases = order
+                    .map(|role| {
+                        format!(
+                            "/* π🧮 */ [name='policy', {role}='ELB'] i={};\n",
+                            u8::from(role == "relax")
+                        )
+                    })
+                    .concat();
+                let text = format!("var i;\nmodel;\n{definitions}{cases}end;\noccbin_constraints;\nname 'ELB';\nbind i <= 0;\nrelax i > 0;\nend;\n").replace('\n', newline);
+                let selected = dynare_equations(&text, None, None, Some("policy"), None);
+                let rows = selected["equations"].as_array().unwrap();
+                assert_eq!(rows.len(), order.len(), "{selected}");
+                assert_eq!(selected["count_gap"]["n_equations"], 1, "{selected}");
+                assert_eq!(selected["count_gap"]["delta"], 0);
+                assert_eq!(dynare_expand(&text, None, None)["n_equations"], order.len());
+                for (i, role) in order.iter().enumerate() {
+                    let row = &rows[i];
+                    assert_eq!(row["tags"][*role], "ELB");
+                    assert_eq!(row["index"], i);
+                    let indexed = dynare_equations(&text, None, None, None, Some(i));
+                    assert_eq!(row, &indexed["equations"][0]);
+                    assert!(
+                        slice_origin(&text, &row["origin"]).contains(&format!("{role}='ELB'")),
+                        "{row}"
+                    );
+                    assert!(row.get("lhs").is_none() && row.get("rhs").is_none());
+                }
+            }
+        }
+    }
+}

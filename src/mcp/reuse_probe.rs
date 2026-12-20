@@ -111,11 +111,10 @@ impl Checkout {
         let payload_bytes = snapshot
             .sources
             .values()
-            .map(String::len)
+            .map(|text| text.len())
             .sum::<usize>()
-            .saturating_add(snapshot.raw.len())
             .saturating_add(snapshot.model.source.len())
-            .saturating_add(snapshot.report.effective_text.len());
+            .saturating_add(snapshot.report.effective_text().len());
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let state = state.as_mut().unwrap();
@@ -130,9 +129,10 @@ impl Checkout {
             if payload_bytes > state.payload_limit {
                 return;
             }
-            // Copying is inside the timed acquisition. Only immutable analysis
-            // Arcs are shared; the next request owns its Workspace and controls.
+            // Copying is inside the timed acquisition. Only immutable text and
+            // analysis are shared; the next request owns its Workspace and controls.
             let retained = SourceSnapshot {
+                facts: None,
                 source_declaration: None,
                 source_structure: None,
                 workspace: snapshot

@@ -124,18 +124,26 @@ fn refused_direct_analysis_configuration_keeps_source_provenance() {
 #[test]
 fn blank_equation_tag_values_are_refused_before_model_projection() {
     // Guards MCP accepting tag values that editor metadata cannot represent.
-    for value in ["", " ", "\t\n"] {
-        let result = call(
-            "dynare_model_info",
-            json!({"source":source("var a; model; [name='a'] a=0; end;"),
-                "analysis":{"equation_selection":{"mode":"include","values":[value]}}}),
-        );
-        assert_eq!(result["outcome"]["status"], "refused");
-        assert_eq!(
-            result["outcome"]["reasons"][0]["code"],
-            "ANALYSIS_INVALID_EQUATION_SELECTION"
-        );
-        assert!(result["data"].is_null());
+    for mode in ["include", "exclude"] {
+        for value in ["", " ", "\t\n", "\r\n", "\u{2003}"] {
+            for values in [vec![value], vec!["a", value], vec![value, "a"]] {
+                let result = call(
+                    "dynare_model_info",
+                    json!({"source":source("var a; model; [name='a'] a=0; end;"),
+                        "analysis":{"equation_selection":{"mode":mode,"values":values}}}),
+                );
+                assert_eq!(result["outcome"]["status"], "refused", "{mode} {values:?}");
+                assert_eq!(
+                    result["outcome"]["reasons"][0]["code"],
+                    "ANALYSIS_INVALID_EQUATION_SELECTION"
+                );
+                assert!(result["data"].is_null());
+                let input = &result["inputs"][0];
+                assert_eq!(input["root"], "main.mod", "{mode} {values:?}");
+                assert_eq!(input["analysis"]["acquisition"], "refused");
+                assert!(input["revision"].is_null());
+            }
+        }
     }
 }
 

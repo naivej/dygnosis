@@ -12,7 +12,7 @@ use crate::engine::language::span::Span;
 
 use super::canonical::View;
 use super::request::{Params, byte_position};
-use super::result::ToolResult;
+use super::result::{PageRows, Pages, ToolResult};
 use super::source::SourceSnapshot;
 
 pub(super) struct Inspection {
@@ -103,6 +103,11 @@ fn cause(snapshot: &SourceSnapshot, cause: &AvailabilityCause) -> Value {
     json!({"code":cause.code,"message":cause.message,"file":cause.file,"range":cause.span.and_then(|span|snapshot.range(cause.file.as_deref().unwrap_or(&snapshot.root),span)),"target":cause.site,"branch_id":cause.branch_id})
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ITEM_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn item_json(
     snapshot: &SourceSnapshot,
     file: &SourceFileStructure,
@@ -112,6 +117,8 @@ fn item_json(
     if crate::engine::control::cancelled() {
         return Value::Null;
     }
+    #[cfg(test)]
+    ITEM_PROJECTIONS.update(|n| n + 1);
     let kind = match item.kind {
         SourceItemKind::Declaration => "declaration",
         SourceItemKind::Block => "block",
@@ -158,63 +165,120 @@ fn coverage(snapshot: &SourceSnapshot) -> Value {
             "range":snapshot.range(target.file.as_deref().unwrap_or(&snapshot.root),target.span)})).collect::<Vec<_>>()})
 }
 
-pub(super) fn structure_json(snapshot: &SourceSnapshot) -> Value {
+pub(super) fn structure_json(snapshot: &SourceSnapshot, mut pages: Option<&mut Pages>) -> Value {
     let Some(structure) = &snapshot.source_structure else {
         return Value::Null;
     };
-    let items: Vec<_> = structure
+    let complete = structure.coverage.complete;
+    let total = structure
         .files
         .iter()
-        .flat_map(|file| {
-            file.inventory
-                .items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item_json(snapshot, file, index, item))
-        })
-        .collect();
-    let directives: Vec<_> = structure.files.iter().flat_map(|file|file.sites.iter().map(|site|json!({
-        "target":site.target,"kind":site.kind,"name":site.name,"range":range(snapshot,file,site.span),"directive_range":range(snapshot,file,site.directive_span),"expected_text":site.expected_text,
-        "branches":site.branches.iter().map(|branch|json!({"branch_id":branch.branch_id,"directive_range":range(snapshot,file,branch.directive_span),"body_range":range(snapshot,file,branch.body_span),"expected_text":branch.expected_text})).collect::<Vec<_>>() }))).collect();
-    json!({"revision":structure.revision,"analysis_revision":structure.analysis_revision,"source_item_count":structure.coverage.complete.then_some(items.len()),"available_source_item_count":items.len(),"items":items,"directives":directives,"coverage":coverage(snapshot)})
+        .map(|file| file.inventory.items.len())
+        .sum::<usize>();
+    // Both counts come directly from the captured files. Directives precede
+    // items in the canonical object traversal, even on continuation pages.
+    let sites = structure
+        .files
+        .iter()
+        .map(|file| file.sites.len())
+        .sum::<usize>();
+    let directives = pages.as_deref_mut().map_or(0..sites, |pages| {
+        pages.projection_range("source_structure.directives", sites, complete)
+    });
+    let items = pages.map_or(0..total, |pages| {
+        pages.projection_range("source_structure.items", total, complete)
+    });
+    let mut data = json!({
+        "revision":structure.revision,
+        "analysis_revision":structure.analysis_revision,
+        "source_item_count":complete.then_some(total),
+        "available_source_item_count":total,
+        "coverage":coverage(snapshot),
+    });
+    data["directives"] = Value::Array(
+        structure
+            .files
+            .iter()
+            .flat_map(|file| file.sites.iter().map(move |site| (file, site)))
+            .skip(directives.start)
+            .take(directives.len())
+            .map(|(file, site)| {
+                #[cfg(test)]
+                ITEM_PROJECTIONS.update(|n| n + 1);
+                json!({
+                    "target":site.target,"kind":site.kind,"name":site.name,
+                    "range":range(snapshot,file,site.span),
+                    "directive_range":range(snapshot,file,site.directive_span),
+                    "expected_text":site.expected_text,
+                    "branches":site.branches.iter().map(|branch|json!({
+                        "branch_id":branch.branch_id,
+                        "directive_range":range(snapshot,file,branch.directive_span),
+                        "body_range":range(snapshot,file,branch.body_span),
+                        "expected_text":branch.expected_text
+                    })).collect::<Vec<_>>()
+                })
+            })
+            .collect(),
+    );
+    data["items"] = Value::Array(
+        structure
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.inventory
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, item)| (file, index, item))
+            })
+            .skip(items.start)
+            .take(items.len())
+            .map(|(file, index, item)| item_json(snapshot, file, index, item))
+            .collect(),
+    );
+    data
 }
 
 pub(super) fn equations(
     snapshot: &SourceSnapshot,
     params: &Params,
+    pages: Option<&mut Pages>,
 ) -> Result<ToolResult, ErrorData> {
     let structure = snapshot
         .source_structure
         .as_ref()
         .expect("source view acquired");
-    let rows: Vec<_> = structure
-        .files
-        .iter()
-        .flat_map(|file| {
-            file.inventory
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.kind == SourceItemKind::Equation)
-                .filter(|(_, item)| {
-                    params
-                        .name
-                        .as_ref()
-                        .is_none_or(|name| item.tags.get("name") == Some(name))
-                        && params
-                            .tags
-                            .iter()
-                            .all(|(key, value)| item.tags.get(key) == Some(value))
-                })
-                .map(|(index, item)| item_json(snapshot, file, index, item))
-        })
-        .collect();
-    Ok(ToolResult::new(
-        json!({"view":"source","label":"written equation templates","source_item_count":structure.coverage.complete.then_some(rows.len()),"available_source_item_count":rows.len(),"equation_templates":rows,"source_coverage":coverage(snapshot)}),
-    ))
+    let mut selected = PageRows::new(pages, "equation_templates");
+    for file in &structure.files {
+        for (index, item) in file.inventory.items.iter().enumerate() {
+            if crate::engine::control::cancelled() {
+                break;
+            }
+            if item.kind == SourceItemKind::Equation
+                && params
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| item.tags.get("name") == Some(name))
+                && params
+                    .tags
+                    .iter()
+                    .all(|(key, value)| item.tags.get(key) == Some(value))
+            {
+                selected.push(|| item_json(snapshot, file, index, item));
+            }
+        }
+    }
+    let (total, rows) = selected.finish(structure.coverage.complete);
+    let mut data = json!({"view":"source","label":"written equation templates","source_item_count":structure.coverage.complete.then_some(total),"available_source_item_count":total,"source_coverage":coverage(snapshot)});
+    data["equation_templates"] = Value::Array(rows);
+    Ok(ToolResult::new(data))
 }
 
-pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<ToolResult, ErrorData> {
+pub(super) fn symbols(
+    snapshot: &SourceSnapshot,
+    params: &Params,
+    pages: Option<&mut Pages>,
+) -> Result<ToolResult, ErrorData> {
     let structure = snapshot
         .source_structure
         .as_ref()
@@ -236,54 +300,48 @@ pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<Tool
                 })?;
             Ok::<_, ErrorData>((
                 source.file.clone(),
-                byte_position(&source.text, target.line, target.column)?,
+                byte_position(
+                    &snapshot.line_indexes[source.file.as_deref().unwrap_or(&snapshot.root)],
+                    &source.text,
+                    target.line,
+                    target.column,
+                )?,
             ))
         })
         .transpose()?;
-    let mut rows: Vec<_> = structure
-        .files
-        .iter()
-        .flat_map(|file| {
-            file.inventory
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    matches!(
-                        item.kind,
-                        SourceItemKind::Declaration | SourceItemKind::MacroDefinition
-                    )
+    let mut selected = PageRows::new(pages, "candidates");
+    let mut row_ids = HashSet::new();
+    let candidate = |file: &SourceFileStructure, index, item: &SourceItem| {
+        let mut row = item_json(snapshot, file, index, item);
+        row["label"] = json!("source candidate");
+        row["verified_binding"] = json!(false);
+        row
+    };
+    // Keep declaration order across files, then append only new named
+    // and lookup candidates. Deduplication spans all pages.
+    for file in &structure.files {
+        for (index, item) in file.inventory.items.iter().enumerate() {
+            if crate::engine::control::cancelled() {
+                break;
+            }
+            if matches!(
+                item.kind,
+                SourceItemKind::Declaration | SourceItemKind::MacroDefinition
+            ) && params
+                .symbol
+                .as_ref()
+                .is_none_or(|name| item.name.as_ref() == Some(name))
+                && target.as_ref().is_none_or(|(selected, byte)| {
+                    selected == &file.file
+                        && item.selection.start <= *byte
+                        && *byte < item.selection.end
                 })
-                .filter(|(_, item)| {
-                    params
-                        .symbol
-                        .as_ref()
-                        .is_none_or(|name| item.name.as_ref() == Some(name))
-                })
-                .filter(|(_, item)| {
-                    target.as_ref().is_none_or(|(selected, byte)| {
-                        selected == &file.file
-                            && item.selection.start <= *byte
-                            && *byte < item.selection.end
-                    })
-                })
-                .map(|(index, item)| {
-                    let mut row = item_json(snapshot, file, index, item);
-                    row["label"] = json!("source candidate");
-                    row["verified_binding"] = json!(false);
-                    row
-                })
-        })
-        .collect();
-    let mut row_ids: HashSet<_> = rows
-        .iter()
-        .map(|row| {
-            (
-                row["file"].as_str().map(str::to_owned),
-                row["source_id"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
+            {
+                row_ids.insert((file.file.as_deref(), item.source_id));
+                selected.push(|| candidate(file, index, item));
+            }
+        }
+    }
     for file in &structure.files {
         for site in file
             .inventory
@@ -312,13 +370,9 @@ pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<Tool
             {
                 continue;
             }
-            if !row_ids.insert((file.file.clone(), item.source_id.render())) {
-                continue;
+            if row_ids.insert((file.file.as_deref(), item.source_id)) {
+                selected.push(|| candidate(file, usize::MAX, &item));
             }
-            let mut row = item_json(snapshot, file, usize::MAX, &item);
-            row["label"] = json!("source candidate");
-            row["verified_binding"] = json!(false);
-            rows.push(row);
         }
     }
     if let Some(declaration) = snapshot
@@ -350,32 +404,31 @@ pub(super) fn symbols(snapshot: &SourceSnapshot, params: &Params) -> Result<Tool
                     lookup: None,
                 })
         });
-        if let Some(file) = existing.or(owned.as_ref()) {
-            let index = file
-                .inventory
-                .items
-                .iter()
-                .position(|item| item.source_id == declaration.item.source_id)
-                .unwrap_or(usize::MAX);
-            let mut row = item_json(snapshot, file, index, &declaration.item);
-            row["label"] = json!("source candidate");
-            row["verified_binding"] = json!(false);
-            if row_ids.insert((file.file.clone(), declaration.item.source_id.render())) {
-                rows.push(row);
-            }
+        if let Some(file) = existing.or(owned.as_ref())
+            && !row_ids.contains(&(file.file.as_deref(), declaration.item.source_id))
+        {
+            selected.push(|| {
+                let index = file
+                    .inventory
+                    .items
+                    .iter()
+                    .position(|item| item.source_id == declaration.item.source_id)
+                    .unwrap_or(usize::MAX);
+                candidate(file, index, &declaration.item)
+            });
         }
     }
-    let empty = rows.is_empty();
-    let mut result = ToolResult::new(
-        json!({"view":"source","label":"source candidates","source_item_count":structure.coverage.complete.then_some(rows.len()),"available_source_item_count":rows.len(),"candidates":rows,"source_coverage":coverage(snapshot)}),
-    );
+    let (total, rows) = selected.finish(structure.coverage.complete);
+    let mut data = json!({"view":"source","label":"source candidates","source_item_count":structure.coverage.complete.then_some(total),"available_source_item_count":total,"source_coverage":coverage(snapshot)});
+    data["candidates"] = Value::Array(rows);
+    let mut result = ToolResult::new(data);
     if let Some(cause) = snapshot
         .source_declaration
         .as_ref()
         .and_then(|lookup| lookup.cause.as_ref())
     {
         result.cause("partial", "SOURCE_DECLARATION_UNAVAILABLE", cause.clone());
-    } else if empty {
+    } else if total == 0 {
         let label = params
             .symbol
             .as_deref()

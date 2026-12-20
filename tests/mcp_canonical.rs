@@ -5,6 +5,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "support/files.rs"]
+mod files;
+use files::Files;
+
 struct Wire {
     child: Child,
     input: ChildStdin,
@@ -80,8 +84,268 @@ fn source() -> Value {
     json!({"kind":"text","text":MODEL})
 }
 
+// Index pages must partition the selected forms in reference order. In
+// particular a one-row page is not an exact match with its own nested budget.
+#[test]
+fn syntax_pages_preserve_order_counts_and_context_across_page_sizes() {
+    use dygnosis::catalog::syntax::records;
+
+    let mut wire = Wire::new("2025-06-18");
+    for kind in ["macro_directive", "declaration", "block"] {
+        let expected: Vec<_> = records().iter().filter(|row| row.kind == kind).collect();
+        for size in [1, 3, expected.len() - 1, expected.len() + 1] {
+            let mut args = json!({"kind":kind.to_uppercase(),"page_size":size});
+            for (page_index, chunk) in expected.chunks(size).enumerate() {
+                let page = wire.data("dynare_syntax", args.clone());
+                let rows = page["data"]["forms"].as_array().unwrap();
+                let meta = &page["selection"]["collections"]["forms"];
+                assert_eq!(meta["offset"], page_index * size, "{args}");
+                assert_eq!(meta["available_matches"], expected.len(), "{args}");
+                assert_eq!(meta["returned_count"], chunk.len(), "{args}");
+                assert_eq!(rows.len(), chunk.len(), "{args}");
+                for (row, expected) in rows.iter().zip(chunk) {
+                    assert_eq!(row["id"], expected.id, "{args}");
+                    assert_eq!(row["contexts"], json!(expected.contexts), "{args}");
+                    assert_eq!(row["option_count"], expected.options.len(), "{args}");
+                    assert!(row.get("options").is_none(), "{args}");
+                }
+                let token = &page["selection"]["continuation"];
+                assert_eq!(token.is_null(), (page_index + 1) * size >= expected.len());
+                args["continuation"] = token.clone();
+            }
+        }
+    }
+}
+
 // Guards a server advertising consolidation but still accepting old wrappers
 // or silently returning old/new defaults under the same negotiated protocol.
+#[test]
+fn diagnostic_pages_keep_exact_file_names_columns_ids_and_unfiltered_totals() {
+    let mut wire = Wire::new("2025-06-18");
+    for prefix in ["", "/* α🚲 */ ", "% 注释\r\n /* 界 */ "] {
+        let included = format!("{prefix}parameters p1 p2 p3 p4 p5;");
+        let input = json!({"kind":"map","root":"main.mod","files":{
+            "main.mod":"var y;\n@#include \"names.inc\"\nmodel; y=1; end;",
+            "names.inc":included
+        }});
+        let full = wire.data("dynare_diagnose", json!({"source": input, "page_size":100}));
+        let expected: Vec<_> = full["data"]["roots"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["code"] == "W010")
+            .cloned()
+            .collect();
+        assert_eq!(expected.len(), 5, "{full}");
+        for (index, row) in expected.iter().enumerate() {
+            let needle = format!("p{}", index + 1);
+            let before = &included[..included.find(&needle).unwrap()];
+            let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+            assert_eq!(row["file"], "names.inc");
+            assert_eq!(row["line"], before.lines().count());
+            assert_eq!(row["column"], column, "{row}");
+            assert_eq!(row["end_column"], column + needle.len());
+        }
+        for size in [1, 2, 4, 9] {
+            let mut args = json!({"source":input,"code":"W010","file":"names.inc","severity":"WARNING","page_size":size});
+            for (index, chunk) in expected.chunks(size).enumerate() {
+                let page = wire.data("dynare_diagnose", args.clone());
+                let meta = &page["selection"]["collections"]["diagnostics:main.mod"];
+                assert_eq!(meta["offset"], index * size);
+                assert_eq!(meta["total_matches"], expected.len());
+                assert_eq!(page["data"]["summary"], full["data"]["summary"]);
+                assert_eq!(
+                    page["data"]["roots"][0]["diagnostics"],
+                    json!(chunk),
+                    "{args}"
+                );
+                args["continuation"] = page["selection"]["continuation"].clone();
+                args["expected_revision"] = page["data"]["root_revisions"]["main.mod"].clone();
+                assert_eq!(
+                    args["continuation"].is_null(),
+                    (index + 1) * size >= expected.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stored_fix_selectors_are_valid_only_for_the_exact_diagnosed_input() {
+    let mut wire = Wire::new("2025-06-18");
+    for newline in ["\n", "\r\n", "\r"] {
+        for before in ["", "/* α🚲 */ "] {
+            for (value, edited) in [(".5", ".7"), ("21", "12")] {
+                let text = format!(
+                    "var y; parameters a;{newline}{before}a={value}{newline}model; y=a; end;"
+                );
+                let source = json!({"kind":"text","text":text});
+                let page = wire.data(
+                    "dynare_diagnose",
+                    json!({"source":source,"code":"E001","page_size":1}),
+                );
+                let row = &page["data"]["roots"][0]["diagnostics"][0];
+                let mut args = row["fix_selector"].clone();
+                assert!(args.is_object(), "{text} {page}");
+                assert_eq!(args["diagnostic_ids"][0], row["diagnostic_id"]);
+                args["source"] = source;
+                let result = wire.data("dynare_actions", args.clone());
+                assert!(result["proposal"].is_object(), "{text} {result}");
+                args["source"]["text"] = json!(text.replace(value, edited));
+                let stale = wire.data("dynare_actions", args);
+                assert!(stale["proposal"].is_null(), "{stale}");
+                assert_eq!(
+                    stale["outcome"]["reasons"][0]["code"], "INPUT_CHANGED",
+                    "{stale}"
+                );
+            }
+        }
+    }
+}
+
+// An agent must be able to discover the paging and edit fields it actually
+// receives. A UTF-16 or byte column can replace a different identifier.
+#[test]
+fn advertised_collections_and_edit_guards_match_usable_wire_results() {
+    let mut wire = Wire::new("2025-06-18");
+    let list = wire.request("tools/list", json!({}));
+    let guidance = |tool: &str, property: &str| {
+        let item = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == tool)
+            .unwrap();
+        item["outputSchema"]["properties"][property]["description"]
+            .as_str()
+            .unwrap()
+    };
+    let explains = |description: &str, result: &Value, fields: &[&str]| {
+        for field in fields {
+            assert!(result.get(field).is_some(), "missing {field} in {result}");
+            assert!(
+                description
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == *field),
+                "undocumented {field} in {description}"
+            );
+        }
+    };
+    let paging = guidance("dynare_model_info", "selection");
+    let proposal = guidance("dynare_rename", "proposal");
+    for (newline, prefix) in [("\n", ""), ("\r\n", "/* α🚲 */ "), ("\r", "/* 物価 */ ")] {
+        for name in ["a", "beta_2"] {
+            let render = |id: &str| {
+                format!(
+                    "% {name}{newline}{prefix}var y; parameters {id}; {id}=0.5; model; y={id}; end;"
+                )
+            };
+            let text = render(name);
+            let source = json!({"kind":"text","text":text});
+            for size in [1, 2, 3] {
+                let mut args = json!({"source":source,"sections":["declarations"],"detail":"compact","page_size":size});
+                for (index, expected) in ["y", name].chunks(size).enumerate() {
+                    let page = wire.data("dynare_model_info", args.clone());
+                    let selection = &page["selection"];
+                    explains(paging, selection, &["collections", "continuation"]);
+                    let counts = &selection["collections"]["declarations"];
+                    explains(
+                        paging,
+                        counts,
+                        &[
+                            "returned_count",
+                            "available_matches",
+                            "total_matches",
+                            "offset",
+                        ],
+                    );
+                    assert_eq!(counts["returned_count"], expected.len());
+                    assert_eq!(counts["available_matches"], 2);
+                    assert_eq!(counts["total_matches"], 2);
+                    assert_eq!(counts["offset"], index * size);
+                    let rows = page["data"]["declarations"].as_array().unwrap();
+                    assert!(
+                        rows.iter()
+                            .map(|row| row["name"].as_str().unwrap())
+                            .eq(expected.iter().copied())
+                    );
+                    assert_eq!(selection["continuation"].is_null(), (index + 1) * size >= 2);
+                    args["continuation"] = selection["continuation"].clone();
+                    args["expected_revision"] = page["inputs"][0]["revision"].clone();
+                }
+            }
+            let result = wire.data(
+                "dynare_rename",
+                json!({"source":source,"symbol":{"kind":"name","name":name},"new_name":"rho"}),
+            );
+            let plan = &result["proposal"];
+            explains(
+                proposal,
+                plan,
+                &[
+                    "revision",
+                    "inputs",
+                    "edits",
+                    "checked_owners",
+                    "include_dirs",
+                    "source_policy",
+                ],
+            );
+            assert_eq!(plan["revision"], result["inputs"][0]["revision"]);
+            let input = &plan["inputs"][0];
+            explains(
+                proposal,
+                input,
+                &[
+                    "file",
+                    "identity",
+                    "exists",
+                    "directory",
+                    "length",
+                    "byte_sha256",
+                    "text_sha256",
+                ],
+            );
+            assert_eq!(input["length"], text.len());
+            assert_eq!(input["exists"], true);
+            assert_eq!(input["directory"], false);
+            assert!(input["byte_sha256"].is_string());
+            assert_eq!(input["byte_sha256"], input["text_sha256"]);
+            let (_, body) = text.split_once(newline).unwrap();
+            let mut chars: Vec<_> = body.chars().collect();
+            let mut edits = plan["edits"].as_array().unwrap().clone();
+            edits.sort_by_key(|edit| std::cmp::Reverse(edit["range"]["column"].as_u64().unwrap()));
+            for edit in edits {
+                explains(
+                    proposal,
+                    &edit,
+                    &["file", "range", "expected_text", "new_text"],
+                );
+                assert_eq!(input["file"], edit["file"]);
+                let range = &edit["range"];
+                explains(
+                    proposal,
+                    range,
+                    &["line", "column", "end_line", "end_column"],
+                );
+                assert_eq!(range["line"], 2);
+                assert_eq!(range["end_line"], 2);
+                let start = range["column"].as_u64().unwrap() as usize - 1;
+                let end = range["end_column"].as_u64().unwrap() as usize - 1;
+                assert_eq!(
+                    edit["expected_text"],
+                    chars[start..end].iter().collect::<String>()
+                );
+                chars.splice(start..end, edit["new_text"].as_str().unwrap().chars());
+            }
+            assert_eq!(
+                chars.into_iter().collect::<String>(),
+                render("rho").split_once(newline).unwrap().1
+            );
+        }
+    }
+}
+
 #[test]
 fn current_contract_rejects_retired_tools_and_arguments_over_stdio() {
     let mut current = Wire::new("2025-06-18");
@@ -566,4 +830,271 @@ fn incomplete_subsample_operands_do_not_add_references_over_stdio() {
     );
     assert_eq!(result["data"]["references"].as_array().unwrap().len(), 2);
     assert_eq!(result["coverage"][0]["complete"], true);
+}
+
+#[test]
+fn bulk_fixes_preserve_each_includes_bytes_and_report_the_rechecked_model() {
+    // A verified single edit cannot stand in for the combined change. After
+    // splicing, every replacement must still target its own captured bytes.
+    let mut wire = Wire::new("2025-06-18");
+    for nl in ["\n", "\r\n", "\r"] {
+        for other in ["\n", "\r\n", "\r"] {
+            for (a, b) in [("", ";"), (";", ""), (";", ";")] {
+                let mut source = json!({"kind":"map","root":"main.mod","files":{
+                    "main.mod":"var y z;\nparameters a b;\n@#include \"calib.inc\"\nmodel;\n@#include \"eqs.inc\"\nend;\n",
+                    "calib.inc":format!("a=1{a}{nl}b=2{b}{nl}"),
+                    "eqs.inc":format!("y=a{other}z=b{other}")
+                }});
+                let diagnosed = wire.data("dynare_diagnose", json!({"source":source}));
+                let action = wire.data("dynare_actions", json!({"source":source, "fixes":true}));
+                let edits = action["proposal"]["edits"].as_array().unwrap();
+                assert_eq!(action["proposal"]["checked_owners"], json!(["main.mod"]));
+                assert_eq!(
+                    action["inputs"][0]["revision"],
+                    diagnosed["inputs"][0]["revision"]
+                );
+                let mut changed = std::collections::BTreeSet::new();
+                for edit in edits {
+                    let file = edit["file"].as_str().unwrap();
+                    assert!(changed.insert(file));
+                    assert_eq!(edit["expected_text"], source["files"][file]);
+                    assert_ne!(edit["new_text"], edit["expected_text"]);
+                    source["files"][file] = edit["new_text"].clone();
+                }
+                assert_eq!(source["files"]["calib.inc"], format!("a=1;{nl}b=2;{nl}"));
+                assert_eq!(
+                    source["files"]["eqs.inc"],
+                    format!("y=a;{other}z=b;{other}")
+                );
+                assert_eq!(changed.len(), 1 + usize::from(a.is_empty() || b.is_empty()));
+                assert_eq!(
+                    action["data"]["fixed_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1 + changed.len()
+                );
+                let again = wire.data("dynare_actions", json!({"source":source,"fixes":true}));
+                assert_eq!(again["outcome"]["status"], "unchanged", "{again}");
+                assert!(again["proposal"].is_null());
+                assert_eq!(
+                    again["data"]["remaining_diagnostics"],
+                    action["data"]["remaining_diagnostics"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stored_line_breaks_belong_to_the_edited_file() {
+    // The root and included file can have different line endings, even when
+    // both expand into a single LF-normalized parser input.
+    let mut wire = Wire::new("2025-06-18");
+    for nl in ["\r\n", "\r", "\n"] {
+        for (text, expected) in [
+            ("var y;\nmodel;\ny=1;", "var y;\nmodel;\ny=1;\nend;"),
+            (
+                "var y z;\nmodel;\ny=1 z=2;\nend;\n",
+                "var y z;\nmodel;\ny=1 ;\nz=2;\nend;\n",
+            ),
+        ] {
+            let text = text.replace('\n', nl);
+            for (source, file) in [
+                (json!({"kind":"text","text":text}), Value::Null),
+                (
+                    json!({"kind":"map","root":"main.mod","files":{
+                        "main.mod":"@#include \"piece.inc\"\n","piece.inc":text
+                    }}),
+                    json!("piece.inc"),
+                ),
+            ] {
+                let action = wire.data("dynare_actions", json!({"source":source,"fixes":true}));
+                let edit = &action["proposal"]["edits"][0];
+                assert_eq!(edit["file"], file, "{action}");
+                assert_eq!(edit["expected_text"], text);
+                assert_eq!(edit["new_text"], expected.replace('\n', nl));
+            }
+        }
+    }
+}
+
+#[test]
+fn include_parent_warning_uses_executed_edges_from_the_selected_owners_only() {
+    // A supplied key is lexical. Neither a host lookup nor another .mod entry
+    // in the file map can prove or erase the second independent owner.
+    let mut wire = Wire::new("2025-06-18");
+    for prefix in ["", "a/", "c:\\temp\\", "C:/temp/", "/tmp/"] {
+        let root = format!("{prefix}part.mod");
+        let a = format!("{prefix}a.mod");
+        let b = format!("{prefix}b.mod");
+        for (other, independent) in [
+            ("@#include \"part.mod\"\n", true),
+            ("@#include \"a.mod\"\n", false),
+            ("@#if 0\n@#include \"part.mod\"\n@#endif\n", false),
+            ("@#define file = \"part.mod\"\n@#include file\n", true),
+        ] {
+            let files = json!({(root.clone()):"var y; model; y=0; end;\n",
+                (a.clone()):"@#include \"part.mod\"\n",(b.clone()):other});
+            for owners in [vec![], vec![&a], vec![&b, &a], vec![&a, &b], vec![]] {
+                let source = json!({"kind":"map","root":root,"files":files,"owner_roots":owners});
+                let result = wire.data("dynare_diagnose", json!({"source":source,"code":"W061"}));
+                let rows = result["data"]["roots"][0]["diagnostics"]
+                    .as_array()
+                    .unwrap();
+                let expected = independent && owners.len() == 2;
+                assert_eq!(rows.len(), usize::from(expected), "{source} {result}");
+                if expected {
+                    assert_eq!(result["data"]["roots"][0]["root"], root);
+                    assert!(rows[0]["file"].is_null());
+                    assert!(
+                        rows[0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("a.mod, b.mod")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_disk_owners_still_explain_a_shared_file_after_a_proposed_fix() {
+    // Rechecking a changed disk root in isolation must not drop W061 or
+    // manufacture it for two paths through one parent.
+    let mut wire = Wire::new("2025-06-18");
+    let files = Files::new();
+    let dir = &files.0;
+    let root = dir.join("part.mod");
+    let a = dir.join("a.mod");
+    let b = dir.join("b.mod");
+    std::fs::write(&a, "@#include \"part.mod\"\n").unwrap();
+    for (target, independent) in [("part.mod", true), ("a.mod", false), ("part.mod", true)] {
+        std::fs::write(&b, format!("@#include \"{target}\"\n")).unwrap();
+        for owners in [vec![&a, &b], vec![&b, &a], vec![&b]] {
+            let source = json!({"kind":"disk","root":root,"owner_roots":owners});
+            let original = "var x;\nmodel;\nx=0\nend;\n";
+            std::fs::write(&root, original).unwrap();
+            let action = wire.data("dynare_actions", json!({"source":source,"fixes":true}));
+            assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
+            let replacement = &action["proposal"]["edits"][0]["new_text"];
+            assert_eq!(replacement, "var x;\nmodel;\nx=0;\nend;\n", "{action}");
+            std::fs::write(&root, replacement.as_str().unwrap()).unwrap();
+            let checked = wire.data("dynare_actions", json!({"source":source,"fixes":true}));
+            let remaining = &checked["data"]["remaining_diagnostics"];
+            assert_eq!(
+                remaining
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["code"] == "W061"),
+                independent && owners.len() == 2,
+                "{checked}"
+            );
+            assert_eq!(
+                &action["data"]["remaining_diagnostics"], remaining,
+                "{source}"
+            );
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn retargeted_disk_include_cannot_reuse_the_old_revision_or_diagnostics() {
+    // The old physical file still exists and keeps its bytes. Even an
+    // identical new body changes the written file identity.
+    let mut wire = Wire::new("2025-06-18");
+    for route in ["literal", "includepath", "search"] {
+        for (text, error) in [("y=missing;\n", true), ("y=0;\n", false)] {
+            let files = Files::new();
+            let include = match route {
+                "literal" => "@#include \"alias/row.inc\"",
+                "includepath" => "@#includepath \"alias\"\n@#include \"row.inc\"",
+                _ => "@#include \"row.inc\"",
+            };
+            files.write("root.mod", &format!("var y; model;\n{include}\nend;\n"));
+            files.write("first/row.inc", "y=0;\n");
+            files.write("second/row.inc", text);
+            files.link_dir("alias", "first");
+            let mut source = json!({"kind":"disk","root":files.0.join("root.mod")});
+            if route == "search" {
+                source["include_dirs"] = json!([files.0.join("alias")]);
+            }
+            let query = json!({"source":source, "code":"E020"});
+            let initial = wire.data("dynare_diagnose", query.clone());
+            let revision = &initial["inputs"][0]["revision"];
+            assert!(revision.is_string(), "{initial}");
+            assert_eq!(initial["data"]["roots"][0]["diagnostics"], json!([]));
+            std::fs::rename(files.0.join("alias"), files.0.join("previous")).unwrap();
+            files.link_dir("alias", "second");
+            let stale = wire.data(
+                "dynare_diagnose",
+                json!({"source":source, "code":"E020","expected_revision":revision}),
+            );
+            assert_eq!(
+                stale["outcome"]["reasons"][0]["code"], "INPUT_CHANGED",
+                "{text} {stale}"
+            );
+            let after = wire.data("dynare_diagnose", query);
+            assert_ne!(&after["inputs"][0]["revision"], revision);
+            let rows = after["data"]["roots"][0]["diagnostics"].as_array().unwrap();
+            assert_eq!(rows.len(), usize::from(error), "{after}");
+            if error {
+                assert!(rows[0]["file"].as_str().unwrap().contains("second"));
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn swapping_include_links_changes_equation_order_even_with_identical_file_guards() {
+    // A set of checked physical files loses the relationship between an
+    // include site and its target. Keep that relationship in the revision.
+    let files = Files::new();
+    files.write(
+        "root.mod",
+        "var y z; model;\n@#include \"a/row.inc\"\n@#include \"b/row.inc\"\nend;\n",
+    );
+    files.write("first/row.inc", "y=1;\n");
+    files.write("second/row.inc", "z=2;\n");
+    let source = json!({"kind":"disk","root":files.0.join("root.mod")});
+    let mut wire = Wire::new("2025-06-18");
+    let mut prior: Option<Value> = None;
+    for (index, (a, b)) in [
+        ("first", "second"),
+        ("second", "first"),
+        ("first", "second"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        files.link_dir("a", a);
+        files.link_dir("b", b);
+        let info = wire.data("dynare_equations", json!({"source":source}));
+        let rows = info["data"]["equations"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{info}");
+        for (row, directory) in rows.iter().zip([a, b]) {
+            let file = std::path::Path::new(row["origin_uri"].as_str().unwrap());
+            assert!(
+                file.ends_with(std::path::Path::new(directory).join("row.inc")),
+                "{row}"
+            );
+        }
+        if let Some(previous) = prior {
+            assert!(
+                previous["guards"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+            );
+            assert_eq!(info["inputs"][0]["guards"], previous["guards"]);
+            assert_ne!(info["inputs"][0]["revision"], previous["revision"]);
+        }
+        prior = Some(info["inputs"][0].clone());
+        for alias in ["a", "b"] {
+            std::fs::rename(files.0.join(alias), files.0.join(format!("{alias}{index}"))).unwrap();
+        }
+    }
 }

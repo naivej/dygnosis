@@ -84,35 +84,42 @@ fn diagnostic_rows(reply: &Value) -> Vec<Value> {
         .collect()
 }
 
+#[path = "properties/include_locations.rs"]
+mod include_locations;
+
 #[test]
 fn single_and_batch_checks_locate_the_same_unresolved_include_in_coverage() {
     // A failed root must still identify the written directive without counting it as a diagnostic row.
     let mut wire = McpWire::new();
-    let files = json!({
-        "root.mod": "@#include \"parts/child.inc\"\nvar y; model; y=0; end;\n",
-        "parts/child.inc": "// Calibration\r\n@#include \"absent.inc\"\r\n"
-    });
-    let mut sources = Vec::new();
-    for arguments in [
-        json!({"source":{"kind":"map","root":"root.mod","files":files}}),
-        json!({"batch":{"kind":"map","roots":["root.mod"],"files":files}}),
-    ] {
-        let reply = wire.call("dynare_diagnose", arguments);
-        let result: Value =
-            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        let report = &result["data"]["roots"][0];
-        assert_eq!(report["status"], "failed", "{reply}");
-        assert_eq!(report["diagnostics"], json!([]), "{report}");
-        let reason = &result["coverage"]["roots"][0]["reasons"][0];
-        assert_eq!(reason["code"], "E061", "{reason}");
-        assert_eq!(reason["source"]["file"], "parts/child.inc");
-        assert_eq!(
-            reason["source"]["range"],
-            json!({"line":2,"column":1,"end_line":2,"end_column":23})
-        );
-        sources.push(reason["source"].clone());
+    for case in include_locations::cases() {
+        let files = case.files;
+        let mut sources = Vec::new();
+        for arguments in [
+            json!({"source":{"kind":"map","root":case.root,"files":files}}),
+            json!({"batch":{"kind":"map","roots":[case.root],"files":files}}),
+        ] {
+            let reply = wire.call("dynare_diagnose", arguments);
+            let result: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            let report = &result["data"]["roots"][0];
+            assert_eq!(report["status"], "failed", "{reply}");
+            assert_eq!(report["diagnostics"], json!([]), "{report}");
+            let reason = &result["coverage"]["roots"][0]["reasons"][0];
+            assert_eq!(reason["code"], "E061", "{reason}");
+            assert_eq!(reason["source"]["file"], case.owner);
+            // MCP counts Unicode scalars from one.
+            let line = case.line + 1;
+            let end = case.directive.chars().count() + 1;
+            assert_eq!(
+                reason["source"]["range"],
+                json!({"line":line,"column":1,"end_line":line,"end_column":end}),
+                "{files:?}"
+            );
+            sources.push(reason["source"].clone());
+        }
+        assert_eq!(sources[0], sources[1]);
     }
-    assert_eq!(sources[0], sources[1]);
 }
 
 #[test]

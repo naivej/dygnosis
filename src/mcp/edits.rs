@@ -1,13 +1,14 @@
 //! Selected source edits over captured inputs. Every edit is a proposal; this
 //! adapter verifies diagnostic ownership and never saves a file.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rmcp::ErrorData;
 use serde_json::{Value, json};
 
 use crate::engine::analysis::symbols::Edit;
-use crate::engine::diagnostics::{Diagnostic, DiagnosticSet, TextEdit};
+use crate::engine::diagnostics::{Diagnostic, DiagnosticSet};
 use crate::engine::editing::{auto_fix, equation_names, extract, format, shock_template};
 use crate::engine::language::span::Span;
 use crate::engine::workspace::Workspace;
@@ -145,28 +146,11 @@ fn format_request(params: &Params, snapshot: &mut SourceSnapshot) -> Result<Tool
         .map(format::parse_format_indent)
         .unwrap_or_else(|| Some("\t".into()))
         .ok_or_else(|| invalid("formatIndent must be tab or a whole number from 1 to 8"))?;
-    let selection = if let Some(range) = &params.line_range {
-        let starts: Vec<_> = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-            .collect();
-        if range.start_line == 0
-            || range.end_line < range.start_line
-            || range.end_line as usize > starts.len()
-        {
-            return Err(invalid(
-                "line_range must be ordered, one-based and inside the selected file",
-            ));
-        }
-        Some(
-            starts[range.start_line as usize - 1]
-                ..starts
-                    .get(range.end_line as usize)
-                    .copied()
-                    .unwrap_or(text.len()),
-        )
-    } else {
-        None
-    };
+    let selection = params
+        .line_range
+        .as_ref()
+        .map(|range| super::request::line_bytes(&snapshot.line_indexes[&file], text, range))
+        .transpose()?;
     // A complete owner that never acquired this file cannot participate. An
     // incomplete owner remains relevant because a missing include may own it.
     let relevant: Vec<_> = snapshot
@@ -254,30 +238,34 @@ struct OwnedDiagnostic {
     id: String,
 }
 
+fn captured_diagnostics(snapshot: &mut SourceSnapshot) -> Result<Arc<DiagnosticSet>, ErrorData> {
+    let cancelled = snapshot.workspace.cancellation().unwrap_or_default();
+    snapshot
+        .diagnostics(&cancelled)
+        .map_err(|_| cancelled_error())
+}
+
 fn owned_diagnostics(
     snapshot: &mut SourceSnapshot,
-) -> Result<(DiagnosticSet, Vec<OwnedDiagnostic>), ErrorData> {
-    let set = checked_diagnostics(&mut snapshot.workspace, &snapshot.root)
-        .map_err(|_| cancelled_error())?;
-    let map: HashMap<_, _> = snapshot
-        .sources
-        .iter()
-        .map(|(file, text)| (file.clone(), text.clone()))
-        .collect();
-    let rows = super::diagnostics_to_json_with_origins(&snapshot.raw, &set, &map);
-    let mut rows = rows.into_iter();
-    let owned = set
-        .diagnostics
+) -> Result<(Arc<DiagnosticSet>, Vec<OwnedDiagnostic>), ErrorData> {
+    let set = captured_diagnostics(snapshot)?;
+    let rows = diagnostic_rows(snapshot, &set, |_| true);
+    Ok((set, rows))
+}
+
+fn diagnostic_rows(
+    snapshot: &SourceSnapshot,
+    set: &DiagnosticSet,
+    include: impl Fn(&Diagnostic) -> bool,
+) -> Vec<OwnedDiagnostic> {
+    let mut view = super::DiagnosticView::for_snapshot(snapshot, set);
+    set.diagnostics
         .iter()
         .enumerate()
-        .filter(|(_, diagnostic)| !super::is_dropped_code(&diagnostic.code))
+        .filter(|(_, diagnostic)| !super::is_dropped_code(&diagnostic.code) && include(diagnostic))
         .map(|(index, diagnostic)| {
             let origin = set.origins.get(index).and_then(Option::as_ref);
-            let wire = serde_json::to_value(
-                rows.next()
-                    .expect("diagnostic rows correspond to retained diagnostics"),
-            )
-            .expect("diagnostic JSON");
+            let wire = serde_json::to_value(view.project(index)).expect("diagnostic JSON");
             let id = format!(
                 "{}:diagnostic:{}",
                 snapshot.revision,
@@ -290,8 +278,7 @@ fn owned_diagnostics(
                 id,
             }
         })
-        .collect();
-    Ok((set, owned))
+        .collect()
 }
 
 fn select_diagnostics<'a>(
@@ -303,16 +290,18 @@ fn select_diagnostics<'a>(
         let file = target.file.as_deref().unwrap_or(&snapshot.root).to_owned();
         if !snapshot
             .workspace
-            .snapshot_sources(&snapshot.root)
-            .contains_key(&file)
+            .has_snapshot_source(&snapshot.root, &file)
         {
             return Err(invalid("target.file does not belong to the selected model"));
         }
         let text = snapshot.text(Some(&file)).expect("checked target file");
-        Some((
-            file,
-            super::request::byte_position(text, target.line, target.column)?,
-        ))
+        let byte = super::request::byte_position(
+            &snapshot.line_indexes[&file],
+            text,
+            target.line,
+            target.column,
+        )?;
+        Some((file, byte))
     } else {
         None
     };
@@ -357,39 +346,14 @@ fn owner_count(set: &DiagnosticSet, owner: &Diagnostic) -> usize {
         .count()
 }
 
-fn fix_span(text: &str, fix: &TextEdit) -> Option<Span> {
-    let starts: Vec<_> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-        .collect();
-    let at = |line: u32, column: u32| {
-        let start = *starts.get(line as usize)?;
-        let end = starts
-            .get(line as usize + 1)
-            .map_or(text.len(), |end| end - 1);
-        let body = &text[start..end];
-        Some(
-            start
-                + body
-                    .char_indices()
-                    .nth(column as usize)
-                    .map_or(body.len(), |(at, _)| at),
-        )
-    };
-    let start = at(fix.start_line, fix.start_char)?;
-    let end = if fix.end_line as usize >= starts.len() {
-        text.len()
-    } else {
-        at(fix.end_line, fix.end_char)?
-    };
-    (start <= end).then(|| Span::new(start, end))
-}
-
 fn candidate_workspace(
     snapshot: &SourceSnapshot,
     owner: &str,
     edits: &[Edit],
 ) -> Option<Workspace> {
-    let mut workspace = snapshot.workspace.snapshot_with_root_settings(owner);
+    let mut workspace = snapshot
+        .workspace
+        .snapshot_for_proposal(owner, snapshot.sources.keys());
     let mut grouped = BTreeMap::<String, Vec<&Edit>>::new();
     for edit in edits {
         grouped.entry(edit.file.clone()).or_default().push(edit);
@@ -413,16 +377,33 @@ fn candidate_workspace(
     Some(workspace)
 }
 
+struct CheckedCandidate {
+    set: DiagnosticSet,
+    workspace: Box<Workspace>,
+}
+
 fn checked_candidate(
     snapshot: &SourceSnapshot,
     owner: &str,
     edits: &[Edit],
-) -> Result<DiagnosticSet, &'static str> {
+) -> Result<CheckedCandidate, &'static str> {
     let Some(mut workspace) = candidate_workspace(snapshot, owner, edits) else {
         return Err("The proposed edit cannot be applied to its captured source.");
     };
     let set =
         checked_diagnostics(&mut workspace, owner).map_err(|_| "The request was cancelled")?;
+    verify_inputs(snapshot, &workspace, owner)?;
+    Ok(CheckedCandidate {
+        set,
+        workspace: Box::new(workspace),
+    })
+}
+
+fn verify_inputs(
+    snapshot: &SourceSnapshot,
+    workspace: &Workspace,
+    owner: &str,
+) -> Result<(), &'static str> {
     if workspace.acquisition_limit().is_some() {
         return Err("The proposed source exceeds the source analysis limit.");
     }
@@ -437,7 +418,7 @@ fn checked_candidate(
             "The proposed source requires a file that was not checked in the original input.",
         );
     }
-    Ok(set)
+    Ok(())
 }
 
 fn verification_refusal(message: &'static str) -> ToolResult {
@@ -461,7 +442,7 @@ fn repair(
     set: &DiagnosticSet,
     row: &OwnedDiagnostic,
     macro_unsafe: bool,
-) -> Result<Edit, &'static str> {
+) -> Result<(Edit, CheckedCandidate), &'static str> {
     if !auto_fix::eligible_code(&row.diagnostic.code) {
         return Err("This diagnostic is outside the supported automatic-fix set.");
     }
@@ -476,7 +457,11 @@ fn repair(
     let Some(text) = snapshot.text(Some(&row.file)) else {
         return Err("The diagnostic's written source is unavailable.");
     };
-    let Some(span) = fix_span(text, fix) else {
+    let Some(span) = snapshot
+        .line_indexes
+        .get(&row.file)
+        .and_then(|index| fix.span_in(index, text))
+    else {
         return Err("The diagnostic's stored fix does not identify a written range.");
     };
     let edit = source_edit(snapshot, &row.file, span, fix.new_text.clone())
@@ -485,7 +470,7 @@ fn repair(
         return Err("The stored fix makes no source change.");
     }
     let candidate = checked_candidate(snapshot, &snapshot.root, std::slice::from_ref(&edit))?;
-    if owner_count(&candidate, &row.diagnostic) >= owner_count(set, &row.diagnostic) {
+    if owner_count(&candidate.set, &row.diagnostic) >= owner_count(set, &row.diagnostic) {
         return Err("The stored fix did not reduce the diagnostic that owns it.");
     }
     for owner in snapshot
@@ -494,7 +479,7 @@ fn repair(
         .filter(|owner| *owner != &snapshot.root)
     {
         let mut before = snapshot.workspace.snapshot_with_root_settings(owner);
-        if !before.snapshot_sources(owner).contains_key(&edit.file) {
+        if !before.has_snapshot_source(owner, &edit.file) {
             continue;
         }
         let before =
@@ -508,31 +493,28 @@ fn repair(
                 })
                 .count()
         };
-        if errors(&after) > errors(&before) {
+        if errors(&after.set) > errors(&before) {
             return Err("The fix would add an error in another checked model owner.");
         }
     }
-    Ok(edit)
+    Ok((edit, candidate))
 }
 
 fn remaining_json(snapshot: &SourceSnapshot, set: &DiagnosticSet, edits: &[Edit]) -> Value {
-    let mut files: HashMap<_, _> = snapshot
-        .sources
-        .iter()
-        .map(|(file, text)| (file.clone(), text.clone()))
-        .collect();
-    for edit in edits.iter().rev() {
-        if let Some(text) = files.get_mut(&edit.file) {
-            text.replace_range(
-                edit.span.start as usize..edit.span.end as usize,
-                &edit.replacement,
-            );
-        }
+    if edits.is_empty() {
+        return serde_json::to_value(super::DiagnosticView::for_snapshot(snapshot, set).all())
+            .expect("remaining diagnostics JSON");
     }
-    let root = files
-        .get(&snapshot.root)
-        .map_or(snapshot.raw.as_str(), String::as_str);
-    serde_json::to_value(super::diagnostics_to_json_with_origins(root, set, &files))
+    // Included origins already own the exact edited bytes. Only the root
+    // fallback can need a new string.
+    let mut root = std::borrow::Cow::Borrowed(snapshot.raw.as_str());
+    for edit in edits.iter().rev().filter(|edit| edit.file == snapshot.root) {
+        root.to_mut().replace_range(
+            edit.span.start as usize..edit.span.end as usize,
+            &edit.replacement,
+        );
+    }
+    serde_json::to_value(super::DiagnosticView::new(&root, set, snapshot.sources.keys()).all())
         .expect("remaining diagnostics JSON")
 }
 
@@ -560,7 +542,7 @@ fn fix_request(params: &Params, snapshot: &mut SourceSnapshot) -> Result<ToolRes
             }
             Err(auto_fix::AutoFixFailure::Cancelled) => return Err(cancelled_error()),
         };
-        let edits = if fixed == snapshot.raw {
+        let edits = if fixed == snapshot.raw.as_str() {
             Vec::new()
         } else {
             vec![source_edit(
@@ -571,7 +553,7 @@ fn fix_request(params: &Params, snapshot: &mut SourceSnapshot) -> Result<ToolRes
             )?]
         };
         let after = match checked_candidate(snapshot, &snapshot.root, &edits) {
-            Ok(after) => after,
+            Ok(checked) => checked.set,
             Err(message) => return Ok(verification_refusal(message)),
         };
         let mut result = proposed(snapshot, &edits)?;
@@ -593,84 +575,126 @@ fn fix_request(params: &Params, snapshot: &mut SourceSnapshot) -> Result<ToolRes
     {
         return mapped_bulk_fix(snapshot);
     }
-    fix_selected(params, snapshot, false)
+    fix_selected(params, snapshot)
 }
 
 fn macro_unsafe(snapshot: &SourceSnapshot) -> bool {
-    auto_fix::refuse_macro_rewrite(
-        &snapshot
-            .sources
-            .values()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    // Joining files inserts a newline, so it cannot create an interpolation opener.
+    snapshot.sources.values().any(|text| text.contains("@{"))
+        && auto_fix::refuse_macro_rewrite(
+            &snapshot
+                .sources
+                .values()
+                .map(|text| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
 }
 
-fn fix_selected(
-    params: &Params,
-    snapshot: &mut SourceSnapshot,
-    semantic_pass: bool,
-) -> Result<ToolResult, ErrorData> {
+fn fix_selected(params: &Params, snapshot: &mut SourceSnapshot) -> Result<ToolResult, ErrorData> {
     let (set, rows) = owned_diagnostics(snapshot)?;
-    let mut selected = select_diagnostics(params, snapshot, &rows)?;
-    if semantic_pass {
-        selected.retain(|row| {
-            row.diagnostic.fix.is_some()
-                && row.diagnostic.code != "E001"
-                && auto_fix::eligible_code(&row.diagnostic.code)
-        });
-    }
-    let unsafe_macro = macro_unsafe(snapshot);
-    let mut edits = Vec::<Edit>::new();
-    let mut accepted = Vec::new();
-    let mut omitted = Vec::new();
-    for row in selected {
-        if crate::engine::control::cancelled() {
-            return Err(cancelled_error());
-        }
-        match repair(snapshot,&set,row,unsafe_macro) {
-            Ok(edit) if edits.contains(&edit)=>accepted.push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code})),
-            Ok(edit) if edits.iter().any(|prior|prior.file==edit.file && ranges_overlap(prior.span,edit.span))=>omitted.push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code,"reason":"The stored fix overlaps another selected fix."})),
-            Ok(edit)=> {edits.push(edit);accepted.push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code}));}
-            Err(message)=>omitted.push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code,"reason":message})),
-        }
-    }
-    edits.sort_by_key(|edit| (edit.file.clone(), edit.span.start, edit.span.end));
-    let after = if edits.is_empty() {
-        set.clone()
-    } else {
-        match checked_candidate(snapshot, &snapshot.root, &edits) {
-            Ok(after) => after,
-            Err(message) => return Ok(verification_refusal(message)),
-        }
+    let selected = select_diagnostics(params, snapshot, &rows)?;
+    let plan = match verify_repairs(snapshot, &set, selected, macro_unsafe(snapshot)) {
+        Ok(plan) => plan,
+        Err(failure) => return failure.outcome(),
     };
-    for row in &rows {
-        if accepted.iter().any(|item| item["diagnostic_id"] == row.id)
-            && owner_count(&after, &row.diagnostic) >= owner_count(&set, &row.diagnostic)
-        {
-            return Ok(ToolResult::refused(
+    let mut result = proposed(snapshot, &plan.edits)?;
+    let after = plan
+        .checked
+        .as_ref()
+        .map_or(set.as_ref(), |checked| &checked.set);
+    result.data["remaining_diagnostics"] = remaining_json(snapshot, after, &plan.edits);
+    if !plan.omitted.is_empty() {
+        result.cause(if plan.edits.is_empty(){"unchanged"}else{"partial"},"FIXES_OMITTED",format!("{} verified source edits were proposed; {} selected diagnostics could not be fixed. See omitted_actions for each cause.",plan.edits.len(),plan.omitted.len()));
+    }
+    result.data["fixed_diagnostics"] = Value::Array(plan.accepted);
+    result.data["omitted_actions"] = Value::Array(plan.omitted);
+    Ok(result)
+}
+
+enum VerificationFailure {
+    Cancelled,
+    Unavailable(&'static str),
+    Combined,
+}
+
+impl VerificationFailure {
+    fn outcome(self) -> Result<ToolResult, ErrorData> {
+        match self {
+            Self::Cancelled => Err(cancelled_error()),
+            Self::Unavailable(cause) => Ok(verification_refusal(cause)),
+            Self::Combined => Ok(ToolResult::refused(
                 "FIX_VERIFICATION_FAILED",
                 "The combined fixes did not repair every selected diagnostic; no proposal was returned.",
-            ));
+            )),
         }
     }
-    let mut result = proposed(snapshot, &edits)?;
-    result.data["fixed_diagnostics"] = json!(accepted);
-    result.data["omitted_actions"] = json!(omitted);
-    result.data["remaining_diagnostics"] = remaining_json(snapshot, &after, &edits);
-    if !omitted.is_empty() {
-        result.cause(if edits.is_empty(){"unchanged"}else{"partial"},"FIXES_OMITTED",format!("{} verified source edits were proposed; {} selected diagnostics could not be fixed. See omitted_actions for each cause.",edits.len(),omitted.len()));
+}
+
+#[derive(Default)]
+struct RepairPlan {
+    edits: Vec<Edit>,
+    accepted: Vec<Value>,
+    omitted: Vec<Value>,
+    checked: Option<CheckedCandidate>,
+}
+
+fn verify_repairs(
+    snapshot: &SourceSnapshot,
+    set: &DiagnosticSet,
+    selected: Vec<&OwnedDiagnostic>,
+    unsafe_macro: bool,
+) -> Result<RepairPlan, VerificationFailure> {
+    let mut plan = RepairPlan::default();
+    let mut owners = Vec::new();
+    for row in selected {
+        if crate::engine::control::cancelled() {
+            return Err(VerificationFailure::Cancelled);
+        }
+        match repair(snapshot, set, row, unsafe_macro) {
+            Ok((edit, checked)) => {
+                if !plan.edits.contains(&edit) {
+                    if plan.edits.iter().any(|prior| {
+                        prior.file == edit.file && ranges_overlap(prior.span, edit.span)
+                    }) {
+                        plan.omitted.push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code,"reason":"The stored fix overlaps another selected fix."}));
+                        continue;
+                    }
+                    // Retain at most one independently checked revision. Once
+                    // edits are combined no individual check describes it.
+                    plan.checked = plan.edits.is_empty().then_some(checked);
+                    plan.edits.push(edit);
+                }
+                owners.push(&row.diagnostic);
+                plan.accepted
+                    .push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code}));
+            }
+            Err(message) => plan
+                .omitted
+                .push(json!({"diagnostic_id":row.id,"code":row.diagnostic.code,"reason":message})),
+        }
     }
-    Ok(result)
+    if plan.edits.len() > 1 {
+        plan.edits.sort_by(|a, b| {
+            (&a.file, a.span.start, a.span.end).cmp(&(&b.file, b.span.start, b.span.end))
+        });
+        let checked = checked_candidate(snapshot, &snapshot.root, &plan.edits)
+            .map_err(VerificationFailure::Unavailable)?;
+        if owners
+            .iter()
+            .any(|row| owner_count(&checked.set, row) >= owner_count(set, row))
+        {
+            return Err(VerificationFailure::Combined);
+        }
+        plan.checked = Some(checked);
+    }
+    Ok(plan)
 }
 
 fn proposed_capture(
     snapshot: &SourceSnapshot,
-    edits: &[Edit],
+    mut workspace: Workspace,
 ) -> Result<SourceSnapshot, ErrorData> {
-    let mut workspace = candidate_workspace(snapshot, &snapshot.root, edits)
-        .ok_or_else(|| ErrorData::internal_error("Proposed input could not be captured", None))?;
     workspace
         .input_revision(&snapshot.root)
         .ok_or_else(|| ErrorData::internal_error("Proposed input revision is unavailable", None))?;
@@ -678,25 +702,25 @@ fn proposed_capture(
         .effective_model_snapshot(&snapshot.root)
         .ok_or_else(|| ErrorData::internal_error("Proposed model is unavailable", None))?;
     let report = workspace
-        .expand_report_snapshot(&snapshot.root)
+        .capture_report(&snapshot.root)
         .ok_or_else(|| ErrorData::internal_error("Proposed source map is unavailable", None))?;
-    let mut sources = snapshot.sources.clone();
-    for file in sources.keys().cloned().collect::<Vec<_>>() {
-        if let Some(text) = workspace.get_source(&file) {
-            sources.insert(file, text.to_owned());
-        }
-    }
-    let raw = sources[&snapshot.root].clone();
-    let line_indexes = sources
+    let sources: BTreeMap<_, _> = snapshot
+        .sources
         .iter()
         .map(|(file, text)| {
             (
                 file.clone(),
-                crate::engine::language::span::LineIndex::new(text),
+                Arc::clone(workspace.shared_source(file).unwrap_or(text)),
             )
         })
         .collect();
+    let raw = sources[&snapshot.root].clone();
+    let line_indexes = sources
+        .iter()
+        .map(|(file, text)| (file.clone(), workspace.written_index(file, text)))
+        .collect();
     Ok(SourceSnapshot {
+        facts: None,
         source_declaration: None,
         source_structure: None,
         workspace,
@@ -723,58 +747,50 @@ fn mapped_bulk_fix(snapshot: &mut SourceSnapshot) -> Result<ToolResult, ErrorDat
             "Automatic fixes were withheld because macro definitions or loops with identifier interpolation can change the written edit targets.",
         ));
     }
-    let mut current = proposed_capture(snapshot, &[])?;
+    let mut set = captured_diagnostics(snapshot)?;
+    let mut current = None;
     let mut fixed = Vec::new();
     let mut omitted = Vec::new();
+    let mut changed_passes = 0;
     let mut pass = 0;
     while pass < 4 {
         if crate::engine::control::cancelled() {
             return Err(cancelled_error());
         }
-        let params = Params {
-            code: (pass < 3).then(|| "E001".into()),
-            ..Default::default()
+        let source = current.as_ref().unwrap_or(snapshot);
+        let rows = diagnostic_rows(source, &set, |row| {
+            if pass < 3 {
+                row.code == "E001"
+            } else {
+                row.fix.is_some() && row.code != "E001" && auto_fix::eligible_code(&row.code)
+            }
+        });
+        if rows.is_empty() {
+            if pass == 3 {
+                break;
+            }
+            pass = 3;
+            continue;
+        }
+        let unsafe_macro = current.is_some() && macro_unsafe(source);
+        let plan = match verify_repairs(source, &set, rows.iter().collect(), unsafe_macro) {
+            Ok(plan) => plan,
+            Err(failure) => return failure.outcome(),
         };
-        let result = fix_selected(&params, &mut current, pass == 3)?;
-        if result.outcome.status == "refused" {
-            return Ok(result);
-        }
-        if let Some(rows) = result.data["fixed_diagnostics"].as_array() {
-            fixed.extend(rows.iter().cloned());
-        }
-        if let Some(rows) = result.data["omitted_actions"].as_array() {
-            omitted.extend(rows.iter().cloned());
-        }
-        let changed_text = result.data["files"]
-            .as_object()
-            .into_iter()
-            .flat_map(|files| files.iter())
-            .filter_map(|(file, text)| text.as_str().map(|text| (file, text)))
-            .chain(
-                result.data["text"]
-                    .as_str()
-                    .map(|text| (&current.root, text)),
-            );
-        let edits = changed_text
-            .map(|(file, text)| {
-                source_edit(
-                    &current,
-                    file,
-                    Span::new(0, current.sources[file].len()),
-                    text.into(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !edits.is_empty() {
-            current = proposed_capture(&current, &edits)?;
-        }
-        pass = if edits.is_empty() && pass < 3 {
-            3
+        fixed.extend(plan.accepted);
+        omitted.extend(plan.omitted);
+        if let Some(checked) = plan.checked {
+            set = Arc::new(checked.set);
+            current = Some(proposed_capture(source, *checked.workspace)?);
+            changed_passes += 1;
+            pass += 1;
         } else {
-            pass + 1
-        };
+            pass = if pass < 3 { 3 } else { 4 };
+        }
     }
     let edits = current
+        .as_ref()
+        .unwrap_or(snapshot)
         .sources
         .iter()
         .filter(|(file, text)| snapshot.sources.get(*file) != Some(*text))
@@ -783,14 +799,23 @@ fn mapped_bulk_fix(snapshot: &mut SourceSnapshot) -> Result<ToolResult, ErrorDat
                 snapshot,
                 file,
                 Span::new(0, snapshot.sources[file].len()),
-                text.clone(),
+                text.as_str().to_owned(),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let after = match checked_candidate(snapshot, &snapshot.root, &edits) {
-        Ok(after) => after,
-        Err(message) => return Ok(verification_refusal(message)),
-    };
+    // A composed proposal must also verify against the original snapshot.
+    // With zero or one changing pass the exact final bytes are already checked.
+    if changed_passes > 1 {
+        set = match checked_candidate(snapshot, &snapshot.root, &edits) {
+            Ok(checked) => Arc::new(checked.set),
+            Err(message) => return Ok(verification_refusal(message)),
+        };
+    } else if changed_passes == 0
+        && let Err(message) = verify_inputs(snapshot, &snapshot.workspace, &snapshot.root)
+    {
+        return Ok(verification_refusal(message));
+    }
+    let after = set;
     let mut result = proposed(snapshot, &edits)?;
     result.data["fixed_diagnostics"] = json!(fixed);
     result.data["remaining_diagnostics"] = remaining_json(snapshot, &after, &edits);
@@ -886,7 +911,7 @@ fn metadata_action(snapshot: &mut SourceSnapshot, row: &OwnedDiagnostic) -> Resu
         let mut workspace = snapshot.workspace.snapshot_with_root_settings(owner);
         if !edits
             .iter()
-            .any(|edit| workspace.snapshot_sources(owner).contains_key(&edit.file))
+            .any(|edit| workspace.has_snapshot_source(owner, &edit.file))
         {
             continue;
         }
@@ -909,7 +934,7 @@ fn metadata_action(snapshot: &mut SourceSnapshot, row: &OwnedDiagnostic) -> Resu
         }
         if edits
             .iter()
-            .filter(|edit| workspace.snapshot_sources(owner).contains_key(&edit.file))
+            .filter(|edit| workspace.has_snapshot_source(owner, &edit.file))
             .any(|edit| {
                 !compatible.iter().any(|other| {
                     other.file == edit.file
@@ -933,7 +958,7 @@ fn metadata_action(snapshot: &mut SourceSnapshot, row: &OwnedDiagnostic) -> Resu
     );
     action.skipped_rows=plan.skipped_rows.iter().map(|row|{
         let source=row.source.as_ref().and_then(|(file,span)|location(snapshot,file,*span));
-        let equation=snapshot.report.model_map.equations.iter().find(|equation|equation.id==row.row_id);
+        let equation=snapshot.report.equations().iter().find(|equation|equation.id==row.row_id);
         let name=snapshot.model.written_declarations.iter().find(|declaration|declaration.declaration.parse_order==row.row_id).map(|declaration|snapshot.model.name(declaration.declaration.name));
         json!({"location":source,"equation_id":equation.map(|equation|super::request::equation_id(snapshot,equation)),"name":name,"reason":row.reason})
     }).collect();
@@ -977,7 +1002,7 @@ fn actions_request(
             && row.diagnostic.fix.is_some()
         {
             match repair(snapshot, &set, row, unsafe_macro) {
-                Ok(edit) => actions.push(action(
+                Ok((edit, _)) => actions.push(action(
                     snapshot,
                     "diagnostic_fix",
                     format!("Fix {}: {}", row.diagnostic.code, row.diagnostic.message),
@@ -1115,8 +1140,7 @@ fn extract_request(
         ));
     }
     let selector = if let Some(id) = &params.equation_id {
-        let row =
-            &snapshot.report.model_map.equations[super::request::selected_equation(snapshot, id)?];
+        let row = &snapshot.report.equations()[super::request::selected_equation(snapshot, id)?];
         if row.local {
             return Err(invalid(
                 "Extraction requires a model equation, not a model-local definition",
@@ -1149,41 +1173,30 @@ fn extract_request(
         })
     };
     let request = extract::ExtractRequest {
-        file_content: snapshot.raw.clone(),
         active_file: snapshot.root_file.clone(),
-        files: BTreeMap::new(),
         names: params.names.clone(),
         tags: params.tags.clone(),
         dimension: params.dimension.clone(),
+        ..Default::default()
     };
     let extraction = extract::extract_prepared(
         &request,
         &snapshot.model,
-        &snapshot.report,
+        snapshot.report.full(),
         snapshot.coverage["includes_complete"] != true,
         selector,
     )
     .map_err(|_| {
         invalid("Supply names, tags, equation_id, equation or aggregate index to select equations")
     })?;
-    let map: HashMap<_, _> = snapshot
-        .sources
-        .iter()
-        .map(|(file, text)| (file.clone(), text.clone()))
-        .collect();
-    let mut data = super::extract_json(&extraction, &snapshot.raw, Some(&map));
-    if snapshot.root_file.is_none()
-        && let Some(origins) = data["origins"].as_array_mut()
-    {
-        for origin in origins {
-            origin["file"] = Value::Null;
-            if let Some(frames) = origin["frames"].as_array_mut() {
-                for frame in frames {
-                    frame["file"] = Value::Null;
-                }
-            }
-        }
-    }
+    let data = super::extract_json(&extraction, snapshot.root_file.is_none(), |file, span| {
+        let key = match file {
+            Some(file) => super::extraction_key(&snapshot.sources, file),
+            None => Some(snapshot.root.as_str()),
+        };
+        let written = key.filter(|_| file.is_some() && snapshot.root_file.is_some());
+        super::extract_location(written, key.and_then(|key| snapshot.range(key, span)))
+    });
     let mut result = ToolResult::new(data);
     if extraction.status == extract::ExtractStatus::UnsupportedContext {
         result.cause("refused", "EXTRACTION_UNSUPPORTED", extraction.explanation);
@@ -1236,35 +1249,40 @@ mod tests {
         let error = result.expect_err("a cancelled fix must return no proposal");
         assert_eq!(error.data.unwrap()["code"], "CANCELLED");
         assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(snapshot.raw, "var y;model;\ny=1\nend;");
+        assert_eq!(snapshot.raw.as_str(), "var y;model;\ny=1\nend;");
     }
 
     #[test]
     fn range_formatting_changes_only_selected_include_lines() {
         // Guards include selection editing the root and whole-line formatting changing outside source/native layout.
         let root = "@#include \"body.inc\"\n";
-        let body = "// 😀 saved prefix\r\nvar x;\r\nmodel;\r\nx  =  0;\r\nend;\r\ndisp('leave   this');\r\n";
-        let mut snapshot = map_snapshot("root.mod", &[("root.mod", root), ("body.inc", body)]);
-        let result=edit_request("dynare_format",&params(json!({"file":"body.inc","line_range":{"start_line":4,"end_line":4},"formatIndent":2})),&mut snapshot).unwrap();
-        assert_eq!(result.outcome.status, "changed");
-        let proposed = result.data["files"]["body.inc"].as_str().unwrap();
-        assert!(proposed.starts_with("// 😀 saved prefix\r\nvar x;\r\nmodel;\r\n"));
-        assert!(proposed.ends_with("\r\nend;\r\ndisp('leave   this');\r\n"));
-        assert!(result.data["files"].get("root.mod").is_none());
-        assert_eq!(snapshot.raw, root);
-        for range in [
-            json!({"start_line":0,"end_line":1}),
-            json!({"start_line":5,"end_line":4}),
-            json!({"start_line":1,"end_line":99}),
-        ] {
-            assert!(
-                edit_request(
-                    "dynare_format",
-                    &params(json!({"file":"body.inc","line_range":range})),
-                    &mut snapshot
-                )
-                .is_err()
-            );
+        for ending in ["\r\n", "\n", "\r"] {
+            let before = format!("// 😀 saved prefix\r\nvar x;{ending}model;{ending}");
+            let after = format!("{ending}end;{ending}disp('leave   this');{ending}");
+            let source = format!("{before}x  =  0;{after}");
+            let body = source.as_str();
+            let mut snapshot = map_snapshot("root.mod", &[("root.mod", root), ("body.inc", body)]);
+            let result=edit_request("dynare_format",&params(json!({"file":"body.inc","line_range":{"start_line":4,"end_line":4},"formatIndent":2})),&mut snapshot).unwrap();
+            assert_eq!(result.outcome.status, "changed");
+            let proposed = result.data["files"]["body.inc"].as_str().unwrap();
+            assert!(proposed.starts_with(&before), "{proposed:?}");
+            assert!(proposed.ends_with(&after), "{proposed:?}");
+            assert!(result.data["files"].get("root.mod").is_none());
+            assert_eq!(snapshot.raw.as_str(), root);
+            for range in [
+                json!({"start_line":0,"end_line":1}),
+                json!({"start_line":5,"end_line":4}),
+                json!({"start_line":1,"end_line":99}),
+            ] {
+                assert!(
+                    edit_request(
+                        "dynare_format",
+                        &params(json!({"file":"body.inc","line_range":range})),
+                        &mut snapshot
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 
@@ -1352,50 +1370,51 @@ mod tests {
         assert!(repeated.proposal.is_none());
     }
     #[test]
-    fn selected_include_fix_repairs_its_diagnostic_and_keeps_root_unchanged() {
-        // Guards a stored include fix being applied to the root or accepted without repairing its exact owner.
+    fn selected_fix_preserves_source_bytes_outside_the_written_insertion() {
+        // A bare CR used to send the selected repair to EOF. Applying the same
+        // edit to an include must leave the root and its own newlines untouched.
         let root = "@#include \"body.inc\"\n";
-        let body = "var y;\nmodel;\ny=0\nend;\n";
-        let mut snapshot = map_snapshot("root.mod", &[("root.mod", root), ("body.inc", body)]);
-        let (_, rows) = owned_diagnostics(&mut snapshot).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.diagnostic.code == "E001" && row.diagnostic.fix.is_some())
-            .unwrap_or_else(|| {
-                panic!(
-                    "stored parse fix; diagnostics: {:?}",
-                    rows.iter()
-                        .map(|row| (
-                            &row.diagnostic.code,
-                            &row.diagnostic.message,
-                            &row.diagnostic.fix,
-                            &row.file,
-                            row.span
-                        ))
-                        .collect::<Vec<_>>()
-                )
-            });
-        let result = edit_request(
-            "dynare_auto_fix",
-            &params(json!({"diagnostic_id":row.id})),
-            &mut snapshot,
-        )
-        .unwrap();
-        assert_eq!(result.outcome.status, "changed", "{}", result.data);
-        assert_eq!(
-            result.data["files"]["body.inc"],
-            "var y;\nmodel;\ny=0;\nend;\n"
-        );
-        assert!(result.data["files"].get("root.mod").is_none());
-        assert!(
-            !result.data["remaining_diagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["code"] == "E001")
-        );
-        assert_eq!(snapshot.text(Some("body.inc")), Some(body));
-        assert_eq!(result.proposal.unwrap()["edits"][0]["file"], "body.inc");
+        for newline in ["\n", "\r\n", "\r"] {
+            for prefix in ["", "/* π🧮 */ "] {
+                let body =
+                    format!("var y;{newline}model;{newline}{prefix}y=0{newline}end;{newline}");
+                let expected = body.replace("y=0", "y=0;");
+                for included in [false, true] {
+                    let mut snapshot = if included {
+                        map_snapshot("root.mod", &[("root.mod", root), ("body.inc", &body)])
+                    } else {
+                        text_snapshot(&body)
+                    };
+                    let (_, rows) = owned_diagnostics(&mut snapshot).unwrap();
+                    let row = rows
+                        .iter()
+                        .find(|row| row.diagnostic.code == "E001" && row.diagnostic.fix.is_some())
+                        .expect("stored parse fix");
+                    let result = edit_request(
+                        "dynare_auto_fix",
+                        &params(json!({"diagnostic_id":row.id})),
+                        &mut snapshot,
+                    )
+                    .unwrap();
+                    assert_eq!(result.outcome.status, "changed", "{body:?} {}", result.data);
+                    if included {
+                        assert_eq!(result.data["files"]["body.inc"], expected);
+                        assert!(result.data["files"].get("root.mod").is_none());
+                        assert_eq!(snapshot.text(Some("body.inc")), Some(body.as_str()));
+                        assert_eq!(result.proposal.unwrap()["edits"][0]["file"], "body.inc");
+                    } else {
+                        assert_eq!(result.data["text"], expected);
+                    }
+                    assert!(
+                        !result.data["remaining_diagnostics"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|row| row["code"] == "E001")
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1433,6 +1452,51 @@ mod tests {
         assert_eq!(selected.proposal.as_ref().unwrap(), &tags["proposal"]);
         assert_eq!(selected.outcome.status, "changed");
         assert_eq!(selected.proposal.unwrap()["edits"][0]["file"], Value::Null);
+    }
+
+    #[test]
+    fn extraction_uses_the_captured_line_indexes_for_every_origin() {
+        // Rebuilding an index per selected row repeatedly walked the entire
+        // file. The root and include still have independent written ranges.
+        use crate::engine::language::span::INDEXED_BYTES;
+        for count in [1, 7, 33] {
+            let variables: Vec<_> = (0..count).map(|i| format!("x{i}")).collect();
+            let names: Vec<_> = (0..count).map(|i| format!("e{i}")).collect();
+            let header = format!("var {};\r\nmodel;\r\n", variables.join(" "));
+            let rows: String = (0..count)
+                .map(|i| format!("[name='e{i}'] x{i}=1;\r\n"))
+                .collect();
+            let root = format!("{header}@#include \"rows.inc\"\r\nend;\r\n");
+            let child = format!("// 🦉\n{rows}");
+            let args = params(json!({"names":names}));
+            for (mut snapshot, first, file) in [
+                (
+                    text_snapshot(&format!("{header}{rows}end;")),
+                    3,
+                    Value::Null,
+                ),
+                (
+                    map_snapshot("root.mod", &[("root.mod", &root), ("rows.inc", &child)]),
+                    2,
+                    json!("rows.inc"),
+                ),
+            ] {
+                INDEXED_BYTES.set(0);
+                let result = edit_request("dynare_extract", &args, &mut snapshot).unwrap();
+                assert_eq!(result.outcome.status, "ok", "{}", result.data);
+                let origins = result.data["origins"].as_array().unwrap();
+                assert_eq!(origins.len(), count);
+                for (i, origin) in origins.iter().enumerate() {
+                    assert_eq!(origin.get("file"), Some(&file));
+                    // Text responses carry explicit null frame metadata. Map
+                    // responses omit frames when there was no expansion.
+                    assert_eq!(origin.get("frames"), file.is_null().then_some(&Value::Null));
+                    assert_eq!(origin["line"], first + i);
+                    assert_eq!(origin["end_line"], first + i);
+                }
+                assert_eq!(INDEXED_BYTES.get(), 0);
+            }
+        }
     }
 
     #[test]

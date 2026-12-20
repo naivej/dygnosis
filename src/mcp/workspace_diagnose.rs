@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::diagnostics::{
     Diagnostic, DiagnosticSet, Severity, check_in_workspace_with_origins,
 };
-use crate::engine::language::span::LineIndex;
+use crate::engine::language::span::{LineIndex, Span};
 use crate::engine::workspace::Workspace;
 use crate::engine::workspace::check_walk::{absolute_path, collect_model_files, starts_with_plus};
 use crate::engine::workspace::include_resolver::{normalize_uri, path_key};
@@ -129,26 +129,20 @@ fn diagnose_disk_root(root: &str, text: &str) -> WorkspaceRootReport {
     if let Some(name) = missing_include(&mut ws, root) {
         return failed(root, format!("unresolved @#include \"{name}\""));
     }
-    let mut loaded = BTreeMap::new();
-    loaded.insert(root.to_string(), text.to_string());
-    let paths: Vec<PathBuf> = ws
-        .include_records(root)
-        .map(|records| {
+    // Only aliases need names. Origins already carry the captured bytes,
+    // and reopening an include could see a different revision.
+    let mut names = BTreeSet::from([root.to_owned()]);
+    if let Some(records) = ws.include_records(root) {
+        names.extend(
             records
                 .resolved
                 .iter()
-                .map(|row| row.path.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    for path in paths {
-        if let Ok(body) = read_disk(&path) {
-            loaded.insert(path_result_key(&path), body);
-        }
+                .map(|row| path_result_key(&row.path)),
+        );
     }
-    let ws_to_map = disk_alias_keys(&loaded);
+    let aliases = disk_alias_keys(&names);
     let set = check_in_workspace_with_origins(&mut ws, root);
-    let diagnostics = present_diagnostics(root, &set, &loaded, &ws_to_map);
+    let diagnostics = present_diagnostics(&ws, root, text, &set, &aliases);
     WorkspaceRootReport {
         root: root.to_string(),
         status: RootStatus::Ok,
@@ -157,9 +151,9 @@ fn diagnose_disk_root(root: &str, text: &str) -> WorkspaceRootReport {
     }
 }
 
-fn disk_alias_keys(files: &BTreeMap<String, String>) -> HashMap<String, String> {
+fn disk_alias_keys(names: &BTreeSet<String>) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for key in files.keys() {
+    for key in names {
         out.insert(key.clone(), key.clone());
         let canonical = path_key(Path::new(key));
         out.insert(canonical.clone(), key.clone());
@@ -177,16 +171,10 @@ fn diagnose_loaded(
     let files = normalize_files(files);
     let roots = normalize_roots(roots);
     let mut ws = Workspace::overlay_documents(&files);
-    let ws_to_map = workspace_keys(&files);
+    ws.set_diagnostic_roots(&roots);
     let mut reports = Vec::with_capacity(roots.len());
     for root in &roots {
-        reports.push(diagnose_root(
-            &mut ws,
-            root,
-            &files,
-            &ws_to_map,
-            require_mod,
-        ));
+        reports.push(diagnose_root(&mut ws, root, &files, require_mod));
     }
     WorkspaceDiagnoseReport {
         summary: summarize(&reports),
@@ -280,15 +268,10 @@ fn normalize_roots(roots: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn workspace_keys(files: &BTreeMap<String, String>) -> HashMap<String, String> {
-    files.keys().map(|key| (key.clone(), key.clone())).collect()
-}
-
 fn diagnose_root(
     ws: &mut Workspace,
     root: &str,
     files: &BTreeMap<String, String>,
-    ws_to_map: &HashMap<String, String>,
     require_mod: bool,
 ) -> WorkspaceRootReport {
     if !files.contains_key(root) {
@@ -301,7 +284,7 @@ fn diagnose_root(
         return failed(root, format!("unresolved @#include \"{name}\""));
     }
     let set = check_in_workspace_with_origins(ws, root);
-    let diagnostics = present_diagnostics(root, &set, files, ws_to_map);
+    let diagnostics = present_diagnostics(ws, root, &files[root], &set, &HashMap::new());
     WorkspaceRootReport {
         root: root.to_string(),
         status: RootStatus::Ok,
@@ -366,42 +349,47 @@ fn is_dropped(code: &str) -> bool {
 }
 
 fn present_diagnostics(
+    ws: &Workspace,
     root: &str,
+    root_text: &str,
     set: &DiagnosticSet,
-    files: &BTreeMap<String, String>,
-    ws_to_map: &HashMap<String, String>,
+    aliases: &HashMap<String, String>,
 ) -> Vec<WorkspaceDiagnostic> {
-    let root_text = files.get(root).map(String::as_str).unwrap_or("");
+    let mut indexes = HashMap::new();
     set.diagnostics
         .iter()
         .enumerate()
         .filter(|(_, diag)| !is_dropped(&diag.code))
         .map(|(index, diag)| {
-            if let Some(origin) = set.origins.get(index).and_then(Option::as_ref) {
-                let file = ws_to_map
-                    .get(&origin.file)
-                    .cloned()
-                    .unwrap_or_else(|| normalize_key(&origin.file));
-                let mut mapped = diag.clone();
-                mapped.span = origin.span;
-                WorkspaceDiagnostic {
-                    file,
-                    diagnostic: to_mcp(&origin.text, &mapped),
-                }
-            } else {
-                WorkspaceDiagnostic {
-                    file: root.to_string(),
-                    diagnostic: to_mcp(root_text, diag),
-                }
+            let (key, file, text, span) =
+                if let Some(origin) = set.origins.get(index).and_then(Option::as_ref) {
+                    let file = aliases
+                        .get(&origin.file)
+                        .cloned()
+                        .unwrap_or_else(|| normalize_key(&origin.file));
+                    (
+                        origin.file.as_str(),
+                        file,
+                        origin.text.as_ref(),
+                        origin.span,
+                    )
+                } else {
+                    (set.root.as_str(), root.to_string(), root_text, diag.span)
+                };
+            let lines = indexes
+                .entry(key)
+                .or_insert_with(|| ws.written_index(key, text));
+            WorkspaceDiagnostic {
+                file,
+                diagnostic: to_mcp(lines, text, diag, span),
             }
         })
         .collect()
 }
 
-fn to_mcp(text: &str, diag: &Diagnostic) -> McpDiagnostic {
-    let index = LineIndex::new(text);
-    let start = index.position(text, diag.span.start);
-    let end = index.position(text, diag.span.end);
+fn to_mcp(index: &LineIndex, text: &str, diag: &Diagnostic, span: Span) -> McpDiagnostic {
+    let start = index.position(text, span.start);
+    let end = index.position(text, span.end);
     McpDiagnostic {
         file: None,
         line: start.line + 1,
@@ -491,7 +479,7 @@ mod tests {
     }
 
     fn slice_diag<'a>(text: &'a str, diag: &McpDiagnostic) -> &'a str {
-        let index = LineIndex::new(text);
+        let index = LineIndex::written(text);
         let start = index.offset(
             text,
             Position {
@@ -531,6 +519,41 @@ mod tests {
             assert_eq!(got.diagnostic.severity, want.severity);
             if got.file == entry.root {
                 assert_eq!(got.diagnostic, *want, "{}", want.message);
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_error_locations_use_written_lines_and_scalar_columns() {
+        // Workspace errors must agree with single-root diagnoses even after
+        // mixed newlines and a supplementary character before the error.
+        for newline in ["\n", "\r\n", "\r"] {
+            for indent in ["", "  ", "/* 🧮 */ "] {
+                let mut files = two_roots("missing_beta");
+                files.insert(
+                    SHARED.into(),
+                    format!("% shared\r\n{newline}{indent}y = missing_beta;{newline}"),
+                );
+                let report =
+                    diagnose_map(&files, &[ROOT_A.to_string(), ROOT_B.to_string()]).unwrap();
+                for entry in &report.roots {
+                    let diag = entry
+                        .diagnostics
+                        .iter()
+                        .find(|diag| {
+                            diag.file == SHARED
+                                && diag.diagnostic.code == "E020"
+                                && diag.diagnostic.message.contains("missing_beta")
+                        })
+                        .expect("unknown symbol in the included file");
+                    let expected = indent.chars().count() as u32 + 5;
+                    let row = &diag.diagnostic;
+                    assert_eq!(
+                        (row.line, row.column, row.end_line, row.end_column),
+                        (3, expected, 3, expected + "missing_beta".len() as u32),
+                        "{newline:?}"
+                    );
+                }
             }
         }
     }
@@ -1443,10 +1466,11 @@ end;
     }
 
     fn cli_diags(text: &str, path: &str) -> Vec<McpDiagnostic> {
+        let index = LineIndex::written(text);
         check_file(text, path)
             .into_iter()
             .filter(|diag| !is_dropped(&diag.code))
-            .map(|diag| to_mcp(text, &diag))
+            .map(|diag| to_mcp(&index, text, &diag, diag.span))
             .collect()
     }
 
@@ -1562,7 +1586,7 @@ end;
         let column = diag["column"].as_u64().unwrap() as u32;
         let end_line = diag["end_line"].as_u64().unwrap() as u32;
         let end_column = diag["end_column"].as_u64().unwrap() as u32;
-        let index = LineIndex::new(text);
+        let index = LineIndex::written(text);
         let start = index.offset(
             text,
             Position {

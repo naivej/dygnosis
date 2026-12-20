@@ -66,35 +66,50 @@ fn assert_incomplete_compare(result: Value) {
 
 #[test]
 fn comparisons_withhold_all_claims_when_either_side_is_incomplete() {
-    let complete = "var y; model; y=1; end;";
-    for incomplete in [
+    // Two distinct failures must name both sides. Validating just the first
+    // failure can produce a misleading recovery action or expose navigation.
+    let inputs = [
+        "var y; model; y=1; end;",
         "var y; model; y=2;\n@#include \"missing.inc\"\nend;",
         "var y; model; y=2;",
         "var y; model; y=@{unknown}; end;",
-    ] {
-        for (before, after) in [
-            (incomplete, complete),
-            (complete, incomplete),
-            (incomplete, incomplete),
-        ] {
-            assert_incomplete_compare(dynare_compare_models(
-                before, after, None, None, None, None, None,
-            ));
-            let before_files = HashMap::from([("before.mod".to_string(), before.to_string())]);
-            let after_files = HashMap::from([("after.mod".to_string(), after.to_string())]);
-            assert_incomplete_compare(dynare_compare_models(
-                before,
-                after,
-                Some("before.mod"),
-                Some("after.mod"),
-                Some(&before_files),
-                Some(&after_files),
-                None,
-            ));
+    ];
+    for (i, &before) in inputs.iter().enumerate() {
+        for (j, &after) in inputs.iter().enumerate() {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let expected: Vec<_> = ["before", "after"]
+                .into_iter()
+                .zip([i, j])
+                .filter_map(|(label, kind)| (kind != 0).then_some(label))
+                .collect();
+            let before_files = HashMap::from([("before.mod".to_string(), before.to_owned())]);
+            let after_files = HashMap::from([("after.mod".to_string(), after.to_owned())]);
+            for result in [
+                dynare_compare_models(before, after, None, None, None, None, None),
+                dynare_compare_models(
+                    before,
+                    after,
+                    Some("before.mod"),
+                    Some("after.mod"),
+                    Some(&before_files),
+                    Some(&after_files),
+                    None,
+                ),
+            ] {
+                let sides: Vec<_> = result["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|input| input["side"].as_str().unwrap())
+                    .collect();
+                assert_eq!(sides, expected, "{i} / {j}: {result}");
+                assert_incomplete_compare(result);
+            }
         }
     }
 }
-
 #[test]
 fn identical_roots_with_one_missing_include_do_not_claim_equation_changes() {
     let text = "var y; model;\n@#include \"body.inc\"\nend;";

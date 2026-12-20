@@ -11,13 +11,6 @@ use super::result::{Pages, ResultOptions, ToolResult};
 use super::source::{self, RequestControl, SourceInput, SourceSnapshot};
 use crate::engine::analysis_configuration::AnalysisConfiguration;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfiguredJob {
-    source: SourceInput,
-    analysis: AnalysisConfiguration,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct BatchParams {
     analysis: Option<AnalysisConfiguration>,
@@ -80,7 +73,7 @@ fn dispatch(
     control: RequestControl,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     match tool {
-        "dynare_workspace_diagnose" => dispatch_batch(arguments, control),
+        "dynare_workspace_diagnose" => dispatch_batch(arguments, control, None),
         "dynare_compare_models" => comparison_canonical(arguments, control),
         _ => Err(invalid("Unknown worker")),
     }
@@ -98,19 +91,40 @@ fn source_error(error: source::SourceError) -> rmcp::ErrorData {
 }
 
 pub(super) fn dispatch_batch(
-    arguments: Value,
+    mut arguments: Value,
     mut control: RequestControl,
+    batch: Option<super::canonical::BatchInput>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let explicit: Option<Vec<SourceInput>> = arguments
-        .get("sources")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|error| invalid(error.to_string()))?;
-    let configured: Option<Vec<ConfiguredJob>> = arguments
-        .get("configured_sources")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|error| invalid(error.to_string()))?;
+    use super::canonical::BatchInput;
+
+    // Only filters participate in page identity. Acquisition consumes the
+    // original typed bodies, including the single-source form of diagnose.
+    let (explicit, configured, files) = match batch {
+        Some(BatchInput::Sources { sources }) => (Some(sources), None, None),
+        Some(BatchInput::ConfiguredSources { jobs }) => (None, Some(jobs), None),
+        Some(BatchInput::Map {
+            files,
+            roots,
+            include_dirs,
+            exclude_paths,
+        }) => {
+            arguments["roots"] = json!(roots);
+            arguments["include_dirs"] = json!(include_dirs);
+            arguments["exclude_paths"] = json!(exclude_paths);
+            (None, None, Some(files))
+        }
+        Some(BatchInput::Paths {
+            paths,
+            include_dirs,
+            exclude_paths,
+        }) => {
+            arguments["paths"] = json!(paths);
+            arguments["include_dirs"] = json!(include_dirs);
+            arguments["exclude_paths"] = json!(exclude_paths);
+            (None, None, None)
+        }
+        None => (None, None, None),
+    };
     if configured.as_ref().is_some_and(Vec::is_empty) {
         return Err(invalid("configured_sources.jobs must be nonempty"));
     }
@@ -146,8 +160,11 @@ pub(super) fn dispatch_batch(
             }
         }
     }
-    let params: BatchParams =
+    let mut params: BatchParams =
         serde_json::from_value(arguments.clone()).map_err(|error| invalid(error.to_string()))?;
+    if files.is_some() {
+        params.files = files;
+    }
     control.macro_work_limit = params.macro_work_limit;
     if configured_mode && params.analysis.is_some() {
         return Err(invalid(
@@ -160,7 +177,9 @@ pub(super) fn dispatch_batch(
         ));
     }
     validate_severity(params.severity.as_deref())?;
-    let map_mode = arguments.get("files").is_some() || arguments.get("roots").is_some();
+    let map_mode = params.files.is_some()
+        || arguments.get("files").is_some()
+        || arguments.get("roots").is_some();
     if map_mode && arguments.get("paths").is_some() {
         return Err(invalid(
             "Choose files with roots or paths; do not combine them",
@@ -243,9 +262,13 @@ pub(super) fn dispatch_batch(
     };
     let mut reports = Vec::new();
     let mut coverages = Vec::new();
-    let mut snapshots: Vec<(usize, SourceSnapshot)> = Vec::new();
+    let mut snapshots = BTreeMap::<usize, CheckedRoot>::new();
     let mut revisions = BTreeMap::new();
     let mut captured_sources = BTreeMap::new();
+    let mut batch_map = params
+        .files
+        .take()
+        .map(|files| source::BatchMap::new(files, params.include_dirs.clone()));
     let mut checked_keys = BTreeSet::new();
     let mut bytes = 0usize;
     let mut stop = false;
@@ -256,43 +279,41 @@ pub(super) fn dispatch_batch(
             coverages.push(coverage_for_job(root, json!({"root":root,"complete":false,"reasons":[{"code":"WORK_LIMIT","message":"This root was not checked"}]})));
             continue;
         }
-        let input = if let Some(input) = explicit_inputs.get(root) {
-            input.clone()
-        } else if let Some(files) = &params.files {
-            if !files.contains_key(root) {
+        // An earlier source can still prove an exact input for the next
+        // configured job. No later job needs the last source.
+        let last = index + 1 == roots.len();
+        let explicit = if last {
+            explicit_inputs.remove(root)
+        } else {
+            explicit_inputs.get(root).cloned()
+        };
+        let expected = params.expected_revisions.get(root).map(String::as_str);
+        let analysis = job_analyses.get(root).or(params.analysis.as_ref());
+        let previous = snapshots.last_key_value();
+        let acquired = if let Some(map) = batch_map.as_mut().filter(|_| explicit.is_none()) {
+            if !map.contains(root) {
                 reports.push(json!({"root":root,"status":"failed","diagnostics":[],"failure":"The exact root key is absent from the supplied file map","code":"ROOT_NOT_FOUND"}));
                 coverages.push(coverage_for_job(root, json!({"root":root,"complete":false,"reasons":[{"code":"ROOT_NOT_FOUND","message":"The exact root key is absent from the supplied file map"}]})));
                 continue;
             }
-            SourceInput::Map {
-                root: root.clone(),
-                files: files.clone(),
-                root_text: None,
-                include_dirs: params.include_dirs.clone(),
-                owner_roots: Vec::new(),
-            }
+            map.resolve(root, expected, &control, analysis)
         } else {
-            SourceInput::Disk {
+            let input = explicit.unwrap_or_else(|| SourceInput::Disk {
                 root: root.clone(),
                 include_dirs: params.include_dirs.clone(),
                 owner_roots: Vec::new(),
-            }
+            });
+            let previous = previous.map(|(report, checked)| {
+                let previous_input = reports[*report]["root"]
+                    .as_str()
+                    .and_then(|root| explicit_inputs.get(root));
+                (&checked.snapshot, previous_input == Some(&input))
+            });
+            source::resolve_source_configured_reusing(
+                input, expected, &control, analysis, None, previous,
+            )
         };
-        let expected = params.expected_revisions.get(root).map(String::as_str);
-        let previous = snapshots.last().map(|(report, snapshot)| {
-            let previous_input = reports[*report]["root"]
-                .as_str()
-                .and_then(|root| explicit_inputs.get(root));
-            (snapshot, previous_input == Some(&input))
-        });
-        match source::resolve_source_configured_reusing(
-            input,
-            expected,
-            &control,
-            job_analyses.get(root).or(params.analysis.as_ref()),
-            None,
-            previous,
-        ) {
+        match acquired {
             Ok(mut snapshot) => {
                 if params.output.continuation.is_some()
                     && !params.expected_revisions.contains_key(root)
@@ -307,14 +328,12 @@ pub(super) fn dispatch_batch(
                     .filter(|(file, text)| captured_sources.get(*file) != Some(*text))
                     .map(|(_, text)| text.len())
                     .sum();
-                let next_checked_keys: BTreeSet<_> = checked_keys
-                    .iter()
-                    .cloned()
-                    .chain(snapshot.guards.iter().map(|guard| guard.file.clone()))
-                    .chain(snapshot.sources.keys().cloned())
-                    .collect();
+                // No later root runs after a source limit, so the accumulated
+                // set never needs a copy for rollback.
+                checked_keys.extend(snapshot.guards.iter().map(|guard| guard.file.clone()));
+                checked_keys.extend(snapshot.sources.keys().cloned());
                 if bytes.saturating_add(new_bytes) > control.limits.max_source_bytes
-                    || next_checked_keys.len() > control.limits.max_files
+                    || checked_keys.len() > control.limits.max_files
                 {
                     stop = true;
                     reports.push(json!({"root":root,"status":"unfinished","diagnostics":[],"failure":"The request source-byte or checked-file and lookup-candidate limit was reached. Source capture finished for this root; its diagnostic checks were withheld.","code":"SOURCE_LIMIT","completed":["source capture"],"omitted":["diagnostic checks"]}));
@@ -322,7 +341,6 @@ pub(super) fn dispatch_batch(
                     continue;
                 }
                 bytes += new_bytes;
-                checked_keys = next_checked_keys;
                 captured_sources.extend(
                     snapshot
                         .sources
@@ -339,25 +357,21 @@ pub(super) fn dispatch_batch(
                     if !records.unresolved.is_empty() {Some(("MISSING_INCLUDE","A required include is unresolved; this root has no diagnostic result"))}
                     else {None}
                 });
-                if let Some((code, failure)) = include_failure {
+                let diagnostics = if let Some((code, failure)) = include_failure {
                     reports.push(json!({"root":root,"status":"failed","diagnostics":[],"failure":failure,"code":code}));
+                    None
                 } else {
-                    let set =
-                        crate::engine::diagnostics::check_in_workspace_with_origins_controlled(
-                            &mut snapshot.workspace,
-                            &snapshot.root,
-                            &control.cancelled,
+                    let set = snapshot.diagnostics(&control.cancelled).map_err(|_| {
+                        rmcp::ErrorData::internal_error(
+                            "CANCELLED: Diagnostic checks were cancelled",
+                            None,
                         )
-                        .map_err(|_| {
-                            rmcp::ErrorData::internal_error(
-                                "CANCELLED: Diagnostic checks were cancelled",
-                                None,
-                            )
-                        })?;
+                    })?;
                     control.check().map_err(source_error)?;
-                    let diagnostics = canonical_diagnostics(&snapshot, &set);
                     if snapshot.coverage["complete"] == true {
-                        reports.push(json!({"root":root,"status":"ok","diagnostics":diagnostics,"failure":null}));
+                        reports.push(
+                            json!({"root":root,"status":"ok","diagnostics":[],"failure":null}),
+                        );
                     } else {
                         let mut reasons = snapshot.coverage["reasons"]
                             .as_array()
@@ -366,9 +380,10 @@ pub(super) fn dispatch_batch(
                         if reasons.is_empty() {
                             reasons.push(json!({"code":"INCOMPLETE_INPUT","message":"Model parsing, macro expansion or source mapping is incomplete"}));
                         }
-                        reports.push(json!({"root":root,"status":"partial","diagnostics":diagnostics,"failure":"Available diagnostics were checked. Checks that require complete parsing, macro expansion or source mapping were withheld.","code":"INCOMPLETE_INPUT","reasons":reasons,"completed":["source capture","available diagnostic checks"],"omitted":["checks that require complete model analysis"]}));
+                        reports.push(json!({"root":root,"status":"partial","diagnostics":[],"failure":"Available diagnostics were checked. Checks that require complete parsing, macro expansion or source mapping were withheld.","code":"INCOMPLETE_INPUT","reasons":reasons,"completed":["source capture","available diagnostic checks"],"omitted":["checks that require complete model analysis"]}));
                     }
-                }
+                    Some(set)
+                };
                 let report = reports.last_mut().expect("captured source report");
                 report["analysis"] = snapshot.inputs["analysis"].clone();
                 let mut application = ToolResult::new(Value::Null);
@@ -387,7 +402,13 @@ pub(super) fn dispatch_batch(
                         result.cause("partial", &reason.code, reason.message);
                     }
                 }
-                snapshots.push((reports.len() - 1, snapshot));
+                snapshots.insert(
+                    reports.len() - 1,
+                    CheckedRoot {
+                        snapshot,
+                        diagnostics,
+                    },
+                );
                 control.complete_phase("Diagnose root");
             }
             Err(error) if error.invalid_arguments => return Err(invalid(error.message)),
@@ -408,9 +429,11 @@ pub(super) fn dispatch_batch(
             }
         }
     }
-    for (index, snapshot) in &snapshots {
+    for (index, checked) in &mut snapshots {
+        let snapshot = &checked.snapshot;
         control.check().map_err(source_error)?;
         if !snapshot.workspace.input_snapshot_is_current(&snapshot.root) {
+            checked.diagnostics = None;
             reports[*index] = json!({"root":reports[*index]["root"],"status":"failed","diagnostics":[],"failure":"Inputs changed while checking this batch root; repeat the request","code":"INPUT_CHANGED"});
             coverages[*index] = coverage_for_job(
                 reports[*index]["root"].as_str().unwrap(),
@@ -437,14 +460,6 @@ pub(super) fn dispatch_batch(
             _ => "unfinished",
         };
         summary[field] = json!(summary[field].as_u64().unwrap() + 1);
-        for diagnostic in root["diagnostics"].as_array().into_iter().flatten() {
-            let field = match diagnostic["severity"].as_str() {
-                Some("ERROR") => "errors",
-                Some("WARNING") => "warnings",
-                _ => "information",
-            };
-            summary[field] = json!(summary[field].as_u64().unwrap() + 1);
-        }
     }
     if reports
         .iter()
@@ -462,25 +477,6 @@ pub(super) fn dispatch_batch(
     if roots.len() > control.limits.max_roots || stop {
         result.limits.push(json!({"code":"WORK_LIMIT","root_ceiling":control.limits.max_roots,"source_byte_ceiling":control.limits.max_source_bytes,"checked_file_and_candidate_ceiling":control.limits.max_files,"omitted":"unfinished root analysis"}));
     }
-    for root in &mut reports {
-        if let Some(rows) = root["diagnostics"].as_array_mut() {
-            rows.retain(|diagnostic| {
-                params
-                    .code
-                    .as_ref()
-                    .is_none_or(|code| diagnostic["code"] == *code)
-                    && params.severity.as_ref().is_none_or(|severity| {
-                        diagnostic["severity"]
-                            .as_str()
-                            .is_some_and(|value| value.eq_ignore_ascii_case(severity))
-                    })
-                    && params
-                        .file
-                        .as_ref()
-                        .is_none_or(|file| diagnostic["file"] == *file)
-            });
-        }
-    }
     let revision = source::sha256(serde_json::to_vec(&json!({"inputs":result.inputs,"roots":roots,"discovery_complete":discovery_complete,"revisions":revisions,"limits":control.limits})).expect("batch identity"));
     let mut pages = match Pages::new("v3:dynare_diagnose", &revision, &arguments, &params.output) {
         Ok(pages) => pages,
@@ -490,13 +486,58 @@ pub(super) fn dispatch_batch(
         Err(message) => return Err(invalid(message)),
     };
     pages.share_budget();
-    for root in &mut reports {
+    let mut totals = DiagnosticTotals::default();
+    for (index, root) in reports.iter_mut().enumerate() {
         let collection = format!("diagnostics:{}", root["root"].as_str().unwrap_or(""));
         let complete = root["status"] == "ok";
-        if let Some(rows) = root["diagnostics"].as_array_mut() {
-            pages.collection_with_coverage(&collection, rows, complete);
+        if let Some(CheckedRoot {
+            snapshot,
+            diagnostics: Some(set),
+        }) = snapshots.get(&index)
+        {
+            let mut view = super::DiagnosticView::for_snapshot(snapshot, set);
+            let mut selected = Vec::new();
+            for (i, diagnostic) in set.diagnostics.iter().enumerate() {
+                control.check().map_err(source_error)?;
+                if super::is_dropped_code(&diagnostic.code) {
+                    continue;
+                }
+                // Summary is for all available checks, before filters or paging.
+                totals.add(diagnostic.severity);
+                if params
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code != &diagnostic.code)
+                    || params.severity.as_deref().is_some_and(|severity| {
+                        !super::mcp_severity(diagnostic.severity).eq_ignore_ascii_case(severity)
+                    })
+                    || params
+                        .file
+                        .as_deref()
+                        .is_some_and(|file| view.file(i) != Some(file))
+                {
+                    continue;
+                }
+                selected.push(i);
+            }
+            let range = pages.projection_range(&collection, selected.len(), complete);
+            let mut rows = Vec::with_capacity(range.len());
+            for &i in &selected[range] {
+                control.check().map_err(source_error)?;
+                rows.push(canonical_diagnostic(
+                    &snapshot.revision,
+                    view.project(i),
+                    set.diagnostics[i].fix.is_some(),
+                ));
+            }
+            root["diagnostics"] = Value::Array(rows);
+        } else {
+            pages.projection_range(&collection, 0, complete);
         }
     }
+    summary["errors"] = json!(totals.errors);
+    summary["warnings"] = json!(totals.warnings);
+    summary["information"] = json!(totals.information);
     result.selection = pages.finish(&params.output);
     if configured_mode {
         for row in &mut reports {
@@ -512,38 +553,47 @@ pub(super) fn dispatch_batch(
     Ok(result.wire())
 }
 
-fn canonical_diagnostics(
-    snapshot: &SourceSnapshot,
-    set: &crate::engine::diagnostics::DiagnosticSet,
-) -> Vec<Value> {
-    let map = snapshot
-        .sources
-        .iter()
-        .map(|(key, text)| (key.clone(), text.clone()))
-        .collect();
-    super::diagnostics_to_json_with_origins(&snapshot.raw, set, &map)
-        .into_iter()
-        .zip(
-            set.diagnostics
-                .iter()
-                .filter(|diagnostic| !super::is_dropped_code(&diagnostic.code)),
-        )
-        .map(|(row, diagnostic)| {
-            let mut row = serde_json::to_value(row).unwrap();
-            row["diagnostic_id"] = json!(format!(
-                "{}:diagnostic:{}",
-                snapshot.revision,
-                source::sha256(row.to_string())
-            ));
-            row["stored_fix_count"] = json!(usize::from(diagnostic.fix.is_some()));
-            if diagnostic.fix.is_some() {
-                row["fix_selector"]=json!({"fixes":true,"diagnostic_ids":[row["diagnostic_id"]],"expected_revision":snapshot.revision});
-            }
-            row
-        })
-        .collect()
+#[cfg(test)]
+thread_local! {
+    static DIAGNOSTICS_PROJECTED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
 
+struct CheckedRoot {
+    snapshot: SourceSnapshot,
+    diagnostics: Option<std::sync::Arc<crate::engine::diagnostics::DiagnosticSet>>,
+}
+
+#[derive(Default)]
+struct DiagnosticTotals {
+    errors: usize,
+    warnings: usize,
+    information: usize,
+}
+impl DiagnosticTotals {
+    fn add(&mut self, severity: crate::engine::diagnostics::Severity) {
+        use crate::engine::diagnostics::Severity;
+        match severity {
+            Severity::Error => self.errors += 1,
+            Severity::Warning => self.warnings += 1,
+            Severity::Information | Severity::Hint => self.information += 1,
+        }
+    }
+}
+
+fn canonical_diagnostic(revision: &str, diagnostic: super::McpDiagnostic, has_fix: bool) -> Value {
+    #[cfg(test)]
+    DIAGNOSTICS_PROJECTED.update(|n| n + 1);
+    let mut row = serde_json::to_value(diagnostic).expect("diagnostic JSON");
+    row["diagnostic_id"] = json!(format!(
+        "{revision}:diagnostic:{}",
+        source::sha256(row.to_string())
+    ));
+    row["stored_fix_count"] = json!(usize::from(has_fix));
+    if has_fix {
+        row["fix_selector"] = json!({"fixes":true,"diagnostic_ids":[row["diagnostic_id"]],"expected_revision":revision});
+    }
+    row
+}
 fn validate_severity(value: Option<&str>) -> Result<(), rmcp::ErrorData> {
     if value.is_some_and(|value| {
         !["ERROR", "WARNING", "INFORMATION", "HINT"]
@@ -696,18 +746,19 @@ fn comparison_mode(
     }
     #[cfg(feature = "mcp-reuse")]
     let comparison_cache = control.retention.as_ref().filter(|_| {
-        matches!(
-            &sources,
-            Some((SourceInput::Text { .. }, SourceInput::Text { .. }))
-        ) && (params.output.sections.is_empty()
-            || params
-                .output
-                .sections
-                .iter()
-                .any(|section| section != "summary"))
+        // A continuation re-acquires both supplied inputs and verifies their
+        // revisions and guards before using any prepared rows or locations.
+        // Repository comparisons have a separate commit and manifest contract.
+        sources.is_some()
+            && (params.output.sections.is_empty()
+                || params
+                    .output
+                    .sections
+                    .iter()
+                    .any(|section| section != "summary"))
     });
     #[cfg(feature = "mcp-reuse")]
-    let mut retain_comparison = false;
+    let mut comparison_after = None;
     let (mut data, inputs, coverage, prepared, repository_sources) = if let Some(repository_path) =
         &params.base.repository_path
     {
@@ -812,7 +863,45 @@ fn comparison_mode(
                 return failed_comparison_source(error, "before", &control.limits, None, &params);
             }
         };
-        let mut after = match acquire(false, params.expected_revision_b.as_deref(), Some(&before)) {
+        // A continuation can avoid both a distinct After execution and the
+        // comparison itself. Before already has its own admission policy.
+        let expected = params.expected_revision_b.as_deref();
+        let acquire_after = || acquire(false, expected, Some(&before));
+        #[cfg(feature = "mcp-reuse")]
+        let mut after_seed = None;
+        #[cfg(feature = "mcp-reuse")]
+        let mut checked_after = false;
+        #[cfg(feature = "mcp-reuse")]
+        let mut acquire_after = || {
+            if let (Some(cache), Some((_, b)), Some(expected)) =
+                (comparison_cache, &sources, expected)
+                && params.output.continuation.is_some()
+                && let Some(seed) = cache.take_comparison_after(
+                    [&before.revision, expected],
+                    b,
+                    &control,
+                    params.analysis_after.as_ref(),
+                )
+            {
+                let result = seed.source.reacquire(
+                    b.clone(),
+                    Some(expected),
+                    &control,
+                    params.analysis_after.as_ref(),
+                );
+                after_seed = Some(seed);
+                return result;
+            }
+            if let (Some(session), Some((_, b))) = (&control.retention, &sources)
+                && let Some(result) =
+                    session.checked_after(b, expected, &control, params.analysis_after.as_ref())
+            {
+                checked_after = true;
+                return result;
+            }
+            acquire_after()
+        };
+        let mut after = match acquire_after() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return failed_comparison_source(
@@ -860,7 +949,7 @@ fn comparison_mode(
                 .sources
                 .values()
                 .chain(after.sources.values())
-                .map(String::len)
+                .map(|text| text.len())
                 .sum::<usize>()
                 > control.limits.max_source_bytes
                 || before
@@ -907,20 +996,9 @@ fn comparison_mode(
             #[cfg(not(feature = "mcp-reuse"))]
             let cached = None;
             let prepared = if let Some(prepared) = cached {
-                #[cfg(feature = "mcp-reuse")]
-                {
-                    retain_comparison = true;
-                }
                 prepared
             } else {
-                #[cfg(feature = "mcp-reuse")]
-                let started = comparison_cache.map(|_| std::time::Instant::now());
-                let prepared = prepare_supplied(&mut before, &mut after, &control)?;
-                #[cfg(feature = "mcp-reuse")]
-                if let Some((cache, started)) = comparison_cache.zip(started) {
-                    retain_comparison = cache.worth_retaining_comparison(started.elapsed());
-                }
-                prepared
+                prepare_supplied(&mut before, &mut after, &control)?
             };
             match validate_supplied_comparison(&before, &after, &control)? {
                 Ok(()) => (json!({}), Some(prepared)),
@@ -932,6 +1010,15 @@ fn comparison_mode(
             let summaries =
                 supplied_analysis_summaries(Some(&before), Some(&after), &params, cause, cause);
             data["analysis_summaries"] = summaries;
+        }
+        #[cfg(feature = "mcp-reuse")]
+        if comparison_cache.is_some()
+            && !checked_after
+            && let Some((_, b)) = &sources
+            && !std::sync::Arc::ptr_eq(&before.model, &after.model)
+        {
+            // One file with different macro choices can have two executions.
+            comparison_after = Some((b, after, after_seed));
         }
         (data, inputs, coverage, prepared, None)
     };
@@ -1010,7 +1097,7 @@ fn comparison_mode(
         result.wire()
     };
     #[cfg(feature = "mcp-reuse")]
-    if let Some(cache) = comparison_cache.filter(|_| retain_comparison)
+    if let Some(cache) = comparison_cache
         && let Some(value) = wire.structured_content.as_ref()
         && value["selection"]["continuation"].is_string()
         && let (Some(before), Some(after)) = (
@@ -1018,7 +1105,13 @@ fn comparison_mode(
             value.pointer("/inputs/1/revision").and_then(Value::as_str),
         )
     {
-        cache.retain_comparison([before, after], prepared);
+        cache.retain_comparison(
+            [before, after],
+            prepared,
+            comparison_after,
+            &control,
+            params.analysis_after.as_ref(),
+        );
     }
     Ok(wire)
 }
@@ -1175,7 +1268,7 @@ fn supplied_analysis_summaries(
         "after":summary(after,params.analysis_after.as_ref(),after_cause)})
 }
 
-fn validate_supplied_comparison(
+pub(super) fn validate_supplied_comparison(
     before: &SourceSnapshot,
     after: &SourceSnapshot,
     control: &RequestControl,
@@ -1183,13 +1276,8 @@ fn validate_supplied_comparison(
     #[cfg(feature = "mcp-reuse")]
     let _validation = super::retention::measure(super::retention::Phase::ComparisonInput);
     control.check().map_err(source_error)?;
-    if !before.workspace.input_snapshot_is_current(&before.root)
-        || !after.workspace.input_snapshot_is_current(&after.root)
-    {
-        return Ok(Err(
-            json!({"error":"Comparison inputs changed while reading them.","code":"INPUT_CHANGED"}),
-        ));
-    }
+    // The workspace already verifies both selected snapshots and any
+    // additional owner guards as part of this same post-comparison check.
     if let Err(error) = before.workspace.validate_comparison_inputs(
         &before.root,
         &after.workspace,
@@ -1198,8 +1286,9 @@ fn validate_supplied_comparison(
         (control.limits.max_files, control.limits.max_source_bytes),
         Some((&before.guards, &after.guards)),
     ) {
+        let message = error.message.trim_end_matches(" Refresh the comparison.");
         return Ok(Err(
-            json!({"error":error.message,"code":if error.code=="CAPTURE_LIMIT"{"SOURCE_LIMIT"}else{error.code}}),
+            json!({"error":message,"code":if error.code=="CAPTURE_LIMIT"{"SOURCE_LIMIT"}else{error.code}}),
         ));
     }
     Ok(Ok(()))
@@ -1214,12 +1303,12 @@ fn prepare_supplied(
         self, ComparisonInput, PreparedComparison,
     };
     use crate::engine::comparison::semantic_diff::{CaptureBoundary, Side};
-    use crate::engine::comparison::{CompareSource, ComparisonModel, compare_captured_models};
+    use crate::engine::comparison::{CompareSource, compare_captured_models};
     #[cfg(feature = "mcp-reuse")]
     let _comparison = super::retention::measure(super::retention::Phase::Comparison);
     let mut diff = compare_captured_models(
-        ComparisonModel::new(&before.model, None),
-        ComparisonModel::new(&after.model, None),
+        before.comparison_model(),
+        after.comparison_model(),
         Some(CompareSource {
             text: &before.raw,
             origin_uri: before.root_file.as_deref(),
@@ -1230,37 +1319,21 @@ fn prepare_supplied(
         }),
     );
     control.check().map_err(source_error)?;
-    let old = ComparisonInput::capture(
+    let old = ComparisonInput::for_semantic_diff(
         &mut before.workspace,
         &before.root,
         before.root_file.as_deref(),
         Some(before.revision.clone()),
         &before.model,
-        diff.shock_setup_changes
-            .iter()
-            .map(|change| change.before.as_ref()),
-    )
-    .with_written_facts(
-        &mut before.workspace,
-        &before.root,
-        &before.model,
         &diff,
         Side::Before,
     )
     .with_file_names(before.sources.keys());
-    let new = ComparisonInput::capture(
+    let new = ComparisonInput::for_semantic_diff(
         &mut after.workspace,
         &after.root,
         after.root_file.as_deref(),
         Some(after.revision.clone()),
-        &after.model,
-        diff.shock_setup_changes
-            .iter()
-            .map(|change| change.after.as_ref()),
-    )
-    .with_written_facts(
-        &mut after.workspace,
-        &after.root,
         &after.model,
         &diff,
         Side::After,
@@ -1513,6 +1586,40 @@ mod tests {
         assert_eq!(seen.len(), 4);
         assert!(seen.iter().any(|(root, _)| root == "a.mod"));
         assert!(seen.iter().any(|(root, _)| root == "b.mod"));
+    }
+
+    #[test]
+    fn diagnostic_projection_is_bounded_by_the_shared_page_after_filtering() {
+        // Excluded diagnostics must still contribute to summary totals but
+        // never consume a projection slot, including on the last page.
+        let source = "var y; parameters p1 p2 p3 p4 p5; model; y=1; end;";
+        for size in [1, 3, 7] {
+            let arguments = json!({"files":{"a.mod":source,"b.mod":source},"roots":["a.mod","b.mod"],"code":"W022","severity":"warning","page_size":size});
+            let mut next = arguments.clone();
+            let mut returned = 0;
+            while returned < 10 {
+                DIAGNOSTICS_PROJECTED.set(0);
+                let page = run(
+                    "dynare_workspace_diagnose",
+                    next.clone(),
+                    RequestControl::default(),
+                );
+                let rows = page["data"]["roots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|report| report["diagnostics"].as_array().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(rows.len(), size.min(10 - returned), "{page}");
+                assert!(rows.iter().all(|d| d["code"] == "W022"));
+                assert_eq!(DIAGNOSTICS_PROJECTED.get(), rows.len());
+                assert!(page["data"]["summary"]["warnings"].as_u64().unwrap() > 10);
+                returned += rows.len();
+                next["continuation"] = page["selection"]["continuation"].clone();
+                next["expected_revisions"] = page["data"]["root_revisions"].clone();
+                assert_eq!(next["continuation"].is_null(), returned == 10);
+            }
+        }
     }
 
     // Comparison pagination remains bound to both source sides, after adding
