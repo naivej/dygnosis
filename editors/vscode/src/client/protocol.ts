@@ -185,8 +185,32 @@ export function parseAnalysisContext(value: unknown, root: string): AnalysisCont
   return value as unknown as AnalysisContext;
 }
 /** Reject an unknown schema or malformed navigation rather than guessing. */
-export function parseModelInfo(value: unknown, root: string, document: string): ModelInfo {
+/** Only rows with a single, unambiguous segment in this document and
+ * a shared anchor start can omit their full locations. Macro frames keep their
+ * own independently verified segments. Validate all three points
+ * before reconstituting the ordinary wire record used by editor features. */
+function expandDocumentRange(row: unknown, uri: string): unknown {
+  if (!record(row) || !("document_range" in row)) return row;
+  const { document_range: fields, ...rest } = row;
+  if (Array.isArray(fields) && fields.length === 6 && fields.every(natural) &&
+      !("location" in row || "segments" in row || "anchor" in row || "ambiguous" in row)) {
+    const start = { line: fields[0], character: fields[1] }, end = { line: fields[2], character: fields[3] };
+    const token = { line: fields[4], character: fields[5] };
+    if (range({ start, end: token }) && range({ start: token, end })) {
+      const location = { uri, range: { start, end } };
+      return { ...rest, location, segments: [location], anchor: { uri, range: { start, end: token } },
+        ambiguous: false };
+    }
+  }
+  throw new Error("The engine returned an invalid source range. Refresh model information or update the engine.");
+}
+
+export function parseModelInfo(value: unknown, root: string, document: string, documentRanges = false): ModelInfo {
   if (record(value) && typeof value.error === "string") throw new Error(value.error);
+  if (documentRanges && record(value) && value.document_uri === document) {
+    const expand = (rows: unknown) => Array.isArray(rows) ? rows.map(row => expandDocumentRange(row, document)) : rows;
+    value = { ...value, statements: expand(value.statements), declarations: expand(value.declarations), equations: expand(value.equations) };
+  }
   if (!record(value) || value.schema_version !== 1 || value.root_uri !== root ||
       value.document_uri !== document || typeof value.revision !== "string" ||
       typeof value.complete !== "boolean" ||

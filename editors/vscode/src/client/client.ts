@@ -112,6 +112,7 @@ interface CachedRequest {
   version: number | null; cancellation: vscode.CancellationTokenSource; settled: boolean;
   result: Promise<ModelSnapshot | undefined>;
   menuFacts?: Pick<ModelInfo, "macro_actions" | "has_named_equation">;
+  verified?: { id: string; info: ModelInfo };
 }
 export interface ModelSnapshot extends ModelInfo { client_instance: number }
 export interface NavigationDecision { isCurrent(): boolean }
@@ -625,17 +626,37 @@ export class DygnosisClient implements vscode.Disposable {
       this.cache.delete(key); this.cache.set(key, existing);
       return existing.result;
     }
+    const instance = this.client;
+    const experimental: unknown = instance?.initializeResult?.capabilities.experimental;
+    const capabilities = record(experimental) && record(experimental.dygnosis) && record(experimental.dygnosis.modelInfo)
+      ? experimental.dygnosis.modelInfo : undefined;
+    const conditional = rootKey === documentKey && capabilities?.conditional === true;
+    const documentRanges = capabilities?.document_ranges === true;
+    const previous = conditional && existing?.settled && existing.version === version &&
+      !existing.cancellation.token.isCancellationRequested ? existing.verified : undefined;
     existing?.cancellation.cancel();
     existing?.cancellation.dispose();
     const cancellation = new vscode.CancellationTokenSource();
-    const instance = this.client;
-    const result = this.execute("dynare/modelInfo", [{ root_uri: rootKey, document_uri: documentKey }], cancellation.token).then(value => {
+    const args = { root_uri: rootKey, document_uri: documentKey, ...(conditional && { if_snapshot: previous?.id ?? null }),
+      ...(documentRanges && { document_ranges: true }) };
+    const result = this.execute("dynare/modelInfo", [args], cancellation.token).then(value => {
       if (cancellation.token.isCancellationRequested || instance !== this.client) return undefined;
-      const info = parseModelInfo(value, rootKey, documentKey);
+      let info: ModelInfo;
+      if (record(value) && value.unchanged === true) {
+        if (!previous || value.snapshot_id !== previous.id || value.schema_version !== 1 || value.root_uri !== rootKey ||
+            value.document_uri !== documentKey || value.document_version !== version || value.complete !== true ||
+            value.revision !== previous.info.revision)
+          throw new Error("The engine could not confirm the previous model information. Refresh the model and try again.");
+        info = previous.info;
+      } else info = parseModelInfo(value, rootKey, documentKey, documentRanges);
       const currentVersion = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === documentKey)?.version ?? null;
       if (info.document_version !== currentVersion) return undefined;
       const request = this.cache.get(key);
-      if (request?.cancellation === cancellation) request.menuFacts = { macro_actions: info.macro_actions, has_named_equation: info.has_named_equation };
+      if (request?.cancellation === cancellation) {
+        request.menuFacts = { macro_actions: info.macro_actions, has_named_equation: info.has_named_equation };
+        if (conditional && info.complete && record(value) && typeof value.snapshot_id === "string" && value.snapshot_id)
+          request.verified = { id: value.snapshot_id, info };
+      }
       const ownersBefore = this.knownOwners(document).map(owner => owner.toString()).sort().join("\n");
       this.infos.set(rootKey, info);
       this.watchDependencies(info);

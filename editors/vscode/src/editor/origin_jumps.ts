@@ -33,7 +33,7 @@ export interface SourceRegion {
 export interface PreviewNavigation {
   effective_text: string; navigation_schema_version: 1; root_uri: string; revision: string;
   document_version: number | null; complete: boolean; navigation: PreviewRow[]; dependency_candidates: string[];
-  source_navigation_schema_version?: 1; source_navigation?: SourceRegion[];
+  source_navigation_schema_version?: 1; source_navigation?: readonly SourceRegion[];
   macro_ranges?: Range[];
 }
 function natural(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
@@ -63,16 +63,22 @@ function sameUri(left: string, right: string): boolean {
   const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
   return sameWrittenLocation({ uri: left, range }, { uri: right, range });
 }
-function parseSourceRegions(value: unknown, lines: string[]): SourceRegion[] | undefined {
+// Only the validator can prove order for an immutable preview. Earlier engines
+// may supply overlapping regions, where any second match must disable the jump.
+const orderedRegions = new WeakSet<readonly SourceRegion[]>();
+function parseSourceRegions(value: unknown, lines: string[]): readonly SourceRegion[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const ids = new Set<string>();
   const regions: SourceRegion[] = [];
+  let ordered = true;
   for (const row of value) {
     if (!record(row) || typeof row.id !== "string" || !row.id || ids.has(row.id) || !boundedRange(row.effective_range, lines) ||
         !source(row.written_location) || !["copy", "substitution", "identifier"].includes(String(row.kind))) return undefined;
+    if (ordered && regions.length && before(row.effective_range.start, regions[regions.length - 1].effective_range.end)) ordered = false;
     ids.add(row.id);
     regions.push(row as unknown as SourceRegion);
   }
+  if (ordered) orderedRegions.add(regions);
   return regions;
 }
 function parseMacroRanges(value: unknown, lines: string[]): Range[] | undefined {
@@ -124,12 +130,26 @@ export function previewRowAt(rows: PreviewRow[], selection: Range): PreviewRow |
   return matches.length === 1 ? matches[0] : undefined;
 }
 /** Half-open region hit test; a nonempty selection must fit inside one region. */
-export function previewRegionAt(regions: SourceRegion[], selection: Range): SourceRegion | undefined {
+export function previewRegionAt(regions: readonly SourceRegion[], selection: Range): SourceRegion | undefined {
   const empty = !before(selection.start, selection.end);
-  const matches = regions.filter(region => empty
-    ? !before(selection.start, region.effective_range.start) && before(selection.start, region.effective_range.end)
-    : !before(selection.start, region.effective_range.start) && !before(region.effective_range.end, selection.end));
-  return matches.length === 1 ? matches[0] : undefined;
+  const contains = (range: Range): boolean => !before(selection.start, range.start) &&
+    (empty ? before(selection.start, range.end) : !before(range.end, selection.end));
+  if (orderedRegions.has(regions)) {
+    let low = 0, high = regions.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (before(selection.start, regions[mid].effective_range.end)) high = mid;
+      else low = mid + 1;
+    }
+    const hit = regions[low];
+    return hit && contains(hit.effective_range) ? hit : undefined;
+  }
+  let match: SourceRegion | undefined;
+  for (const region of regions) if (contains(region.effective_range)) {
+    if (match) return undefined;
+    match = region;
+  }
+  return match;
 }
 function supportsNavigation(service: OriginJumpClient): boolean {
   const experimental: unknown = service.client?.initializeResult?.capabilities.experimental;
@@ -175,36 +195,20 @@ interface SourcePick extends vscode.QuickPickItem { target: PreviewLocation }
 export function writtenSourcePicks(row: PreviewRow): SourcePick[] {
   return row.written_locations.map(target => ({ label: sourceLabel(target), description: rowLabel(row), target }));
 }
-function utf16Offset(lines: string[], position: Position): number {
-  let offset = 0;
-  for (let line = 0; line < position.line; line++) offset += (lines[line]?.length ?? 0) + 1;
-  return offset + position.character;
-}
-function advance(origin: Position, text: string, units: number): Position {
-  let line = origin.line, character = origin.character;
-  for (let index = 0; index < units && index < text.length; index++) {
-    if (text[index] === "\n") { line += 1; character = 0; }
-    else character += 1;
-  }
-  return { line, character };
-}
-function sliceText(text: string, range: Range): string {
-  const lines = text.split("\n");
-  return text.slice(utf16Offset(lines, range.start), utf16Offset(lines, range.end));
-}
-/** Copy projects a subrange; substitution and identifier select the whole written target. */
-export function projectRegionTarget(payload: PreviewNavigation, region: SourceRegion, selection: Range): PreviewLocation {
-  if (region.kind !== "copy") return region.written_location;
-  const lines = payload.effective_text.split("\n");
-  const text = sliceText(payload.effective_text, region.effective_range);
-  const base = utf16Offset(lines, region.effective_range.start);
-  const empty = !before(selection.start, selection.end);
-  const startUnits = Math.max(0, Math.min(utf16Offset(lines, selection.start) - base, text.length));
-  const endUnits = empty ? startUnits : Math.max(startUnits, Math.min(utf16Offset(lines, selection.end) - base, text.length));
-  return {
-    ...region.written_location,
-    range: { start: advance(region.written_location.range.start, text, startUnits), end: advance(region.written_location.range.start, text, endUnits) },
+/** Copied text has identical line breaks and UTF-16 lengths. Only the first
+ * line's column changes. Substitutions and identifiers select the whole target. */
+export function projectRegionTarget(region: SourceRegion, selection: Range): PreviewLocation {
+  const target = region.written_location;
+  if (region.kind !== "copy") return target;
+  const { start, end } = region.effective_range;
+  const project = (position: Position): Position => {
+    const point = before(position, start) ? start : before(end, position) ? end : position;
+    const lines = point.line - start.line;
+    return { line: target.range.start.line + lines,
+      character: lines === 0 ? target.range.start.character + (point.character - start.character) : point.character };
   };
+  const left = project(selection.start);
+  return { ...target, range: { start: left, end: before(selection.start, selection.end) ? project(selection.end) : left } };
 }
 interface State {
   session: EffectivePreviewSession; payload?: PreviewNavigation; instance: number; stale: boolean; closed: boolean;
@@ -246,18 +250,34 @@ export function registerOriginJumps(service: OriginJumpClient, previews: Effecti
       if (editor.document === state.session.document) editor.setDecorations(macroDecoration, decorations);
     }
   };
+  const hasSource = (payload: PreviewNavigation, selection: Range): boolean => payload.source_navigation
+    ? !!previewRegionAt(payload.source_navigation, selection)
+    : !!previewRowAt(payload.navigation, selection)?.written_locations.length;
+  let activePreview: { state: State; version: number; hasSource: boolean } | undefined;
   const updateContext = (): void => {
     const state = activeState(), editor = vscode.window.activeTextEditor;
     const actions = listSetting("editorActions", state?.session.root, ["toolbar", "contextMenu"], ["toolbar", "contextMenu"], service.log);
-    const regions = state?.payload?.source_navigation;
-    const ready = state && usable(state);
-    const region = ready && editor && regions ? previewRegionAt(regions, editor.selection) : undefined;
-    const row = ready && editor && !regions ? previewRowAt(state.payload!.navigation, editor.selection) : undefined;
-    for (const [key, value] of Object.entries({ effectivePreview: !!state, previewWrittenSource: !!(region || row?.written_locations.length),
-      previewHasOrigins: !!ready && (regions?.length ?? state.payload!.navigation.length) > 0,
+    activePreview = state && editor && usable(state)
+      ? { state, version: editor.document.version, hasSource: hasSource(state.payload!, editor.selection) } : undefined;
+    const payload = activePreview?.state.payload;
+    for (const [key, value] of Object.entries({ effectivePreview: !!state, previewWrittenSource: activePreview?.hasSource ?? false,
+      previewHasOrigins: !!payload && (payload.source_navigation?.length ?? payload.navigation.length) > 0,
       previewToolbarActions: actions.includes("toolbar"), previewContextActions: actions.includes("contextMenu") }))
       void vscode.commands.executeCommand("setContext", `dygnosis.${key}`, value);
     for (const candidate of states.values()) applyMacroTint(candidate);
+  };
+  // A cursor move cannot change macro tint. Reuse the text check only for the
+  // same preview and document version. The jump still validates current inputs.
+  const updateSelection = (): void => {
+    if (!activePreview) return;
+    const { state, version } = activePreview;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || state !== activeState() || editor.document.version !== version ||
+        state.stale || state.instance !== service.currentInstance) { updateContext(); return; }
+    const available = hasSource(state.payload!, editor.selection);
+    if (activePreview.hasSource === available) return;
+    activePreview.hasSource = available;
+    void vscode.commands.executeCommand("setContext", "dygnosis.previewWrittenSource", available);
   };
   const cancel = (state: State): void => {
     ++state.operation; state.cancellation?.cancel(); state.cancellation?.dispose(); state.cancellation = undefined;
@@ -471,7 +491,7 @@ export function registerOriginJumps(service: OriginJumpClient, previews: Effecti
     if (regions) {
       const region = previewRegionAt(regions, editor.selection);
       if (!region) { refuse("This selection has no single verified written source region. Select a smaller region and try again."); }
-      const target = projectRegionTarget(state.payload!, region, editor.selection);
+      const target = projectRegionTarget(region, editor.selection);
       await openTarget(state, editor, target, (fresh, loadedDocument) => {
         const freshRegion = fresh.source_navigation?.find(candidate => candidate.id === region.id);
         if (!freshRegion || JSON.stringify(freshRegion.effective_range) !== JSON.stringify(region.effective_range) ||
@@ -575,7 +595,7 @@ export function registerOriginJumps(service: OriginJumpClient, previews: Effecti
   const subscriptions = [previews.onDidCreate(attach), previews.onDidClose(detach),
     vscode.commands.registerCommand("dygnosis.goToWrittenSource", (resource?: unknown) => runCommand(service, () => navigate(resource), () => !disposed)),
     vscode.commands.registerCommand("dygnosis.refreshEffectiveModel", () => runCommand(service, refresh, () => !disposed)),
-    vscode.window.onDidChangeActiveTextEditor(updateContext), vscode.window.onDidChangeTextEditorSelection(updateContext),
+    vscode.window.onDidChangeActiveTextEditor(updateContext), vscode.window.onDidChangeTextEditorSelection(updateSelection),
     vscode.window.onDidChangeVisibleTextEditors(visible),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("dynare.effectiveModel.macroTint") || event.affectsConfiguration("dynare")) updateContext();

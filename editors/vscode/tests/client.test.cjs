@@ -92,7 +92,7 @@ function service(options = {}) {
       const initialized = deferred();
       const client = {
         initializeResult: { serverInfo: { name: "dygnosis", version: "one" }, capabilities: {
-          experimental: { dygnosis: { modelInfo: { schema_version: 1 }, ...(options.analysis ? {analysisConfiguration:{schema_version:1}} : {}), ...(options.outline ? { outlineActivity: { schema_version: 1, notification: "dynare/outlineActivityChanged" } } : {}), ...(options.documentContext ? { documentContext: { schema_version: 1, command: "dynare/setDocumentContext" } } : {}) } }, documentSymbolProvider: true,
+          experimental: { dygnosis: { modelInfo: { schema_version: 1, conditional: options.conditional, document_ranges: options.documentRanges }, ...(options.analysis ? {analysisConfiguration:{schema_version:1}} : {}), ...(options.outline ? { outlineActivity: { schema_version: 1, notification: "dynare/outlineActivityChanged" } } : {}), ...(options.documentContext ? { documentContext: { schema_version: 1, command: "dynare/setDocumentContext" } } : {}) } }, documentSymbolProvider: true,
           executeCommandProvider: { commands: ["dynare/modelInfo", "dynare/showEffectiveModel", ...(options.documentContext ? ["dynare/setDocumentContext"] : []),
             ...(options.documentOwners ? ["dynare/documentOwners"] : [])] },
         } },
@@ -374,22 +374,23 @@ test("accepted partial analysis updates selection before refusing its dependent 
 
 test("an obsolete startup cannot clear the replacement startup promise", async () => {
   // Guards a late resolver allowing background requests to start a third replacement.
-  reset();
-  const old = deferred(), replacement = deferred(); let resolutions = 0;
-  const client = service({ resolve: () => ++resolutions === 1 ? old.promise : replacement.promise });
-  const first = client.ensureStarted(); await flush();
-  const restarted = client.restart(); await flush();
-  let joined;
-  try {
-    old.resolve({ path: "old", override: true, version: "old" }); await first;
-    joined = client.ensureStarted(); await flush();
-    assert.equal(resolutions, 2, "the request must join the pending replacement");
-  } finally {
-    replacement.resolve({ path: "new", override: true, version: "new" });
-    await Promise.all([first, restarted, joined]); await client.shutdown();
+  for (const joins of [1, 2, 9]) {
+    reset();
+    const old = deferred(), replacement = deferred(); let resolutions = 0;
+    const client = service({ resolve: () => ++resolutions === 1 ? old.promise : replacement.promise });
+    const first = client.ensureStarted(); await flush();
+    const restarted = client.restart(); await flush();
+    let joined = [];
+    try {
+      old.resolve({ path: "old", override: true, version: "old" }); await first;
+      joined = Array.from({ length: joins }, () => client.ensureStarted()); await flush();
+      assert.equal(resolutions, 2, "the request must join the pending replacement");
+    } finally {
+      replacement.resolve({ path: "new", override: true, version: "new" });
+      await Promise.all([first, restarted, ...joined]); await client.shutdown();
+    }
   }
 });
-
 test("native Rename application has one command owner and no static or dynamic provider bypass", async () => {
   reset(); const client = service(); await client.ensureStarted();
   assert.ok(host.commands.has("dygnosis.renameSymbol"));
@@ -562,22 +563,29 @@ test("closing the last text tab resets a retained document's native and server c
   } finally { await client.shutdown(); }
 });
 test("another text or diff view retains context until the last matching tab closes", async () => {
-  reset(); const client = service({ documentContext: true }); await client.ensureStarted();
-  const root = Uri.parse("file:///workspace/root.mod"), helper = { uri: Uri.parse("file:///workspace/helper.mod"), languageId: "dynare", version: 1 };
-  host.documents.push(helper); const mutations = [];
-  host.managed[0].client.sendRequest = (_method, params) => {
-    const arg = params.arguments[0];
-    if (params.command === "dynare/setDocumentContext") { mutations.push(arg.root_uri); return Promise.resolve({ schema_version: 1 }); }
-    return Promise.resolve({ ...model(arg.root_uri, [{ kind: "include", filename: "helper.mod", resolved: true, path: helper.uri.fsPath }]), document_uri: arg.document_uri });
-  };
-  try {
-    await client.applyOwner(helper, root);
-    const textTab = { input: new TabInputText(helper.uri) }, diffTab = { input: new TabInputTextDiff(Uri.parse("file:///workspace/before.mod"), helper.uri) };
-    host.tabGroups = [{ tabs: [diffTab] }]; host.tabsChanged.fire({ closed: [textTab], opened: [], changed: [] }); await flush();
-    assert.equal(client.chosenRootForDocument(helper).toString(), root.toString()); assert.deepEqual(mutations, [root.toString()]);
-    host.tabGroups = []; host.tabsChanged.fire({ closed: [diffTab], opened: [], changed: [] }); await flush();
-    assert.equal(client.chosenRootForDocument(helper), undefined); assert.deepEqual(mutations, [root.toString(), null]);
-  } finally { await client.shutdown(); }
+  // Both sides of a diff can retain a helper. Group order must not make a
+  // partially closed view look like the last live tab for a document.
+  for (const remaining of ["text", "before", "after"]) {
+    reset(); const client = service({ documentContext: true }); await client.ensureStarted();
+    const root = Uri.parse("file:///workspace/root.mod"), helper = { uri: Uri.parse("file:///workspace/helper.mod"), languageId: "dynare", version: 1 };
+    host.documents.push(helper); const mutations = [];
+    host.managed[0].client.sendRequest = (_method, params) => {
+      const arg = params.arguments[0];
+      if (params.command === "dynare/setDocumentContext") { mutations.push(arg.root_uri); return Promise.resolve({ schema_version: 1 }); }
+      return Promise.resolve({ ...model(arg.root_uri, [{ kind: "include", filename: "helper.mod", resolved: true, path: helper.uri.fsPath }]), document_uri: arg.document_uri });
+    };
+    try {
+      await client.applyOwner(helper, root);
+      const textTab = { input: new TabInputText(helper.uri) };
+      const other = Uri.parse("file:///workspace/before.mod");
+      const survivor = { input: remaining === "text" ? new TabInputText(helper.uri) :
+        remaining === "before" ? new TabInputTextDiff(helper.uri, other) : new TabInputTextDiff(other, helper.uri) };
+      host.tabGroups = [{ tabs: [] }, { tabs: [survivor] }]; host.tabsChanged.fire({ closed: [textTab], opened: [], changed: [] }); await flush();
+      assert.equal(client.chosenRootForDocument(helper).toString(), root.toString()); assert.deepEqual(mutations, [root.toString()]);
+      host.tabGroups = []; host.tabsChanged.fire({ closed: [survivor], opened: [], changed: [] }); await flush();
+      assert.equal(client.chosenRootForDocument(helper), undefined); assert.deepEqual(mutations, [root.toString(), null]);
+    } finally { await client.shutdown(); }
+  }
 });
 test("last-tab closure clears an accepted owner and prevents its delayed acknowledgment from restoring it", async () => {
   reset(); const client = service({ documentContext: true }); await client.ensureStarted();
@@ -903,6 +911,40 @@ test("navigation capabilities advertise snapshot comparisons and effective-previ
   assert.equal(capabilities.experimental.dygnosis.modelInfo.schema_version, 1);
   assert.equal(capabilities.experimental.dygnosis.workspaceStatusChanged, true);
 });
+test("owner choices always use the latest completed pass regardless of reply order", async () => {
+  // Closed owners removed in a later workspace pass must not reappear when
+  // several older lookups finish after the current result.
+  for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    reset();
+    const child = { uri: Uri.parse("file:///workspace/part.inc"), languageId: "dynare", version: 3 };
+    host.documents.push(child);
+    const gates = order.map(deferred);
+    let count = 0;
+    const client = service({ documentOwners: true, request: (_method, params) => {
+      assert.equal(params.command, "dynare/documentOwners");
+      return gates[count++].promise;
+    } });
+    const name = i => "file:///workspace/parent" + i + ".mod";
+    try {
+      const waiting = [];
+      for (let i = 0; i < gates.length; i++) {
+        client.workspaceOwnerPassChanged(i + 1, "complete");
+        waiting.push(client.ownerChoices(child));
+        await flush();
+      }
+      assert.equal(count, 3);
+      for (const i of order) {
+        gates[i].resolve({ schema_version: 1, document_uri: String(child.uri),
+          document_version: child.version, owner_roots: [name(i)], workspace_coverage: "complete" });
+        await waiting[i];
+      }
+      assert.deepEqual((await client.ownerChoices(child)).map(String), [name(2)], String(order));
+      assert.equal(String(await client.rootForDocument(child)), name(2));
+      assert.equal(count, 3);
+    } finally { await client.shutdown(); }
+  }
+});
+
 test("a completed workspace pass replaces stale owner results without requesting closed parent models", async () => {
   reset();
   const child = { uri: Uri.parse("file:///workspace/part.inc"), languageId: "dynare", version: 1 };
@@ -1341,4 +1383,57 @@ test("a guard decision is checked after its await before source owner or editor 
     assert.equal(host.reveals.length, 1);
     assert.equal((await client.rootForDocument(loaded)).toString(), chosen.toString());
   } finally { vscode.workspace.openTextDocument = originalOpen; await client.shutdown(); }
+});
+
+test("fresh model information reuses exactly the snapshot acknowledged by the current engine", async () => {
+  // A compact reply cannot restore a different document, version, or model.
+  for (const mismatch of [null, "snapshot_id", "revision", "root_uri", "document_uri", "document_version", "complete", "schema_version"]) {
+    reset();
+    const root = Uri.parse("file:///workspace/root.mod"), calls = [];
+    const info = { ...model(), complete: true, snapshot_id: "capture-one", n_endogenous: 1, n_exogenous: 0, n_parameters: 0, n_equations: 1,
+      endogenous: ["y"], exogenous: [], parameters: [], static: ["y"], predetermined: [], forward_looking: [], mixed: [], heterogeneity_dimensions: [] };
+    host.documents.push({ uri: root, version: 1, languageId: "dynare" });
+    const client = service({ conditional: true, request: (_method, params) => {
+      calls.push(params.arguments[0]);
+      if (calls.length === 1) return info;
+      if (calls.length > 2) return { ...info, snapshot_id: "capture-two", revision: "two", document_version: 2 };
+      const ack = { schema_version: 1, root_uri: root.toString(), document_uri: root.toString(), document_version: 1, revision: "one",
+        complete: true, unchanged: true, snapshot_id: "capture-one" };
+      if (mismatch) ack[mismatch] = typeof ack[mismatch] === "number" ? 2 : mismatch === "complete" ? false : "wrong";
+      return ack;
+    } });
+    try {
+      const first = await client.modelInfo(root);
+      assert.equal(calls[0].if_snapshot, null);
+      const refreshed = client.modelInfo(root, root, true);
+      if (mismatch) await assert.rejects(refreshed, /model information/i, mismatch);
+      else assert.deepEqual(await refreshed, first);
+      assert.equal(calls[1].if_snapshot, info.snapshot_id);
+      host.documents[0].version = 2;
+      const next = await client.modelInfo(root, root, true);
+      assert.equal(calls[2].if_snapshot, null);
+      assert.equal(next.revision, "two");
+    } finally { await client.shutdown(); }
+  }
+});
+
+test("older engines and incomplete model information always use full replies", async () => {
+  // Guards asking an old engine to revalidate or trusting a partial reply's ID.
+  for (const conditional of [true, false]) for (const documentRanges of [true, false]) {
+    reset();
+    const root = Uri.parse("file:///workspace/root.mod"), calls = [];
+    host.documents.push({ uri: root, version: 1, languageId: "dynare" });
+    const client = service({ conditional, documentRanges, request: (_method, params) => {
+      calls.push(params.arguments[0]);
+      return { ...model(), snapshot_id: "partial" };
+    } });
+    try {
+      await client.modelInfo(root);
+      assert.equal((await client.modelInfo(root, root, true)).complete, false);
+      for (const call of calls) {
+        assert.equal(call.if_snapshot, conditional ? null : undefined);
+        assert.equal(call.document_ranges, documentRanges ? true : undefined);
+      }
+    } finally { await client.shutdown(); }
+  }
 });

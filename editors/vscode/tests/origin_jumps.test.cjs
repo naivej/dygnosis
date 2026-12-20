@@ -248,6 +248,42 @@ test("preview hover uses its captured snapshot and drops stale replies", async (
   assert.deepEqual(calls.at(-1), { method: "dynare/effectivePreviewClosed", params: { root_uri: main, snapshot_id: "snapshot-1" } });
 });
 
+// A canceled query cannot hide its live sibling. A stale preview must hide both replies.
+test("in-flight hover follows each request and the displayed snapshot in either reply order", async () => {
+  for (const reason of ["current", "edit", "outdated", "closed", "restart", "client", "replace"]) {
+    for (const order of [[0, 1], [1, 0]]) {
+      const env = setup(), tokens = [new CancellationTokenSource(), new CancellationTokenSource()];
+      const client = env.service.client, replies = [deferred(), deferred()];
+      client.initializeResult.capabilities.experimental.dygnosis.effectivePreview.hover = true;
+      env.service.value.hover_snapshot_id = "original";
+      client.sendNotification = async () => {};
+      client.protocol2CodeConverter = { asHover: value => value };
+      client.sendRequest = (_method, params) => replies[params.position.character].promise;
+      try {
+        const session = await env.show();
+        const pending = tokens.map(({ token }, character) =>
+          env.host.hover.provider.provideHover(session.document, { line: 1, character }, token));
+        tokens[0].cancel();
+        if (reason === "edit") ++session.document.version;
+        if (reason === "outdated") env.previews.markOutdated(session, "Changed.");
+        if (reason === "closed") session.document.isClosed = true;
+        if (reason === "restart") ++env.service.currentInstance;
+        if (reason === "client") env.service.client = { ...client };
+        if (reason === "replace") assert.ok(await env.previews.replace(session, payload({ hover_snapshot_id: "next" })));
+        for (const i of order) {
+          const result = { contents: ["name " + i] };
+          replies[i].resolve(result);
+          assert.deepEqual(await pending[i], reason === "current" && i === 1 ? result : undefined,
+            JSON.stringify({ reason, order, i }));
+        }
+      } finally {
+        for (const token of tokens) token.dispose();
+        env.registration.dispose(); env.previews.dispose();
+      }
+    }
+  }
+});
+
 // Guards command URI decoding, trusting server Markdown, and stale targets.
 test("preview Definition links trust only their command and refuse changed targets", async () => {
   const env = setup();
@@ -869,9 +905,8 @@ test("source region hit testing rejects crossing selections and projects copy su
   assert.equal(previewRegionAt(regions, new Range(0, 2, 0, 4)).id, "r0");
   assert.equal(previewRegionAt(regions, new Range(0, 2, 0, 6)), undefined);
   assert.equal(previewRegionAt(regions, new Range(1, 0, 1, 6)).id, "r2");
-  const payloadValue = payload({ effective_text: "beta_1;\nbeta_2;\n", source_navigation_schema_version: 1, source_navigation: regions });
-  assert.deepEqual(projectRegionTarget(payloadValue, regions[0], new Range(0, 1, 0, 3)).range, { start: { line: 2, character: 1 }, end: { line: 2, character: 3 } });
-  assert.deepEqual(projectRegionTarget(payloadValue, regions[2], new Range(1, 1)).range, regions[2].written_location.range);
+  assert.deepEqual(projectRegionTarget(regions[0], new Range(0, 1, 0, 3)).range, { start: { line: 2, character: 1 }, end: { line: 2, character: 3 } });
+  assert.deepEqual(projectRegionTarget(regions[2], new Range(1, 1)).range, regions[2].written_location.range);
 });
 
 test("source edits during post-loader revalidation are rejected by the loaded document guard", async () => {
@@ -1357,5 +1392,71 @@ test("macro tint toggles preserve source jumps and restore decoration without Re
   }
   env.host.configured.fire({ affectsConfiguration: key => ["dynare", "dynare.effectiveModel.macroTint", "dynare.searchPaths"].includes(key) });
   assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), false, "simultaneous input changes still invalidate");
+  env.registration.dispose(); env.previews.dispose();
+});
+
+test("every UTF-16 subrange of copied preview text lands on the same written characters", () => {
+  // Guards projection across CR-only lines, different first columns, and surrogate pairs.
+  const point = text => {
+    const lines = text.split(/\r\n|\r|\n/);
+    return { line: lines.length - 1, character: lines.at(-1).length };
+  };
+  for (const newline of ["\n", "\r", "\r\n"]) {
+    const body = ["x", "🌙", newline, "e", "\u0301", newline, newline, "Z"];
+    for (const prefix of ["", "🌙 ", "var x;" + newline + "  "]) {
+      const original = "model;" + newline + "  y = ";
+      const marks = Array.from({ length: body.length + 1 }, (_, i) => body.slice(0, i).join(""));
+      const span = text => ({ start: point(text), end: point(text + body.join("")) });
+      const region = { id: "copy", kind: "copy", effective_range: span(prefix), written_location: target(main, span(original)) };
+      const model = parsePreviewNavigation(payload({ effective_text: prefix + body.join("") + ";", navigation: [],
+        source_navigation_schema_version: 1, source_navigation: [region] }), uri(main));
+      for (const left of marks) for (const right of marks) {
+        if (right.length < left.length || left === marks.at(-1)) continue;
+        const selection = { start: point(prefix + left), end: point(prefix + right) };
+        const match = previewRegionAt(model.source_navigation, selection);
+        assert.deepEqual(projectRegionTarget(match, selection), target(main, {
+          start: point(original + left), end: point(original + right),
+        }), JSON.stringify({ prefix, left, right }));
+      }
+    }
+  }
+});
+
+test("source hits agree with unique containment across gaps, overlaps and unordered engines", () => {
+  // Guards silently navigating to the wrong origin when display ranges are ambiguous.
+  const ranges = [[0, 2], [2, 4], [5, 7], [7, 9]];
+  for (const layout of [ranges, [...ranges].reverse(), [...ranges, [1, 7]], [[0, 2], [0, 2], [3, 9]], []]) {
+    const regions = layout.map(([a, b], index) => ({ id: String(index), effective_range: new Range(0, a, 0, b),
+      written_location: target(main, new Range(1, a, 1, b)), kind: "copy" }));
+    const model = parsePreviewNavigation(payload({ effective_text: "0123456789", navigation: [],
+      source_navigation_schema_version: 1, source_navigation: regions }), uri(main));
+    for (let start = 0; start <= 10; ++start) for (let end = start; end <= 10; ++end) {
+      const possible = layout.flatMap(([a, b], index) => a <= start && start < b && end <= b ? [String(index)] : []);
+      assert.equal(previewRegionAt(model.source_navigation, new Range(0, start, 0, end))?.id,
+        possible.length === 1 ? possible[0] : undefined, JSON.stringify({ layout, start, end }));
+    }
+  }
+});
+
+test("moving the cursor updates source availability without repainting an unchanged expansion", async () => {
+  // Guards sending the whole document's macro decoration list to VS Code on every selection.
+  const env = setup();
+  env.service.client.initializeResult.capabilities.experimental.dygnosis.effectivePreview.macro_ranges = true;
+  env.service.value.macro_ranges = [new Range(1, 0, 1, 5)];
+  const session = await env.show(); env.activate(session);
+  const paints = [];
+  env.host.editor.setDecorations = (_type, ranges) => paints.push(ranges);
+  env.host.active.fire();
+  assert.deepEqual(paints.at(-1), [{ range: new Range(1, 0, 1, 5) }]);
+  paints.length = 0;
+  for (const line of [0, 1, 2, 1]) {
+    env.host.editor.selection = new Range(line, 0);
+    env.host.selection.fire({ textEditor: env.host.editor });
+    assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), line === 1);
+  }
+  assert.deepEqual(paints, []);
+  env.edit();
+  assert.deepEqual(paints.at(-1), []);
+  assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), false);
   env.registration.dispose(); env.previews.dispose();
 });

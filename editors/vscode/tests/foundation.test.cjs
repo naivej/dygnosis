@@ -198,3 +198,28 @@ test("editor context commands form one ordered prefixed block with file and prev
     assert.ok(!contributes.menus[menu].some(row => row.command === "dygnosis.openHelp"), menu);
   }
 });
+
+test("document ranges preserve UTF-16 positions and reject conflicting or invalid evidence", () => {
+  // A declaration or equation must not silently gain a different jump target.
+  const uri = "file:///root.mod";
+  const row = { id:"e1", statement_id:"s1", block_id:"s1", number:1, scope:"aggregate", dimension:null, name:"tag", text:"y=a;" };
+  const read = (document_range, extra = {}) => parseModelInfo({
+    ...info(), equations: [{ ...row, document_range, origin_frames: [], ...extra }]
+  }, uri, uri, true).equations[0];
+  for (const line of [0, 1, 5000]) for (const character of [0, 5]) for (const delta of [0, 2]) {
+    const start = { line, character }, end = { line: line + delta, character: character + 6 };
+    const exact = { uri, range: { start, end } }, anchor = { uri, range: { start, end: { line, character: character+1 } } };
+    const result = read([line,character,end.line,end.character,line,character+1]);
+    assert.deepEqual(result, { ...row, anchor, location:exact, segments:[exact], ambiguous:false, origin_frames:[] });
+  }
+  for (const fields of [null, [0,0,0,1], [1,0,0,0,1,1], [1,1,1,3,1,0], [1,1,1,3,1,4],
+    [1,1,1,3,1,-1], [0,0,0,2,0,1.2], [0,"0",0,2,0,1], [0,0,0,2,0,1,2]]) {
+    assert.throws(() => read(fields));
+  }
+  const frames = [{kind:"for", variable:"i", value:"2", segments:[{uri, range:{
+    start:{line:0,character:0}, end:{line:0,character:4} }}]}];
+  assert.deepEqual(read([0,0,0,3,0,1],{origin_frames:frames}).origin_frames,frames);
+  for (const extra of [{segments:[]}, {location:null}, {anchor:null}, {origin_frames:undefined}, {origin_frames:[{}]}, {ambiguous:true}]) {
+    assert.throws(() => read([0,0,0,3,0,1],extra));
+  }
+});

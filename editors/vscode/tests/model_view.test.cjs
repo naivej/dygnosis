@@ -144,6 +144,31 @@ test("one unnamed equation still opens the searchable list before its verified j
   assert.deepEqual(env.service.validations[0], { root: env.doc.uri.toString(), revision: "current", instance: 1, document: env.doc.uri.toString() });
   env.registration.dispose();
 });
+test("equation labels and jump targets agree at every position after ranking", async () => {
+  // The displayed number is one-based and belongs to the equation,
+  // independent of the selection index in the ranked picker.
+  for (const count of [1, 2, 9]) {
+    const rows = Array.from({ length: count }, (_, i) => {
+      const target = location(i % 2 ? "file:///workspace/helper.inc" : undefined, 3 + i);
+      return equation("eq:" + i, { number: i + 1, name: i % 3 ? "Law " + i : "",
+        location: target, anchor: target, segments: [target] });
+    });
+    for (const chosen of rows) {
+      const env = setup();
+      env.service.info = () => facts(env.doc, { equations: [...rows].reverse() });
+      env.host.answers.push(items => {
+        const expected = chosen.number + " · " + (chosen.name || "Unnamed equation");
+        const matched = items.filter(item => item.label === expected);
+        assert.equal(matched.length, 1, expected);
+        return matched[0];
+      });
+      await env.run("jumpToEquation");
+      assert.deepEqual(env.service.jumps, [{ target: chosen.location, root: env.doc.uri.toString() }]);
+      env.registration.dispose();
+    }
+  }
+});
+
 test("same equation numbers across scopes remain distinct rows in the only picker", async () => {
   const env = setup(); env.service.info = () => facts(env.doc, { equations: [equation(), equation("dimension:1", { name: "", scope: "dimension", dimension: "households", location: location("file:///workspace/hank.inc", 20) })] });
   env.host.answers.push(items => items[1]); await env.run("jumpToEquation");
