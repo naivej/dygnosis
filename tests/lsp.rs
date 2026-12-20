@@ -870,6 +870,52 @@ fn rename_changes(edit: WorkspaceEdit) -> std::collections::HashMap<Url, Vec<Tex
         .collect()
 }
 
+// W012 owns the native line, including comments. An end inside the CRLF
+// made editor and agent ranges extend past the last addressable column.
+#[tokio::test]
+async fn helper_warning_ends_before_the_line_break_in_both_column_units() {
+    let uri = file_url(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("helper.mod"));
+    for newline in ["\n", "\r\n", "\r"] {
+        for tail in ["", "// cases", " % λ🚲"] {
+            let line = format!("helper=1;{tail}");
+            let text = ["var y;", &line, "model; y=1; end;"].join(newline);
+            let mcp = dygnosis::dynare_diagnose(&text, None, None);
+            let warning = mcp.iter().find(|row| row.code == "W012").unwrap();
+            assert_eq!(
+                (
+                    warning.line,
+                    warning.column,
+                    warning.end_line,
+                    warning.end_column
+                ),
+                (2, 1, 2, line.chars().count() as u32 + 1),
+                "{text:?}"
+            );
+            let (service, _socket) = new_service();
+            service
+                .inner()
+                .did_open(open_params(uri.clone(), text.clone(), 1))
+                .await;
+            let items = pull_items(
+                service
+                    .inner()
+                    .diagnostic(pull_params(uri.clone()))
+                    .await
+                    .unwrap(),
+            );
+            let editor = items.iter().find(|row| diag_code(row) == "W012").unwrap();
+            assert_eq!(
+                editor.range,
+                Range::new(
+                    Position::new(1, 0),
+                    Position::new(1, line.encode_utf16().count() as u32)
+                ),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn utf16_emoji_diagnostic_and_rename() {
     let text = "var \u{1F600}\u{1F600}y;\n";
@@ -2006,30 +2052,40 @@ async fn shock_overwrite_hover_uses_its_block_description() {
 #[tokio::test]
 async fn heterogeneous_shocks_overwrite_hover_names_that_dimension() {
     const HET: &str = "Clears earlier variance, standard-error, covariance, and correlation settings for this heterogeneity dimension.";
-    for text in [
-        "heterogeneity_dimension d;\nvarexo(heterogeneity=d) e;\nshocks(heterogeneity=d, overwrite);\nvar e; stderr 0.01;\nend;\n",
-        "heterogeneity_dimension d;\nvarexo(heterogeneity=d) e;\nshocks(overwrite, heterogeneity=d);\nvar e; stderr 0.01;\nend;\n",
-    ] {
-        let uri = Url::parse("file:///tmp/het_shocks_overwrite.mod").unwrap();
-        let (service, _socket) = new_service();
-        service
-            .inner()
-            .did_open(open_params(uri.clone(), text.to_string(), 1))
-            .await;
-        let option_byte = text.find("overwrite").unwrap();
-        let md = hover_markdown(
-            service
-                .inner()
-                .hover(HoverParams {
-                    text_document_position_params: tdp(uri, text, option_byte),
-                    work_done_progress_params: WorkDoneProgressParams::default(),
-                })
-                .await
-                .expect("hover rpc")
-                .expect("hover"),
-        );
-        assert!(md.contains(HET), "hover: {md}");
-        assert!(!md.contains("other skew rows remain"), "hover: {md}");
+    // The option on either side of overwrite determines whether earlier
+    // rows from the aggregate model or one dimension are affected.
+    for gap in [" ", "\r\n\t", " /* 😀 */ "] {
+        for name in ["d", "households"] {
+            let dim = format!("heterogeneity={name}");
+            for args in [
+                format!("{dim},{gap}overwrite"),
+                format!("overwrite,{gap}{dim}"),
+            ] {
+                let text = &format!(
+                    "heterogeneity_dimension {name};\nvarexo({dim}) e;\nshocks({args});\nvar e; stderr 0.01;\nend;\n"
+                );
+                let uri = Url::parse("file:///tmp/het_shocks_overwrite.mod").unwrap();
+                let (service, _socket) = new_service();
+                service
+                    .inner()
+                    .did_open(open_params(uri.clone(), text.to_string(), 1))
+                    .await;
+                let option_byte = text.find("overwrite").unwrap();
+                let md = hover_markdown(
+                    service
+                        .inner()
+                        .hover(HoverParams {
+                            text_document_position_params: tdp(uri, text, option_byte),
+                            work_done_progress_params: WorkDoneProgressParams::default(),
+                        })
+                        .await
+                        .expect("hover rpc")
+                        .expect("hover"),
+                );
+                assert!(md.contains(HET), "hover: {md}");
+                assert!(!md.contains("other skew rows remain"), "hover: {md}");
+            }
+        }
     }
 }
 
@@ -2161,6 +2217,80 @@ async fn prepare_rename_rejects_comment() {
         !prep.message.trim().is_empty(),
         "comment cursor must not be renameable: {prep:?}"
     );
+}
+
+// A line comment or directive ending at a bare CR must not swallow
+// Rename or parameter hover targets, even before Outline has run.
+#[tokio::test]
+async fn rename_after_comment_or_directive_preserves_original_offsets() {
+    for nl in ["\r", "\r\n", "\n"] {
+        for header in ["% rho", "// rho", "@#define FLAG = 1"] {
+            for outline in [false, true] {
+                let text = format!(
+                    "{header}{nl}/* 🚲 */ var y; parameters rho; rho=0.5; model; y=rho; end;"
+                );
+                let uri = Url::parse("file:///written/rename-lines.mod").unwrap();
+                let (service, _socket) = new_service();
+                let server = service.inner();
+                server
+                    .did_open(open_params(uri.clone(), text.clone(), 1))
+                    .await;
+                if outline {
+                    server
+                        .document_symbol(DocumentSymbolParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                let (_, body) = text.split_once(nl).unwrap();
+                // Build UTF-16 positions independently of the server's line index.
+                let position =
+                    |at: usize| Position::new(1, body[..at].encode_utf16().count() as u32);
+                let cursor = TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: position(body.rfind("rho").unwrap()),
+                };
+                let edit = server
+                    .rename(RenameParams {
+                        text_document_position: cursor,
+                        new_name: "beta_disc".into(),
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await
+                    .unwrap_or_else(|err| panic!("{header} {nl:?} {outline}: {err:?}"))
+                    .unwrap();
+                let changes = rename_changes(edit);
+                let mut edits = changes[&uri].clone();
+                edits.sort_by_key(|edit| edit.range.start);
+                let expected: Vec<_> = body
+                    .match_indices("rho")
+                    .map(|(at, name)| TextEdit {
+                        range: Range::new(position(at), position(at + name.len())),
+                        new_text: "beta_disc".into(),
+                    })
+                    .collect();
+                assert_eq!(edits, expected, "{header} {nl:?} {outline}");
+                let range = expected[0].range;
+                let hover = server
+                    .hover(HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                            position: range.start,
+                        },
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing hover after {header} {nl:?} {outline}"));
+                assert_eq!(hover.range, Some(range));
+                let md = hover_markdown(hover);
+                assert!(md.contains("Parameter") && md.contains("0.5"), "{md}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -3296,6 +3426,14 @@ async fn call_hierarchy_prepare_on_endogenous() {
 // Guards raw root parsing losing included declarations and repeated expanded equations.
 #[tokio::test]
 async fn call_hierarchy_maps_included_bindings_and_loop_equations() {
+    for copies in [1, 2, 5] {
+        for (prefix, newline) in [("", "\n"), ("/* λ🚀 */ ", "\r\n")] {
+            check_included_hierarchy(copies, prefix, newline).await;
+        }
+    }
+}
+
+async fn check_included_hierarchy(copies: usize, prefix: &str, newline: &str) {
     let dir = std::env::temp_dir().join(format!(
         "dygnosis-hierarchy-{}-{}",
         std::process::id(),
@@ -3315,9 +3453,10 @@ async fn call_hierarchy_maps_included_bindings_and_loop_equations() {
     let root_path = dir.join("root.mod");
     let decl_path = dir.join("decl.inc");
     let eq_path = dir.join("equations.inc");
-    let root = "@#include \"decl.inc\"\nvar y;\nmodel;\n@#for k in 1:2\n@#include \"equations.inc\"\n@#endfor\nend;\n";
-    let decl = "parameters beta;\n";
-    let eq = "y = beta*y(-1);\n";
+    let root = format!("@#include \"decl.inc\"\nvar y;\nmodel;\n@#for k in 1:{copies}\n@#include \"equations.inc\"\n@#endfor\nend;\n").replace('\n',newline);
+    let decl = format!("{prefix}parameters beta;{newline}");
+    let eq = format!("{prefix}y = beta*y(-1);{newline}");
+    let (root, decl, eq) = (root.as_str(), decl.as_str(), eq.as_str());
     fs::write(&root_path, root).unwrap();
     fs::write(&decl_path, decl).unwrap();
     fs::write(&eq_path, eq).unwrap();
@@ -3365,7 +3504,7 @@ async fn call_hierarchy_maps_included_bindings_and_loop_equations() {
         .expect("incoming equations");
     assert_eq!(
         incoming.len(),
-        2,
+        copies,
         "each macro execution remains an equation occurrence: {incoming:?}"
     );
     for call in &incoming {
@@ -3400,12 +3539,35 @@ async fn call_hierarchy_maps_included_bindings_and_loop_equations() {
                 .any(|range| slice_range(eq, *range) == "beta")
         );
     }
-    assert_ne!(
-        incoming[0].from.data, incoming[1].from.data,
-        "macro copies retain separate identities"
-    );
+    for (i, call) in incoming.iter().enumerate() {
+        assert!(
+            incoming[..i]
+                .iter()
+                .all(|old| old.from.data != call.from.data),
+            "macro copies must retain separate identities"
+        );
+    }
+    // An equal-length edit in a child invalidates every item from the old
+    // capture, even when none of the item's written ranges have moved.
+    service
+        .inner()
+        .did_change(change_params(eq_uri, eq.replace('*', "+"), 2))
+        .await;
+    for call in incoming {
+        let result = service
+            .inner()
+            .outgoing_calls(CallHierarchyOutgoingCallsParams {
+                item: call.from,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "stale equation after include edit: {result:?}"
+        );
+    }
 }
-
 // Guards split equations reporting occurrences outside the displayed source segment.
 #[tokio::test]
 async fn call_hierarchy_outgoing_ranges_stay_in_the_selected_equation_segment() {
@@ -3693,6 +3855,45 @@ async fn compare_snapshots_decline_incomplete_macro_in_root_and_include() {
         assert_eq!(result["state"], "failure", "{result}");
         assert_eq!(result["code"], "INCOMPLETE_INPUT", "{result}");
         assert!(result.get("diff").is_none(), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn archive_command_round_trips_read_the_open_overlay() {
+    // Archive paths with '..' used to miss the open document on a JSON URI
+    // round trip. A disk fallback would return the archived model instead.
+    for name in ["trend_rbc_gov_inv", "sims_wu_2019", "govt_rbc_irf_matching"] {
+        let uri = archive_url(name);
+        let source = copilot_file(name, &format!("{name}.mod"));
+        let directory = source.parent().unwrap();
+        let spelled = directory
+            .join("..")
+            .join(name)
+            .join(source.file_name().unwrap());
+        let (service, _socket) = new_service();
+        for (i, path) in [source, spelled].into_iter().enumerate() {
+            let marker = format!("overlay{i}");
+            let text = format!("var {marker};\nmodel;\n{marker}=1;\nend;\n");
+            if i == 0 {
+                service
+                    .inner()
+                    .did_open(open_params(uri.clone(), text, 1))
+                    .await;
+            } else {
+                service
+                    .inner()
+                    .did_change(change_params(uri.clone(), text, 2))
+                    .await;
+            }
+            let round_trip = Url::parse(file_url(&path).as_str()).unwrap();
+            let payload = show_effective_payload(&service, &round_trip).await;
+            assert!(
+                payload["effective_text"]
+                    .as_str()
+                    .is_some_and(|value| value.contains(&marker)),
+                "{name} {round_trip}: {payload}"
+            );
+        }
     }
 }
 
@@ -4342,6 +4543,37 @@ async fn signature_help_emoji_on_the_line_does_not_shift_the_option() {
 }
 
 #[tokio::test]
+async fn macro_messages_in_both_transports_point_to_the_written_directive() {
+    // The echo line could be reported against a preceding comment after CR.
+    // Loop copies must all name one directive, independent of the iteration.
+    for ending in ["\n", "\r\n", "\r"] {
+        for count in [1, 4] {
+            let source = format!(
+                "// 🧮\r\n@#for i in 1:{count}{ending}@#echo i{ending}@#endfor{ending}var y; model; y=1; end;{ending}"
+            );
+            let uri = Url::parse("untitled:echo-lines.mod").unwrap();
+            let (service, _socket) = new_service();
+            service
+                .inner()
+                .did_open(open_params(uri.clone(), source.clone(), 1))
+                .await;
+            let editor = show_effective_payload(&service, &uri).await;
+            let agent = dygnosis::mcp::dynare_expand(&source, None, None);
+            let editor = editor["macro_messages"].as_array().unwrap();
+            let agent = agent["macro_messages"].as_array().unwrap();
+            assert_eq!(editor.len(), count, "{source:?}");
+            assert_eq!(agent.len(), count, "{source:?}");
+            for (i, (left, right)) in editor.iter().zip(agent).enumerate() {
+                assert_eq!(left["message"], right["message"]);
+                assert_eq!(left["message"], (i + 1).to_string());
+                assert_eq!(left["range"]["start"]["line"], 2, "{ending:?}");
+                assert_eq!(right["location"]["line"], 3, "{ending:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn show_effective_model_stops_after_a_missing_include() {
     let text = "\
 @#echo \"before\"
@@ -4371,4 +4603,70 @@ var y; model; y=0; end;
     let effective = payload["effective_text"].as_str().unwrap();
     assert!(!effective.contains("y = 0"), "{effective}");
     assert!(!effective.contains("after missing"), "{effective}");
+}
+
+#[tokio::test]
+async fn each_advertised_command_reaches_its_handler_even_without_a_model() {
+    // Keep the inventory with initialize_capabilities_wave_c. Missing inputs
+    // can prevent the action but must not turn its command into an unknown one.
+    for arguments in [Vec::new(), vec![serde_json::json!({})]] {
+        let (service, _socket) = new_service();
+        let initialized = service
+            .inner()
+            .initialize(init_params(ClientCapabilities::default()))
+            .await
+            .unwrap();
+        let commands = initialized
+            .capabilities
+            .execute_command_provider
+            .unwrap()
+            .commands;
+        let unknown = "dynare/notACommand";
+        for command in commands.iter().map(String::as_str).chain([unknown]) {
+            let result = service
+                .inner()
+                .execute_command(ExecuteCommandParams {
+                    command: command.to_owned(),
+                    arguments: arguments.clone(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{command} {arguments:?}: {error}"))
+                .unwrap();
+            assert_eq!(
+                result["code"] == "UNKNOWN_COMMAND",
+                command == unknown,
+                "{command} {arguments:?}: {result}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn nested_separators_cannot_advance_signature_help_but_the_outer_separator_does() {
+    // Extra commas and non-BMP characters in an option value must not
+    // select a later option, even in an unfinished statement.
+    for newline in [" ", "\n", "\r\n"] {
+        for count in [1, 3] {
+            for value in [
+                format!("({}fig)", "pdf,".repeat(count)),
+                format!("[{}2]", "1,".repeat(count)),
+                format!("{{{}2}}", "1,".repeat(count)),
+                format!("\"{}x\"", "😀,".repeat(count)),
+                format!("pdf /* {} */", "😀,)]".repeat(count)),
+            ] {
+                let start = format!("stoch_simul(order=1,{newline}graph_format=");
+                let before = format!("{start}{value}");
+                let after = format!("{before},{newline}irf=1");
+                for (text, expected) in [(&before, "graph_format"), (&after, "irf")] {
+                    let help = signature_at_byte(text, text.len()).await.expect(text);
+                    assert_eq!(
+                        active_signature_option(&help).as_deref(),
+                        Some(expected),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
 }

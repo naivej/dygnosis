@@ -421,28 +421,76 @@ async fn rename_rejects_duplicate_declarations_and_shared_macro_bindings() {
 }
 
 #[tokio::test]
-async fn later_explicit_metadata_keeps_one_binding() {
-    let (service, _socket) = new_service();
-    let server = service.inner();
-    let uri = Url::parse("file:///tmp/local-later-metadata.mod").unwrap();
-    let text = "var y; model; #z=1; y=z; end; model_local_variable z $Z$;";
-    open(server, &uri, text).await;
-    for marker in ["#z", "y=z"] {
-        let pos = at(&uri, text, marker);
-        assert_eq!(refs(server, pos.clone(), true).await.len(), 3);
-        let edit = server
-            .rename(RenameParams {
-                text_document_position: pos,
-                new_name: "helper".into(),
-                work_done_progress_params: Default::default(),
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        let Some(DocumentChanges::Edits(edits)) = edit.document_changes else {
-            panic!("versioned edits required")
-        };
-        assert_eq!(edits.iter().map(|edit| edit.edits.len()).sum::<usize>(), 3);
+async fn an_explicit_local_keeps_one_binding_regardless_of_metadata_position() {
+    // Metadata may follow the model. The declaration, definition and all
+    // reads still have to agree on one rename, excluding the TeX spelling.
+    let uri = Url::parse("file:///tmp/local-metadata.mod").unwrap();
+    for reads in [1, 2, 7] {
+        for late in [true, false] {
+            let (service, _socket) = new_service();
+            let server = service.inner();
+            let declaration = "model_local_variable z $z$;";
+            let uses = vec!["z"; reads].join("+");
+            let model = format!("model; #z=1; y={uses}; end;");
+            let text = if late {
+                format!("var y; {model} {declaration}")
+            } else {
+                format!("var y; {declaration} {model}")
+            };
+            open(server, &uri, &text).await;
+            let expected = text
+                .replace(" z $", " helper $")
+                .replace("#z=", "#helper=")
+                .replace(
+                    &format!("y={uses}"),
+                    &format!("y={}", uses.replace('z', "helper")),
+                );
+            for marker in ["#z", "y=z", "variable z"] {
+                let pos = at(&uri, &text, marker);
+                let locations = refs(server, pos.clone(), true).await;
+                assert_eq!(locations.len(), reads + 2, "{text} {marker}");
+                let edit = server
+                    .rename(RenameParams {
+                        text_document_position: pos,
+                        new_name: "helper".into(),
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let Some(DocumentChanges::Edits(mut edits)) = edit.document_changes else {
+                    panic!("versioned edits required")
+                };
+                assert_eq!(edits.len(), 1);
+                let doc = edits.pop().unwrap();
+                assert_eq!(doc.text_document.uri, uri);
+                assert_eq!(doc.text_document.version, Some(7));
+                let mut applied = text.clone();
+                let mut replacements: Vec<_> = doc
+                    .edits
+                    .into_iter()
+                    .map(|edit| match edit {
+                        OneOf::Left(edit) => edit,
+                        OneOf::Right(edit) => edit.text_edit,
+                    })
+                    .collect();
+                replacements.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+                assert_eq!(replacements.len(), locations.len());
+                for replacement in replacements {
+                    let range = replacement.range;
+                    assert!(
+                        locations
+                            .iter()
+                            .any(|hit| hit.uri == uri && hit.range == range)
+                    );
+                    applied.replace_range(
+                        range.start.character as usize..range.end.character as usize,
+                        &replacement.new_text,
+                    );
+                }
+                assert_eq!(applied, expected, "{marker}");
+            }
+        }
     }
 }
 

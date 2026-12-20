@@ -488,13 +488,52 @@ async fn nested_child_overlay_keeps_utf16_error_position() {
         .inner()
         .did_open(open(root_uri.clone(), root_text))
         .await;
-    let child_items = items(service.inner().diagnostic(pull(child_uri)).await.unwrap());
-    let error = child_items
-        .iter()
-        .find(|item| item.code == Some(NumberOrString::String("E020".into())))
-        .expect("overlay E020");
-    assert_eq!(error.range.start, Position::new(0, 22));
-    assert_eq!(error.range.end, Position::new(0, 24));
+    // The unknown name moves while both ancestors and the unrelated
+    // saved version stay unchanged. Neither a stale line index nor scalar
+    // columns can locate every new occurrence in the overlay.
+    let server = service.inner();
+    let mut version = 1;
+    for newline in ["", "\n", "\r\n", "\r"] {
+        for (emoji, name) in [("😀", "zz"), ("β😀😀", "missing"), ("", "zero_val")] {
+            let prefix = format!("/*{emoji}*/var y; model; y=");
+            let text = format!("{newline}{prefix}{name}; end;\n");
+            if version > 1 {
+                server
+                    .did_change(DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier {
+                            uri: child_uri.clone(),
+                            version,
+                        },
+                        content_changes: vec![TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text,
+                        }],
+                    })
+                    .await;
+            } else {
+                assert_eq!(text, overlay_child);
+            }
+            version += 1;
+            let child_items = items(server.diagnostic(pull(child_uri.clone())).await.unwrap());
+            let ranges: Vec<_> = child_items
+                .iter()
+                .filter(|item| item.code == Some(NumberOrString::String("E020".into())))
+                .map(|item| item.range)
+                .collect();
+            let line = u32::from(!newline.is_empty());
+            let start = prefix.encode_utf16().count() as u32;
+            let end = start + name.len() as u32;
+            assert_eq!(
+                ranges,
+                [Range::new(
+                    Position::new(line, start),
+                    Position::new(line, end)
+                )],
+                "{newline:?} {prefix} {name}"
+            );
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

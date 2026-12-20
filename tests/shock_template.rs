@@ -412,3 +412,73 @@ async fn unfinished_blocks_receive_an_action_at_a_top_level_gap() {
     let edited = apply_edit(closed, &edit);
     assert!(edited.find("// shocks;").unwrap() > edited.find("end;").unwrap());
 }
+
+#[tokio::test]
+async fn available_templates_are_the_intersection_of_context_and_eligible_names() {
+    // A command in a comment must not hide a template. A stochastic row
+    // cannot use varexo_det, and applying either edit must leave the active
+    // declarations and equations unchanged.
+    for declarations in 0..4 {
+        for workflow in 0..4 {
+            for newline in ["\n", "\r\n"] {
+                let has_exo = declarations & 1 != 0;
+                let has_det = declarations & 2 != 0;
+                let stochastic = workflow & 1 != 0;
+                let deterministic = workflow & 2 != 0;
+                let mut text =
+                    String::from("// λ 🦀 stoch_simul; perfect_foresight_setup;\nvar y;\n");
+                if has_exo {
+                    text.push_str("varexo eps eta;\n");
+                }
+                if has_det {
+                    text.push_str("varexo_det news;\n");
+                }
+                text.push_str("model; y=1; end;\n");
+                if stochastic {
+                    text.push_str("stoch_simul;\n");
+                }
+                if deterministic {
+                    text.push_str("perfect_foresight_setup(periods=5);\n");
+                }
+                let text = text.replace('\n', newline);
+                for is_det in [false, true] {
+                    let (title, expected) = if is_det {
+                        (
+                            "Insert deterministic shocks template",
+                            (has_exo || has_det) && (!stochastic || deterministic),
+                        )
+                    } else {
+                        (
+                            "Insert stochastic shocks template",
+                            has_exo && (!deterministic || stochastic),
+                        )
+                    };
+                    let action = template_named(&text, title, None).await;
+                    assert_eq!(action.is_some(), expected, "{title}\n{text}");
+                    if let Some(action) = action {
+                        let edit = versioned_insert(&action);
+                        let edited = apply_edit(&text, &edit);
+                        assert_eq!(edited.replacen(&edit.new_text, "", 1), text);
+                        for line in body_lines(&edit.new_text) {
+                            assert!(line.trim_start().starts_with("//"), "{edited}");
+                        }
+                        for (name, included) in [
+                            ("eps", has_exo),
+                            ("eta", has_exo),
+                            ("news", is_det && has_det),
+                        ] {
+                            assert_eq!(
+                                edit.new_text.matches(&format!("// var {name};")).count(),
+                                usize::from(included),
+                                "{edited}"
+                            );
+                        }
+                        assert_eq!(edit.new_text.contains("// periods ;"), is_det);
+                        assert_eq!(edit.new_text.contains("// stderr ;"), !is_det);
+                        assert_eq!(e001_count(&edited), e001_count(&text), "{edited}");
+                    }
+                }
+            }
+        }
+    }
+}

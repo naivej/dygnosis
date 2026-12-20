@@ -1512,170 +1512,218 @@ async fn verbatim_rescan_preserves_each_include_loop_copy_and_written_equation()
 }
 
 #[tokio::test]
-async fn source_navigation_nested_name_and_incomplete_are_empty() {
+async fn source_navigation_keeps_nested_names_and_clears_incomplete_replacements() {
+    // Nested execution once lost the identifier target, and a later failed
+    // substitution must never retain links or tint from its successful predecessor.
     let root = Url::parse("file:///C:/dygnosis-preview/source-nav-nested.mod").unwrap();
     let (service, _socket) = new_service();
     let backend = service.inner();
-    open(
-        backend,
-        &root,
-        "@#for i in 1:1\n@#for j in 2:2\nparameters beta_@{i}_@{j};\n@#endfor\n@#endfor\nvar y;\nmodel;\ny=1;\nend;\n",
-        1,
-    )
-    .await;
-    let source_view = source_preview(backend, &root).await;
-    assert_eq!(source_view["complete"], true, "{source_view}");
-    let text = source_view["effective_text"].as_str().unwrap();
-    let region = source_view["source_navigation"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|region| region["kind"] == "identifier")
-        .expect("nested identifier");
-    assert_eq!(
-        json_slice(text, &region["effective_range"], true),
-        "beta_1_2"
-    );
-    assert_eq!(
-        json_slice(
-            "@#for i in 1:1\n@#for j in 2:2\nparameters beta_@{i}_@{j};\n@#endfor\n@#endfor\nvar y;\nmodel;\ny=1;\nend;\n",
-            &region["written_location"]["range"],
-            true
-        ),
-        "beta_@{i}_@{j}"
-    );
-    open(backend, &root, "var y; model; y=@{missing}; end;", 2).await;
-    let incomplete = source_preview(backend, &root).await;
-    assert_eq!(incomplete["complete"], false, "{incomplete}");
-    assert_eq!(incomplete["source_navigation_schema_version"], 1);
-    assert_eq!(incomplete["source_navigation"], json!([]));
-    assert_eq!(incomplete["macro_ranges"], json!([]));
-    assert_eq!(incomplete["navigation"], json!([]));
+    let mut version = 0;
+    for (outer, inner) in [(1, 1), (2, 3), (3, 2)] {
+        for newline in ["\n", "\r\n"] {
+            let source = format!("@#for i in 1:{outer}\n@#for j in 2:{}\nparameters beta_@{{i}}_@{{j}};\n@#endfor\n@#endfor\nvar y;\nmodel;\ny=1;\nend;\n", inner+1).replace('\n',newline);
+            version += 1;
+            open(backend, &root, &source, version).await;
+            let view = source_preview(backend, &root).await;
+            assert_eq!(view["complete"], true, "{source}");
+            let text = view["effective_text"].as_str().unwrap();
+            let names: Vec<_> = view["source_navigation"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|region| region["kind"] == "identifier")
+                .map(|region| {
+                    assert_eq!(
+                        json_slice(&source, &region["written_location"]["range"], true),
+                        "beta_@{i}_@{j}"
+                    );
+                    json_slice(text, &region["effective_range"], true)
+                })
+                .collect();
+            let expected: Vec<_> = (1..=outer)
+                .flat_map(|i| (2..=inner + 1).map(move |j| format!("beta_{i}_{j}")))
+                .collect();
+            assert_eq!(names, expected, "{source}");
+            version += 1;
+            open(backend, &root, "var y; model; y=@{missing}; end;", version).await;
+            let incomplete = source_preview(backend, &root).await;
+            assert_eq!(incomplete["complete"], false);
+            assert_eq!(incomplete["source_navigation_schema_version"], 1);
+            for field in ["source_navigation", "macro_ranges", "navigation"] {
+                assert_eq!(incomplete[field], json!([]), "{field} after {source}");
+            }
+        }
+    }
 }
-
 #[tokio::test]
 async fn source_navigation_keeps_every_character_of_multitoken_substitutions() {
+    // A substitution spanning several identifiers is one target. Losing its
+    // whitespace or turning a prefix into a separate source identifier is wrong.
     let root = Url::parse("file:///C:/dygnosis-preview/source-nav-list.mod").unwrap();
     let (service, _socket) = new_service();
     let backend = service.inner();
-    let source = "parameters beta_@{\"a gamma\"};\nvar y; model; y=1; end;\n";
-    open(backend, &root, source, 1).await;
-    let view = source_preview(backend, &root).await;
-    assert_eq!(view["complete"], true, "{view}");
-    let text = view["effective_text"].as_str().unwrap();
-    let regions = view["source_navigation"].as_array().unwrap();
-    let substitution = regions
-        .iter()
-        .find(|region| {
-            region["kind"] == "substitution"
-                && json_slice(text, &region["effective_range"], true) == "a gamma"
-        })
-        .expect("the entire substitution has one written target");
-    assert_eq!(
-        json_slice(source, &substitution["written_location"]["range"], true),
-        "@{\"a gamma\"}"
-    );
-    assert!(!regions.iter().any(|region| region["kind"] == "identifier"));
+    for (version, value) in ["a gamma", "a  gamma delta", "q alpha2 x1 y3"]
+        .into_iter()
+        .enumerate()
+    {
+        let literal = format!("@{{\"{value}\"}}");
+        let source = format!("parameters beta_{literal};\nvar y; model; y=1; end;\n");
+        open(backend, &root, &source, version as i32 + 1).await;
+        let view = source_preview(backend, &root).await;
+        assert_eq!(view["complete"], true, "{source}");
+        let text = view["effective_text"].as_str().unwrap();
+        let regions = view["source_navigation"].as_array().unwrap();
+        let substitutions: Vec<_> = regions
+            .iter()
+            .filter(|r| r["kind"] == "substitution")
+            .collect();
+        let [substitution] = substitutions.as_slice() else {
+            panic!("{regions:?}")
+        };
+        assert_eq!(
+            json_slice(text, &substitution["effective_range"], true),
+            value
+        );
+        assert_eq!(
+            json_slice(&source, &substitution["written_location"]["range"], true),
+            literal
+        );
+        assert!(!regions.iter().any(|r| r["kind"] == "identifier"));
+    }
 }
-
 #[tokio::test]
 async fn source_navigation_mixed_newlines_keep_names_and_include_boundaries() {
     let root = Url::parse("file:///C:/dygnosis-preview/source-nav-mixed.mod").unwrap();
     let include = Url::parse("file:///C:/dygnosis-preview/mixed.inc").unwrap();
     let (service, _socket) = new_service();
     let backend = service.inner();
-    let source = "@#define j=1\nvar y;\n// root\r\n@#include \"mixed.inc\"\r\nmodel; y=1; end;\n";
-    let body = "// include\nparameters beta_@{j};\r\n";
-    open(backend, &root, source, 1).await;
-    open(backend, &include, body, 1).await;
-    let view = source_preview(backend, &root).await;
-    assert_eq!(view["complete"], true, "{view}");
-    let text = view["effective_text"].as_str().unwrap();
-    let regions = view["source_navigation"].as_array().unwrap();
-    let name = regions
-        .iter()
-        .find(|region| region["kind"] == "identifier")
-        .expect("identifier");
-    assert_eq!(
-        json_slice(body, &name["written_location"]["range"], true),
-        "beta_@{j}"
-    );
-    for region in regions.iter().filter(|region| region["kind"] == "copy") {
-        let written = if region["written_location"]["uri"] == root.as_str() {
-            source
-        } else {
-            body
-        };
-        assert_eq!(
-            json_slice(text, &region["effective_range"], true),
-            json_slice(written, &region["written_location"]["range"], true).replace("\r\n", "\n"),
-            "{region}"
-        );
+    // Every mapped byte needs an owner when files disagree about line endings.
+    let mut version = 0;
+    for a in ["\n", "\r\n", "\r"] {
+        for b in ["\n", "\r\n", "\r"] {
+            let source = &format!(
+                "@#define j=1{a}var y;{a}// 🧮 root{b}@#include \"mixed.inc\"{b}model; y=1; end;{a}"
+            );
+            let body = &format!("// λ include{a}parameters beta_@{{j}};{b}");
+            version += 1;
+            open(backend, &root, source, version).await;
+            open(backend, &include, body, version).await;
+            let view = source_preview(backend, &root).await;
+            assert_eq!(view["complete"], true, "{view}");
+            let text = view["effective_text"].as_str().unwrap();
+            let regions = view["source_navigation"].as_array().unwrap();
+            let name = regions
+                .iter()
+                .find(|region| region["kind"] == "identifier")
+                .expect("identifier");
+            assert_eq!(
+                json_slice(body, &name["written_location"]["range"], true),
+                "beta_@{j}"
+            );
+            for region in regions.iter().filter(|region| region["kind"] == "copy") {
+                let written = if region["written_location"]["uri"] == root.as_str() {
+                    source
+                } else {
+                    body
+                };
+                assert_eq!(
+                    json_slice(text, &region["effective_range"], true),
+                    json_slice(written, &region["written_location"]["range"], true)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n"),
+                    "{region}"
+                );
+            }
+            let reconstructed: String = regions
+                .iter()
+                .map(|region| json_slice(text, &region["effective_range"], true))
+                .collect();
+            assert_eq!(
+                reconstructed, text,
+                "all characters have a written source: {view}"
+            );
+        }
     }
-    let mapped_bytes: usize = regions
-        .iter()
-        .map(|region| json_slice(text, &region["effective_range"], true).len())
-        .sum();
-    assert_eq!(
-        mapped_bytes,
-        text.len(),
-        "all characters have a written source: {view}"
-    );
 }
-
 #[tokio::test]
 async fn source_preview_keeps_loop_iterations_without_include_calls() {
     let root = Url::parse("file:///C:/dygnosis-preview/no-hit.mod").unwrap();
-    let first = Url::parse("file:///C:/dygnosis-preview/1.inc").unwrap();
-    let second = Url::parse("file:///C:/dygnosis-preview/2.inc").unwrap();
-    let source = "var y1 y2 y3;\nmodel;\n@#for i in [1,2,3]\ny@{i}=@{i};\n@#if i<=2\n@#include (string)i+\".inc\"\n@#endif\n@#endfor\nend;\n@#echo i\n";
+    // Include receipts must not determine which loop iterations are emitted.
     let (service, _socket) = new_service();
     let backend = service.inner();
-    open(backend, &first, "", 1).await;
-    open(backend, &second, "", 1).await;
-    open(backend, &root, source, 1).await;
-    let compact = preview(backend, &root).await;
-    let source_view = source_preview(backend, &root).await;
-    assert_eq!(source_view["complete"], true, "{source_view}");
-    same_preview_facts(&compact, &source_view);
-    assert_eq!(source_view["navigation"].as_array().unwrap().len(), 3);
-    let text = source_view["effective_text"].as_str().unwrap();
-    assert_eq!(text, "var y1 y2 y3;\nmodel;\ny1=1;\ny2=2;\ny3=3;\nend;\n");
-    assert_eq!(source_view["macro_messages"][0]["message"], "3");
-}
+    for i in 1..=3 {
+        let include = root.join(&format!("{i}.inc")).unwrap();
+        open(backend, &include, "", 1).await;
+    }
+    for (version, condition) in ["i<=2", "i>1", "i!=2", "i>3", "i>=1"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = format!(
+            "var y1 y2 y3;\nmodel;\n@#for i in [1,2,3]\ny@{{i}}=@{{i}};\n@#if {condition}\n@#include (string)i+\".inc\"\n@#endif\n@#endfor\nend;\n@#echo i\n"
+        );
+        open(backend, &root, &source, version as i32 + 1).await;
+        let compact = preview(backend, &root).await;
+        let source_view = source_preview(backend, &root).await;
+        assert_eq!(source_view["complete"], true, "{source_view}");
+        same_preview_facts(&compact, &source_view);
 
+        let text = source_view["effective_text"].as_str().unwrap();
+        let rows: Vec<_> = source_view["navigation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json_slice(text, &row["effective_range"], true))
+            .collect();
+        assert_eq!(rows, ["y1=1", "y2=2", "y3=3"], "{condition}");
+        assert_eq!(text, "var y1 y2 y3;\nmodel;\ny1=1;\ny2=2;\ny3=3;\nend;\n");
+        assert_eq!(source_view["macro_messages"][0]["message"], "3");
+    }
+}
 #[tokio::test]
 async fn source_navigation_quoted_substitutions_keep_copied_text_and_tint_separate() {
+    // The surrounding copied text stays unshaded even when a supplementary
+    // character changes the UTF-16 column of a shorter or longer expansion.
     let root = Url::parse("file:///C:/dygnosis-preview/source-nav-quoted.mod").unwrap();
     let (service, _socket) = new_service();
     let backend = service.inner();
-    let source = "@#define j = 2\nvar y; model; [name='prefix@{j}suffix'] y=1; end;\n";
-    open(backend, &root, source, 1).await;
-    let view = source_preview(backend, &root).await;
-    assert_eq!(view["complete"], true, "{view}");
-    let text = view["effective_text"].as_str().unwrap();
-    let region = view["source_navigation"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|region| region["kind"] == "substitution")
-        .unwrap();
-    assert_eq!(json_slice(text, &region["effective_range"], true), "2");
-    assert_eq!(
-        json_slice(source, &region["written_location"]["range"], true),
-        "@{j}"
-    );
-    let shaded: Vec<_> = view["macro_ranges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|range| json_slice(text, range, true))
-        .collect();
-    assert_eq!(shaded, ["2"]);
-    let compact = preview(backend, &root).await;
-    same_preview_facts(&compact, &view);
+    let mut version = 0;
+    for prefix in ["prefix", "🧮α", ""] {
+        for suffix in ["suffix", "β🙂", ""] {
+            for value in ["2", "104"] {
+                let source = format!(
+                    "@#define j = {value}\nvar y; model; [name='{prefix}@{{j}}{suffix}'] y=1; end;\n"
+                );
+                version += 1;
+                open(backend, &root, &source, version).await;
+                let view = source_preview(backend, &root).await;
+                assert_eq!(view["complete"], true, "{source}");
+                let text = view["effective_text"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("'{prefix}{value}{suffix}'")),
+                    "{text}"
+                );
+                let region = view["source_navigation"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["kind"] == "substitution")
+                    .unwrap();
+                assert_eq!(json_slice(text, &region["effective_range"], true), value);
+                assert_eq!(
+                    json_slice(&source, &region["written_location"]["range"], true),
+                    "@{j}"
+                );
+                assert_eq!(
+                    view["macro_ranges"],
+                    json!([region["effective_range"]]),
+                    "{source}"
+                );
+                same_preview_facts(&preview(backend, &root).await, &view);
+            }
+        }
+    }
 }
-
 #[tokio::test]
 async fn incomplete_status_keeps_independent_errors_and_written_include_locations() {
     let root = Url::parse("file:///C:/dygnosis-preview/status-missing.mod").unwrap();

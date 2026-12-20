@@ -1,47 +1,23 @@
 //! Real-process LSP checks: folder-only activation and report/input lifetime.
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tower_lsp::lsp_types::Url;
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
+#[path = "support/files.rs"]
+mod files;
+use files::Files;
 const MODEL: &str = "var y; model; y=0; end; initval; y=0; end;\n";
 
-struct Files(PathBuf);
 impl Files {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "dygnosis-workspace-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path.canonicalize().unwrap())
-    }
-    fn write(&self, name: &str, text: &str) {
-        let path = self.0.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
     fn uri(&self, name: &str) -> String {
         Url::from_file_path(self.0.join(name)).unwrap().to_string()
     }
     fn folder(&self, name: &str) -> Value {
         json!({"uri":self.uri(name),"name":name})
-    }
-}
-impl Drop for Files {
-    fn drop(&mut self) {
-        if let Ok(path) = self.0.canonicalize() {
-            let temp = std::env::temp_dir().canonicalize().unwrap();
-            assert!(path.starts_with(&temp) && path != temp);
-            let _ = fs::remove_dir_all(path);
-        }
     }
 }
 
@@ -771,18 +747,35 @@ async fn untitled_model_info_does_not_start_workspace_discovery() {
     let mut wire = Wire::new();
     wire.start_context(&files, true).await;
     let before = wire.complete().await;
-    let uri = "untitled:Untitled-1";
-    wire.open(uri, source, 1);
-    let info = wire
-        .command_args("dynare/modelInfo", json!({"root_uri":uri}))
-        .await;
-    assert_eq!(info["n_equations"], 1, "{info}");
-    assert_eq!(info["document_version"], 1);
-    let expanded = wire
-        .command_args("dynare/showEffectiveModel", json!({"root_uri":uri}))
-        .await;
-    assert_eq!(expanded["complete"], true, "{expanded}");
-    wire.change(uri, &source.replace("y=0", "y=1"), 2);
+    // New virtual models and edits must report their own current equation
+    // counts without adding a disk root or scheduling a workspace discovery.
+    for n in [1, 2, 6] {
+        let uri = format!("untitled:Untitled-{n}");
+        let names = (0..n)
+            .map(|i| format!("y{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = (0..n)
+            .map(|i| format!("y{i}={i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!("var {names};\nmodel;\n{rows}\nend;\n");
+        wire.open(&uri, &source, 1);
+        for version in 1..=2 {
+            if version == 2 {
+                wire.change(&uri, &source.replace("y0=0", "y0=4"), version);
+            }
+            let info = wire
+                .command_args("dynare/modelInfo", json!({"root_uri":uri}))
+                .await;
+            assert_eq!(info["n_equations"], n, "{info}");
+            assert_eq!(info["document_version"], version);
+            let expanded = wire
+                .command_args("dynare/showEffectiveModel", json!({"root_uri":uri}))
+                .await;
+            assert_eq!(expanded["complete"], true, "{expanded}");
+        }
+    }
     let after = wire.command("dynare/workspaceStatus").await;
     assert_eq!(after["pass_revision"], before["pass_revision"]);
     assert_eq!(after["roots"], before["roots"]);
@@ -793,7 +786,12 @@ async fn untitled_model_info_does_not_start_workspace_discovery() {
 #[cfg(windows)]
 #[tokio::test]
 async fn rename_capture_deduplicates_selected_owner_and_workspace_sources() {
-    for reform_include in ["shared.mod", "baseline.mod"] {
+    for (reform_include, escape, upper) in
+        ["shared.mod", "baseline.mod"].into_iter().flat_map(|name| {
+            [("%3A", false), ("%3a", false), ("%3A", true)]
+                .map(|(escape, upper)| (name, escape, upper))
+        })
+    {
         let files = Files::new();
         let shared = "var y;\nmodel; y=1; end;\n";
         let baseline = "@#include \"shared.mod\"\n";
@@ -806,9 +804,13 @@ async fn rename_capture_deduplicates_selected_owner_and_workspace_sources() {
         let b = files.uri("reform.mod");
         let path = a.trim_start_matches("file:///");
         let alias = format!(
-            "file:///{}%3A{}",
+            "file:///{}{escape}{}",
             path[..1].to_ascii_lowercase(),
-            &path[2..]
+            if upper {
+                path[2..].replace("baseline.mod", "BASELINE.mod")
+            } else {
+                path[2..].to_string()
+            }
         );
         assert_ne!(a, alias);
         let mut wire = Wire::new();
@@ -1355,6 +1357,62 @@ async fn shared_arbitrary_include_overlays_close_to_disk_and_single_report_owner
     assert!(!has_code(&wire.pull(&files.uri("a.mod")).await, "E020"));
 }
 
+#[path = "properties/include_locations.rs"]
+mod include_locations;
+
+#[tokio::test]
+async fn workspace_reasons_follow_the_innermost_directive_and_retire_after_repair() {
+    // A parent include or a scalar end column opens the wrong range in VS Code.
+    // Repairing the final file must also retire every old navigation proof.
+    let files = Files::new();
+    let cases = include_locations::cases();
+    for case in &cases {
+        for (name, text) in &case.files {
+            files.write(name, text);
+        }
+    }
+    let mut wire = Wire::new();
+    wire.start(vec![files.folder("")], json!({}), vec![], false)
+        .await;
+    let status = wire.complete().await;
+    let mut previous = Vec::new();
+    for case in &cases {
+        let uri = files.uri(&case.root);
+        let entry = root(&status, &uri);
+        let line = case.line;
+        let end = case.directive.encode_utf16().count();
+        let location = json!({"uri":files.uri(&case.owner),"range":{
+            "start":{"line":line,"character":0},"end":{"line":line,"character":end}
+        }});
+        assert_eq!(entry["state"], "incomplete", "{entry}");
+        assert_eq!(entry["reason"]["location"], location, "{entry}");
+        let request = json!({"root_uri":uri,"revision":entry["revision"]});
+        let target = wire
+            .command_args("dynare/workspaceCheckLocation", request.clone())
+            .await;
+        let source = case.files[&case.owner]
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(source.as_bytes());
+        assert_eq!(target["location"], location, "{target}");
+        assert_eq!(target["text_sha256"], format!("{hash:x}"));
+        previous.push(request);
+    }
+    for case in &cases {
+        files.write(&case.owner, "// Repaired\n");
+        wire.changed(&files.uri(&case.owner), 2);
+    }
+    let repaired = wire.complete().await;
+    for (case, request) in cases.iter().zip(previous) {
+        let entry = root(&repaired, &files.uri(&case.root));
+        assert_eq!(entry["state"], "checked", "{entry}");
+        let target = wire
+            .command_args("dynare/workspaceCheckLocation", request)
+            .await;
+        assert_eq!(target["status"], "unavailable", "{target}");
+    }
+}
+
 #[tokio::test]
 async fn workspace_reason_targets_the_written_nested_include_and_its_check_revision() {
     // Guards dropping the nested URI, selecting a stale range, and using a new report for an old row.
@@ -1768,52 +1826,66 @@ async fn unopened_root_fixes_retain_context_and_open_document_versions() {
     let mut wire = Wire::new();
     wire.start(vec![files.folder("")], json!({}), vec![], false)
         .await;
-    wire.complete().await;
-    let notes = wire.pull(&files.uri("root.mod")).await;
-    let note = notes
-        .iter()
-        .find(|diag| diag["code"] == "I208")
-        .unwrap()
-        .clone();
-    assert_eq!(note["data"]["root"], files.uri("root.mod"));
-    let actions = wire.request("textDocument/codeAction", json!({"textDocument":{"uri":files.uri("root.mod")},"range":note["range"],"context":{"diagnostics":[note]}})).await;
-    let action = actions
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|action| action.get("edit").is_some())
-        .unwrap();
-    assert!(
-        action["edit"]["documentChanges"]
+    // A note belongs to the root even if every edit is in the include.
+    // Opening or moving that equation must update both the version guard
+    // and its UTF-16 insertion point, without rewriting the named root row.
+    let root = files.uri("root.mod");
+    let body = files.uri("body.inc");
+    let mut open = false;
+    for (version, prefix) in [
+        (None, ""),
+        (Some(9), ""),
+        (Some(12), "/* 🧮 */ "),
+        (Some(15), "% first\r\n\r\n  "),
+        (Some(22), "% line\n\t"),
+        (None, ""),
+    ] {
+        let text = format!("{prefix}y=0;\n");
+        match (open, version) {
+            (false, Some(v)) => wire.open(&body, &text, v),
+            (true, Some(v)) => wire.change(&body, &text, v),
+            (true, None) => wire.close(&body),
+            (false, None) => {}
+        }
+        open = version.is_some();
+        wire.complete().await;
+        let notes = wire.pull(&root).await;
+        let note = notes.iter().find(|d| d["code"] == "I208").unwrap();
+        assert_eq!(note["data"]["root"], root);
+        let actions = wire
+            .request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument":{"uri":root}, "range":note["range"],
+                    "context":{"diagnostics":[note]}
+                }),
+            )
+            .await;
+        let change = actions
             .as_array()
             .unwrap()
             .iter()
-            .any(|edit| edit["textDocument"]["uri"] == files.uri("body.inc")
-                && edit["textDocument"]["version"].is_null())
-    );
-    wire.open(&files.uri("body.inc"), "y=0;\n", 9);
-    wire.complete().await;
-    let note = wire
-        .pull(&files.uri("root.mod"))
-        .await
-        .into_iter()
-        .find(|diag| diag["code"] == "I208")
-        .unwrap();
-    let actions = wire.request("textDocument/codeAction", json!({"textDocument":{"uri":files.uri("root.mod")},"range":note["range"],"context":{"diagnostics":[note]}})).await;
-    let action = actions
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|action| action.get("edit").is_some())
-        .unwrap();
-    assert!(
-        action["edit"]["documentChanges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|edit| edit["textDocument"]["uri"] == files.uri("body.inc")
-                && edit["textDocument"]["version"] == 9)
-    );
+            .find_map(|action| action["edit"]["documentChanges"].as_array())
+            .unwrap_or_else(|| panic!("{prefix:?} {actions}"));
+        let [document] = change.as_slice() else {
+            panic!("{change:?}")
+        };
+        assert_eq!(document["textDocument"]["uri"], body);
+        assert_eq!(document["textDocument"]["version"], json!(version));
+        let [edit] = document["edits"].as_array().unwrap().as_slice() else {
+            panic!("{document}");
+        };
+        let cursor = json!({
+            "line":prefix.matches('\n').count(),
+            "character":prefix.rsplit('\n').next().unwrap().encode_utf16().count()
+        });
+        assert_eq!(
+            edit["range"],
+            json!({"start":cursor,"end":cursor}),
+            "{prefix:?}"
+        );
+        assert!(edit["newText"].as_str().unwrap().starts_with("[name='"));
+    }
 }
 
 #[tokio::test]
@@ -2043,25 +2115,8 @@ async fn committed_dependency_candidates_wait_for_the_next_report() {
 
     // A status read must describe the committed report, even if a path now
     // resolves elsewhere. A new analysis must then observe that new identity.
-    let observed = files.0.join("observed");
-    let replacement = files.0.join("replacement");
-    fs::rename(&observed, files.0.join("previous")).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&replacement, &observed).unwrap();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Directory junctions do not require symbolic-link privilege. Both
-        // ends are inside this test's verified temporary directory.
-        let result = Command::new("cmd.exe")
-            .creation_flags(0x08000000)
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&observed)
-            .arg(&replacement)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-    }
+    fs::rename(files.0.join("observed"), files.0.join("previous")).unwrap();
+    files.link_dir("observed", "replacement");
     let unchanged = wire.command("dynare/workspaceStatus").await;
     assert_eq!(root(&unchanged, &root_uri), &committed);
 
@@ -2081,6 +2136,60 @@ async fn committed_dependency_candidates_wait_for_the_next_report() {
             .unwrap()
             .contains(&json!(files.uri("observed/params.inc")))
     );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn moving_an_open_alias_does_not_leave_its_overlay_on_the_old_file() {
+    // A path may resolve elsewhere before either a close or the next edit.
+    // The previous physical root must show its own disk bytes again.
+    for (close, open_target) in [(false, false), (true, false), (true, true)] {
+        let files = Files::new();
+        files.write("first/root.mod", MODEL);
+        files.write("second/root.mod", MODEL);
+        files.link_dir("alias", "first");
+        let alias = files.uri("alias/root.mod");
+        let old = files.uri("first/root.mod");
+        let mut wire = Wire::new();
+        wire.start_analysis(&files, false).await;
+        let edited = "var y z; model; y=1; z=2; end;\n";
+        wire.open(&alias, edited, 1);
+        let info = wire
+            .command_args("dynare/modelInfo", json!({"root_uri":old}))
+            .await;
+        assert_eq!(info["n_equations"], 2, "{info}");
+        if open_target {
+            wire.open(
+                &files.uri("second/root.mod"),
+                "var x y z; model; x=1; y=2; z=3; end;\n",
+                7,
+            );
+        }
+        fs::rename(files.0.join("alias"), files.0.join("previous")).unwrap();
+        files.link_dir("alias", "second");
+        if close {
+            wire.close(&alias);
+        } else {
+            wire.change(&alias, edited, 2);
+        }
+        let info = wire
+            .command_args("dynare/modelInfo", json!({"root_uri":old}))
+            .await;
+        assert_eq!(info["n_equations"], 1, "close={close} {info}");
+        assert!(info["document_version"].is_null());
+        let other = wire
+            .command_args(
+                "dynare/modelInfo",
+                json!({"root_uri":files.uri("second/root.mod")}),
+            )
+            .await;
+        if open_target {
+            assert_eq!(other["document_version"], 7, "{other}");
+            assert_eq!(other["n_equations"], 3, "{other}");
+        } else {
+            assert_eq!(other["n_equations"], if close { 1 } else { 2 }, "{other}");
+        }
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -2108,24 +2217,8 @@ async fn retargeted_include_routes_to_current_open_alias_version() {
                 && item["message"].as_str().unwrap().contains("first_unused"))
     );
 
-    let observed = files.0.join("observed");
-    let replacement = files.0.join("replacement");
-    fs::rename(&observed, files.0.join("previous")).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&replacement, &observed).unwrap();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Both the junction and its target stay inside the owned fixture.
-        let result = Command::new("cmd.exe")
-            .creation_flags(0x08000000)
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&observed)
-            .arg(&replacement)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-    }
+    fs::rename(files.0.join("observed"), files.0.join("previous")).unwrap();
+    files.link_dir("observed", "replacement");
 
     wire.seen.clear();
     wire.change(&alias, "parameters second_unused;\n", 8);
@@ -2413,4 +2506,199 @@ async fn explicit_owner_priority_survives_hidden_inputs_until_reroot_or_null_and
         first_checking(&restarted.seen),
         Some(files.uri("other.mod").as_str())
     );
+}
+
+#[tokio::test]
+async fn conditional_model_info_rechecks_every_display_and_input_guard() {
+    // A model revision alone cannot authorize reuse after an identical-text
+    // change of editor version or a change in the available written URIs.
+    for change in [
+        "version",
+        "disk",
+        "overlay",
+        "missing",
+        "other-root",
+        "uri",
+        "wrong-id",
+    ] {
+        let files = Files::new();
+        let root = files.uri("main.mod");
+        let body = files.uri("body.inc");
+        let other = files.uri("other.mod");
+        let source = "var y; model;\n@#include \"body.inc\"\nend;\n";
+        files.write("body.inc", "y=1;\n");
+        let mut wire = Wire::new();
+        wire.start_analysis(&files, false).await;
+        wire.open(&root, source, 1);
+        let full = wire
+            .command_args("dynare/modelInfo", json!({"root_uri":root}))
+            .await;
+        let mut initial = wire
+            .command_args(
+                "dynare/modelInfo",
+                json!({"root_uri":root,"if_snapshot":null}),
+            )
+            .await;
+        let id = initial
+            .as_object_mut()
+            .unwrap()
+            .remove("snapshot_id")
+            .expect("conditional reply ID");
+        assert!(id.as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(initial, full);
+        let mut args = json!({"root_uri":root,"if_snapshot":id});
+        let checked = wire.command_args("dynare/modelInfo", args.clone()).await;
+        assert_eq!(
+            checked,
+            json!({"schema_version":1,"root_uri":root,"document_uri":root,
+            "document_version":1,"revision":full["revision"],"complete":true,"unchanged":true,"snapshot_id":id}),
+            "{change}"
+        );
+        match change {
+            "version" => wire.change(&root, source, 2),
+            "disk" => files.write("body.inc", "y=2;\n"),
+            "overlay" => wire.open(&body, "y=3;\n", 1),
+            "missing" => fs::remove_file(files.0.join("body.inc")).unwrap(),
+            "other-root" => {
+                wire.open(&other, source, 1);
+                args["root_uri"] = json!(other);
+            }
+            "uri" => wire.open(&body, "y=1;\n", 1),
+            "wrong-id" => args["if_snapshot"] = json!("unrecognized"),
+            _ => unreachable!(),
+        }
+        let mut current = wire.command_args("dynare/modelInfo", args.clone()).await;
+        assert!(current.get("unchanged").is_none(), "{change}: {current}");
+        current.as_object_mut().unwrap().remove("snapshot_id");
+        args.as_object_mut().unwrap().remove("if_snapshot");
+        let reference = wire.command_args("dynare/modelInfo", args).await;
+        assert_eq!(current, reference, "{change}");
+        match change {
+            "version" => assert_eq!(current["document_version"], 2),
+            "missing" => assert_eq!(current["complete"], false),
+            "disk" | "overlay" => assert_ne!(current["revision"], full["revision"]),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn document_ranges_round_trip_full_model_info_without_collapsing_other_origins() {
+    // Compact locations may only stand for one exact segment in the displayed
+    // URI. Loop frames are independent, including their own clipped ranges.
+    let files = Files::new();
+    files.write("body.inc", "z=1;\r\n");
+    let root = files.uri("main.mod");
+    let mut wire = Wire::new();
+    wire.start_analysis(&files, false).await;
+    for (i, nl) in ["\n", "\r\n", "\r"].iter().enumerate() {
+        let text = concat!(
+            "var y z;\nparameters a;\n/*🧮*/ a=.5;\nmodel;\n",
+            "@#for k in 1:1\ny=a;\n@#endfor\n@#include \"body.inc\"\nend;\n"
+        )
+        .replace('\n', nl);
+        if i == 0 {
+            wire.open(&root, &text, 1);
+        } else {
+            wire.change(&root, &text, i as i32 + 1);
+        }
+        let full = wire
+            .command_args("dynare/modelInfo", json!({"root_uri":root}))
+            .await;
+        assert_eq!(full["complete"], true, "{full}");
+        let mut compact = wire
+            .command_args(
+                "dynare/modelInfo",
+                json!({"root_uri":root, "document_ranges":true}),
+            )
+            .await;
+        assert!(compact["declarations"][0]["document_range"].is_array());
+        assert!(compact["equations"][0]["document_range"].is_array());
+        assert!(
+            compact["equations"][0]["origin_frames"]
+                .as_array()
+                .is_some_and(|frames| !frames.is_empty())
+        );
+        assert_ne!(compact["equations"][1]["location"]["uri"], root);
+        assert!(
+            compact["equations"][1]["location"]["uri"]
+                .as_str()
+                .is_some()
+        );
+        for key in ["statements", "declarations", "equations"] {
+            for row in compact[key].as_array_mut().unwrap() {
+                let Some(p) = row.as_object_mut().unwrap().remove("document_range") else {
+                    continue;
+                };
+                let loc = |end: usize| {
+                    json!({"uri":root,"range":{
+                        "start":{"line":p[0],"character":p[1]},
+                        "end":{"line":p[end],"character":p[end+1]}
+                    }})
+                };
+                assert_eq!(p.as_array().unwrap().len(), 6);
+                assert!(
+                    row.get("segments").is_none()
+                        && row.get("location").is_none()
+                        && row.get("anchor").is_none()
+                );
+                row["location"] = loc(2);
+                row["segments"] = json!([loc(2)]);
+                row["anchor"] = loc(4);
+                row["ambiguous"] = json!(false);
+            }
+        }
+        assert_eq!(compact, full);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn retargeted_disk_include_invalidates_the_written_locations_of_a_model_snapshot() {
+    // A path can move between requests with no change to the root, the
+    // original target, or even the equation text.
+    for body in ["y=0;\n", "y=1;\n"] {
+        let files = Files::new();
+        files.write("first/row.inc", "y=0;\n");
+        files.write("second/row.inc", body);
+        files.link_dir("alias", "first");
+        let root = files.uri("root.mod");
+        let mut wire = Wire::new();
+        wire.start_analysis(&files, false).await;
+        wire.open(
+            &root,
+            "var y; model;\n@#include \"alias/row.inc\"\nend;\n",
+            1,
+        );
+        let info = wire
+            .command_args(
+                "dynare/modelInfo",
+                json!({"root_uri":root,"if_snapshot":null}),
+            )
+            .await;
+        let id = &info["snapshot_id"];
+        assert!(id.is_string(), "{info}");
+        assert!(
+            info["equations"][0]["location"]["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.ends_with("/first/row.inc")),
+            "{info}"
+        );
+        fs::rename(files.0.join("alias"), files.0.join("previous")).unwrap();
+        files.link_dir("alias", "second");
+        let current = wire
+            .command_args(
+                "dynare/modelInfo",
+                json!({"root_uri":root,"if_snapshot":id}),
+            )
+            .await;
+        assert_ne!(current["unchanged"], true, "{body} {current}");
+        assert_ne!(current["revision"], info["revision"]);
+        assert!(
+            current["equations"][0]["location"]["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.ends_with("/second/row.inc")),
+            "{current}"
+        );
+    }
 }

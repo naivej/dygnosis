@@ -75,8 +75,21 @@ async fn inactive_blocks_and_failed_macro_evaluation_keep_written_boundaries() {
 
 #[tokio::test]
 async fn repeated_macro_expansion_has_one_written_fold_per_start_line() {
-    let text = "@#for co in [\"H\", \"F\"]\nvar\nGDP_@{co};\n@#endfor\nmodel;\n@#for co in [\"H\", \"F\"]\nGDP_@{co}=0;\n@#endfor\nend;\n";
-    assert_eq!(folds(text).await, vec![(0, 3), (1, 2), (4, 8), (5, 7)]);
+    // Neither extra executions nor delimiters inside labels may produce
+    // overlapping repeated folds or move the next statement's first line.
+    for countries in ["1:1", "[\"H\", \"F\"]", "1:9"] {
+        for end in ["\n", "\r\n", "\r"] {
+            for prefix in ["", "// end; 😀\n", "% @#endfor\n// ;\n"] {
+                let start = prefix.matches('\n').count() as u32;
+                let text = format!(
+                    "{prefix}@#for co in {countries}\nvar\nGDP_@{{co}} (long_name='end; /*');\n@#endfor\nmodel;\n@#for co in {countries}\nGDP_@{{co}}=0;\n@#endfor\nend;\n"
+                ).replace('\n', end);
+                let expected = [(0, 3), (1, 2), (4, 8), (5, 7)]
+                    .map(|(first, last)| (start + first, start + last));
+                assert_eq!(folds(&text).await, expected, "{text:?}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

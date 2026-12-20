@@ -144,6 +144,57 @@ fn preserves_crlf() {
     assert!(out.contains("y = 1;"), "spaces around =, got {out:?}");
 }
 
+#[test]
+fn native_and_macro_boundaries_survive_indentation_and_range_selection() {
+    // A formatting pass must not reinterpret native operators as arithmetic,
+    // run inactive directives, or change the next block's indentation.
+    for ending in ["\n", "\r\n"] {
+        for indent in ["\t", " ", "    ", "        "] {
+            for native in [
+                "disp model-file",
+                "save model-file -ascii",
+                "verbatim;\n  disp 'λ🚀 end;'\nend;",
+                "@#if 0\ndisp hello-world\n@#endif",
+                "disp hello-world ...\n1+2",
+            ] {
+                for header in ["model;", "model(\nlinear\n);"] {
+                    let text = format!("var y;\n{header}\ny=1+y(-1);\nend;\n{native}\n")
+                        .replace('\n', ending);
+                    let formatted =
+                        format_text(&text, indent).unwrap_or_else(|| panic!("refused {text:?}"));
+                    assert_eq!(format_text(&formatted, indent), None, "{formatted:?}");
+                    assert!(
+                        formatted.ends_with(&format!("{}{ending}", native.replace('\n', ending))),
+                        "{formatted:?}"
+                    );
+                    let body = line_of(&text, "y=1+y");
+                    let end = text.lines().count() as u32 - 1;
+                    let (start, stop, replacement) =
+                        format_range(&text, body, end, indent).unwrap();
+                    assert_eq!((start, stop), (body, end));
+                    let expected = formatted
+                        .split('\n')
+                        .skip(body as usize)
+                        .take((end - body + 1) as usize)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_eq!(replacement, expected, "{text:?}");
+                    assert_eq!(format_range(&text, body + 2, end, indent), None, "{text:?}");
+                    let before = dygnosis::parse(&text);
+                    let after = dygnosis::parse(&formatted);
+                    let diff = dygnosis::compare_models(&before, &after);
+                    assert!(
+                        diff.added_equations.is_empty()
+                            && diff.removed_equations.is_empty()
+                            && diff.changed_equations.is_empty(),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // Guards command arguments being split by operator spacing, including a native
 // tail after a Dynare statement and arguments continued onto another line.
 #[test]

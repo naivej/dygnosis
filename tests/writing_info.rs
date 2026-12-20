@@ -630,3 +630,52 @@ mod ownership {
         }
     }
 }
+
+#[test]
+fn every_missing_long_name_belongs_to_its_first_declaration_even_after_retyping() {
+    // A later duplicate or a change_type must not steal an edit, including
+    // deterministic exogenous names that appear in both declaration views.
+    for keyword in ["var", "parameters", "varexo", "varexo_det"] {
+        for mask in 0..16 {
+            let mut source = String::new();
+            let mut expected = Vec::new();
+            for i in 0..4 {
+                let label = if mask & (1 << i) == 0 {
+                    ""
+                } else {
+                    "(long_name='Named')"
+                };
+                if label.is_empty() {
+                    expected.push((source.len(), format!("a{i}")));
+                }
+                source.push_str(&format!("{keyword} a{i}{label};\r\n"));
+            }
+            source.push_str(&format!(
+                "{keyword} a3 a2 a1 a0;\nchange_type(var) a0 a1 a2 a3;\nmodel; a0=a1+a2+a3; end;"
+            ));
+            let model = parse(&source);
+            let notes = analyze(&model);
+            let actual: Vec<_> = notes
+                .iter()
+                .filter(|d| d.code == "I209")
+                .map(|d| {
+                    let writing = d.writing.as_ref().unwrap();
+                    let [id] = writing.rows.ids() else {
+                        panic!("{source}: {writing:?}")
+                    };
+                    let row = model
+                        .written_declarations
+                        .iter()
+                        .find(|w| w.declaration.parse_order == *id)
+                        .unwrap();
+                    assert_eq!(writing.statement_ids, [row.statement_id], "{source}");
+                    (
+                        d.span.start as usize,
+                        model.name(row.declaration.name).to_owned(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{source}");
+        }
+    }
+}

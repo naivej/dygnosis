@@ -104,20 +104,55 @@ async fn formatting_distinguishes_refusal_from_unchanged_source() {
             .message
             .contains("unavailable")
     );
-    open(server, &uri, "var y;\n").await;
-    assert!(server.formatting(params).await.unwrap().is_none());
-    let error = server
-        .range_formatting(DocumentRangeFormattingParams {
-            text_document: TextDocumentIdentifier { uri },
-            range: Range::new(Position::new(9, 0), Position::new(10, 1)),
-            options: serde_json::from_value(json!({"tabSize":4,"insertSpaces":true})).unwrap(),
-            work_done_progress_params: Default::default(),
-        })
-        .await
-        .unwrap_err();
-    assert!(error.message.contains("outside the document"));
+    for (case, source) in [
+        "var y;\n",
+        "var y;",
+        "% λ🚀\r\nvar y;\r\n",
+        "% first\rvar y;\r",
+        "",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uri = Url::parse(&format!("untitled:format-{case}.mod")).unwrap();
+        open(server, &uri, source).await;
+        let doc = TextDocumentIdentifier { uri };
+        let format = DocumentFormattingParams {
+            text_document: doc.clone(),
+            ..params.clone()
+        };
+        if case == 0 {
+            assert!(server.formatting(format).await.unwrap().is_none());
+        }
+        let last = source
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .matches('\n')
+            .count() as u32;
+        for line in [last, last + 1, last + 7, u32::MAX] {
+            let result = server
+                .range_formatting(DocumentRangeFormattingParams {
+                    text_document: doc.clone(),
+                    range: Range::new(Position::new(line, 0), Position::new(line, 1)),
+                    options: params.options.clone(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            if line == last {
+                assert!(
+                    result.is_ok(),
+                    "valid last line {line} of {source:?}: {result:?}"
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.message.contains("outside the document"),
+                    "{source:?} {line}: {error}"
+                );
+            }
+        }
+    }
 }
-
 // Guards a partial preview and withheld counts having only a status flag.
 #[tokio::test]
 async fn partial_model_information_and_preview_name_the_missing_include() {

@@ -110,26 +110,46 @@ async fn macro_completion_reads_scanner_sites_even_when_expansion_fails() {
 }
 
 #[tokio::test]
-async fn macro_completion_replaces_the_name_from_leading_space_without_losing_space() {
-    let items = complete("@# |define x=1", "mod", None).await;
-    let include = items.iter().find(|item| item.label == "include").unwrap();
-    assert_eq!(include.insert_text.as_deref(), Some("include"));
-    assert_eq!(
-        include.text_edit,
-        Some(CompletionTextEdit::Edit(TextEdit {
-            range: Range::new(Position::new(0, 3), Position::new(0, 9)),
-            new_text: "include".into(),
-        }))
-    );
-    let items = complete("@#|  define x=1", "mod", None).await;
-    let include = items.iter().find(|item| item.label == "include").unwrap();
-    assert_eq!(
-        include.text_edit,
-        Some(CompletionTextEdit::Edit(TextEdit {
-            range: Range::new(Position::new(0, 2), Position::new(0, 10)),
-            new_text: "  include".into(),
-        }))
-    );
+async fn macro_completion_replaces_only_the_name_from_any_cursor_in_its_padded_prefix() {
+    // Applying an offered edit must preserve the scanner's leading space,
+    // the directive's operand and the preceding line, even after an error.
+    for (indent, name, arg, trigger) in [
+        ("", "define", " x=1", None),
+        (" \t", "INCLUDE", " \"a.inc\"", Some("#")),
+        ("\t", "d", "   x = 1", None),
+    ] {
+        for gap in ["", " ", "\t  "] {
+            let prefix = format!("{indent}@#");
+            let line = format!("{prefix}{gap}{name}{arg}");
+            for cursor in prefix.len()..=prefix.len() + gap.len() + name.len() {
+                let mut marked = line.clone();
+                marked.insert(cursor, '|');
+                let items = complete(&format!("@#error \"😀\"\r\n{marked}"), "mod", trigger).await;
+                assert!(!items.is_empty(), "{marked:?}");
+                for item in items {
+                    let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else {
+                        panic!("no replacement for {} at {marked:?}", item.label);
+                    };
+                    assert_eq!((edit.range.start.line, edit.range.end.line), (1, 1));
+                    let start = edit.range.start.character as usize;
+                    let end = edit.range.end.character as usize;
+                    assert!(
+                        start <= cursor && cursor <= end,
+                        "{marked:?} {:?}",
+                        edit.range
+                    );
+                    let mut applied = line.clone();
+                    applied.replace_range(start..end, &edit.new_text);
+                    assert_eq!(
+                        applied,
+                        format!("{prefix}{gap}{}{arg}", item.label),
+                        "{marked:?}"
+                    );
+                    assert_eq!(item.insert_text.as_deref(), Some(item.label.as_str()));
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]

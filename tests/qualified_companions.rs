@@ -383,3 +383,34 @@ async fn lsp_document_links_cover_full_qualified_names_in_utf16() {
         );
     }
 }
+
+#[test]
+fn changing_any_package_component_cannot_fall_back_to_the_leaf_file() {
+    // Dotted names used to resolve to the prefix or the bare function. Exercise
+    // each missing path component with competing files and a fresh overlay.
+    for depth in 1..=4 {
+        let fixture = Fixture::new();
+        let parts: Vec<_> = (1..=depth).map(|i| format!("pkg{i}")).collect();
+        let name = format!("{}.foo", parts.join("."));
+        let source =
+            format!("external_function(name={name},nargs=1); var y; model; y={name}(y(-1)); end;");
+        let root = fixture.file("model.mod", &source);
+        let path = fixture.file(&format!("+{}/foo.m", parts.join("/+")), "% actual");
+        fixture.file("foo.m", "% unrelated leaf");
+        fixture.file("pkg1.m", "% unrelated prefix");
+        let mut workspace = Workspace::new();
+        workspace.load_from_disk(&root).unwrap();
+        for change in 0..depth {
+            let mut alternative = parts.clone();
+            alternative[change] = "absent".to_string();
+            let other = format!("{}.foo", alternative.join("."));
+            workspace.update_document(root.to_str().unwrap(), source.replace(&name, &other));
+            let missing = records(&mut workspace, &root);
+            assert!(named(&missing, &other).path.is_none(), "{other}");
+            workspace.update_document(root.to_str().unwrap(), source.clone());
+            let restored = records(&mut workspace, &root);
+            assert_path(named(&restored, &name), &path);
+            assert_eq!(restored.len(), 1, "{restored:?}");
+        }
+    }
+}

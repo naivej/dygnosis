@@ -941,6 +941,67 @@ async fn numbers_keep_macro_static_local_removed_and_dimension_scopes() {
 }
 
 #[tokio::test]
+async fn shared_declaration_leaves_keep_the_kind_and_the_written_selection() {
+    // A single owner's group already names the declaration kind. Shared
+    // include leaves lose that heading and must carry the kind themselves.
+    for (n, nl) in [(1, "\n"), (5, "\r\n"), (21, "\n")] {
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        let child = url("names.inc");
+        let mut text = format!("// λ 😀{nl}");
+        let mut names = Vec::new();
+        for (kind, stem) in [("parameters", "p"), ("varexo", "e"), ("varexo_det", "d")] {
+            text.push_str(kind);
+            for i in 0..n {
+                let name = format!("{stem}{i}");
+                text.push(' ');
+                let start = text.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+                let line = text.matches('\n').count() as u32;
+                text.push_str(&name);
+                names.push((
+                    name.clone(),
+                    kind,
+                    Range::new(
+                        Position::new(line, start),
+                        Position::new(line, start + name.len() as u32),
+                    ),
+                ));
+            }
+            text.push(';');
+            text.push_str(nl);
+        }
+        open(server, &child, &text).await;
+        for owners in 1..=3 {
+            let root = url(&format!("owner{owners}.mod"));
+            open(
+                server,
+                &root,
+                "@#include \"names.inc\"\nvar y; model; y=p0+e0+d0; end;\n",
+            )
+            .await;
+            let rows = symbols(server, &child).await;
+            assert_eq!(server.known_model_roots(&child).len(), owners);
+            assert_local_tree(&rows, &text, None);
+            let mut flat = Vec::new();
+            all(&rows, &mut flat);
+            for (name, kind, range) in &names {
+                let mut found = flat.iter().filter(|row| &row.name == name);
+                let row = found
+                    .next()
+                    .unwrap_or_else(|| panic!("{owners} roots: missing {name}: {rows:?}"));
+                assert!(found.next().is_none(), "repeated {name}");
+                assert_eq!(row.selection_range, *range);
+                assert_eq!(
+                    row.detail.as_deref(),
+                    (owners > 1).then_some(*kind),
+                    "{owners} roots: {row:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn ownerless_and_shared_includes_never_choose_an_arbitrary_model() {
     let child = url("shared.inc");
     let a = url("a.mod");

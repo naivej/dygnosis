@@ -323,38 +323,44 @@ async fn rename_owned_include_names_use_saved_source_or_open_overlay() {
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn rename_unopened_include_keeps_the_open_roots_path_spelling() {
-    let fixture = Fixture::new();
-    let real = fixture.0.join("real");
-    fs::create_dir(&real).unwrap();
-    let child_text = "y=p;\n";
-    fs::write(real.join("child.inc"), child_text).unwrap();
-    let root_text = "var y;parameters p;model;\n@#include \"child.inc\"\nend;\n";
-    fs::write(real.join("root.mod"), root_text).unwrap();
-    let alias = fixture.0.join("alias");
-    link_directory(&alias, &real);
-    let root = Url::from_file_path(alias.join("root.mod")).unwrap();
-    let child = Url::from_file_path(alias.join("child.inc")).unwrap();
-    let canonical =
-        Url::from_file_path(fs::canonicalize(alias.join("child.inc")).unwrap()).unwrap();
-    assert_ne!(
-        child, canonical,
-        "the directory link must differ from the canonical include path"
-    );
-    let (service, _socket) = new_service();
-    open(service.inner(), &root, root_text, 1).await;
-    let changes = edits(
-        rename(service.inner(), &root, root_text, "p;", "rho")
-            .await
-            .unwrap(),
-    );
-    assert!(
-        changes.contains_key(&root) && changes.contains_key(&child),
-        "open root {root}; alias include {child}; canonical include {canonical}; edit URIs {:?}",
-        changes.keys().map(Url::as_str).collect::<Vec<_>>()
-    );
-    assert_eq!(apply(child_text, &changes[&child].1), "y=rho;\n");
+    for (alias_name, child_name) in [
+        ("alias", "child.inc"),
+        ("alias with spaces", "child file.inc"),
+        ("alias λ", "π.inc"),
+    ] {
+        let fixture = Fixture::new();
+        let real = fixture.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let child_text = "y=p;\n";
+        fs::write(real.join(child_name), child_text).unwrap();
+        let root_text = format!("var y;parameters p;model;\n@#include \"{child_name}\"\nend;\n");
+        let root_text = root_text.as_str();
+        fs::write(real.join("root.mod"), root_text).unwrap();
+        let alias = fixture.0.join(alias_name);
+        link_directory(&alias, &real);
+        let root = Url::from_file_path(alias.join("root.mod")).unwrap();
+        let child = Url::from_file_path(alias.join(child_name)).unwrap();
+        let canonical =
+            Url::from_file_path(fs::canonicalize(alias.join(child_name)).unwrap()).unwrap();
+        assert_ne!(
+            child, canonical,
+            "the directory link must differ from the canonical include path"
+        );
+        let (service, _socket) = new_service();
+        open(service.inner(), &root, root_text, 1).await;
+        let changes = edits(
+            rename(service.inner(), &root, root_text, "p;", "rho")
+                .await
+                .unwrap(),
+        );
+        assert!(
+            changes.contains_key(&root) && changes.contains_key(&child),
+            "open root {root}; alias include {child}; canonical include {canonical}; edit URIs {:?}",
+            changes.keys().map(Url::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(apply(child_text, &changes[&child].1), "y=rho;\n");
+    }
 }
-
 fn link_directory(link: &std::path::Path, target: &std::path::Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
@@ -421,11 +427,17 @@ async fn rename_rejects_ordinary_and_local_collisions_and_keyword_changes() {
 #[tokio::test]
 async fn rename_and_references_include_pac_discount_parameter() {
     let fixture = Fixture::new();
-    for option in ["discount", "Discount"] {
+    for (case, (option, prefix, newline)) in ["discount", "Discount", "DISCOUNT"]
+        .into_iter()
+        .flat_map(|option| {
+            [("", "\n"), ("/* λ🚀 */ ", "\r\n")].map(|(prefix, nl)| (option, prefix, nl))
+        })
+        .enumerate()
+    {
         let text = format!(
-            "parameters beta;\nbeta=.9;\npac_model(model_name=pac_y, {option}=beta);\nuser_params={{'beta'}};\n// beta\n"
-        );
-        let root = fixture.write(&format!("pac_{option}.mod"), &text);
+            "parameters beta;\nbeta=.9;\n{prefix}pac_model(model_name=pac_y, {option}=beta);\nuser_params={{'beta'}};\n// beta\n"
+        ).replace('\n',newline);
+        let root = fixture.write(&format!("pac_{case}.mod"), &text);
         let (service, _socket) = new_service();
         open(service.inner(), &root, &text, 1).await;
         let expected: Vec<_> = ["beta;", "beta=", "beta);"]
@@ -460,20 +472,25 @@ async fn rename_and_references_include_pac_discount_parameter() {
                 .unwrap()
                 .is_some()
         );
-        let changes = edits(
-            rename(service.inner(), &root, &text, "beta);", "betta")
-                .await
-                .expect("complete PAC discount Rename"),
-        );
-        assert_eq!(changes[&root].0, Some(1));
-        let expected_text = text
-            .replace("parameters beta;", "parameters betta;")
-            .replace("\nbeta=", "\nbetta=")
-            .replace(&format!("{option}=beta)"), &format!("{option}=betta)"));
-        assert_eq!(apply(&text, &changes[&root].1), expected_text);
+        for marker in ["beta;", "beta=", "beta);"] {
+            let changes = edits(
+                rename(service.inner(), &root, &text, marker, "betta")
+                    .await
+                    .expect("complete PAC discount Rename"),
+            );
+            assert_eq!(changes[&root].0, Some(1));
+            let expected_text = text
+                .replace("parameters beta;", "parameters betta;")
+                .replace("\nbeta=", "\nbetta=")
+                .replace(&format!("{option}=beta)"), &format!("{option}=betta)"));
+            assert_eq!(
+                apply(&text, &changes[&root].1),
+                expected_text,
+                "{option} {marker}"
+            );
+        }
     }
 }
-
 // Generated discounts cannot become editable literal sites. A known PAC-model
 // identity with the same spelling must remain separate from the parameter.
 #[tokio::test]

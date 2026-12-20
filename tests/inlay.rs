@@ -458,3 +458,32 @@ async fn disk_include_changes_revalidate_values_and_split_assignments_have_no_fa
     assert!(resolved.starts_with(&temporary) && resolved != temporary);
     std::fs::remove_dir_all(resolved).unwrap();
 }
+
+#[tokio::test]
+async fn one_conflicting_or_unknown_macro_copy_withholds_the_shared_hint() {
+    // Every copy contributes to the written site even when it has no
+    // numeric result. Agreement of only the first and last is insufficient.
+    let (service, _socket) = new_service();
+    let server = service.inner();
+    let root = uri("copy-agreement.mod");
+    for count in [2, 3, 7] {
+        for odd in 0..count {
+            for denominator in ["0", "2", "1"] {
+                let mut values = vec!["1"; count];
+                values[odd] = denominator;
+                let text = format!(
+                    "parameters p;\r\n@#for k in [{}]\r\n/* 😀 */ p=1/@{{k}};\r\n@#endfor\r\n",
+                    values.join(",")
+                );
+                open(server, &root, &text).await;
+                let rows = hints(server, &root, None).await;
+                if denominator == "1" {
+                    assert_eq!(labels(&rows), ["= 1"], "{text}");
+                    assert_eq!(rows[0].position.line, 2);
+                } else {
+                    assert!(rows.is_empty(), "{text} {rows:?}");
+                }
+            }
+        }
+    }
+}
