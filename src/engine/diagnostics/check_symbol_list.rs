@@ -34,6 +34,9 @@ impl Allowed {
 }
 
 pub fn check_symbol_list(model: &Model) -> Vec<Diagnostic> {
+    if model.command_symbols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     // `removeDuplicates` runs at parse, before `SymbolList::checkPass`. A
     // duplicate still warns after an auxiliary-name hit stops that list.
@@ -235,6 +238,41 @@ fn declared_names(model: &Model) -> HashSet<Name> {
             }
         }))
         .collect()
+}
+
+#[cfg(all(test, feature = "mcp-reuse"))]
+#[test]
+fn commands_without_a_symbol_list_skip_all_type_tables() {
+    // A bare command allocated sets for every final symbol type. Adding
+    // a list must still check its members and preserve duplicate warnings.
+    use crate::retained_memory::{Owner, Scope};
+    for n in [1, 47, 331] {
+        let names = (0..n)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let head = format!("var {names}; parameters alpha; stoch_simul(order=1,noprint)");
+        for (tail, codes) in [
+            (" x0 x0 other", vec!["W202", "E239"]),
+            (" AUX_ENDO_1 other", vec!["W186"]),
+            (" alpha", vec!["E240"]),
+            ("", Vec::new()),
+        ] {
+            let model = crate::parse(&format!("{head}{tail};"));
+            let owner = Owner::new();
+            let rows = {
+                let _scope = Scope::enter(owner.clone());
+                check_symbol_list(&model)
+            };
+            assert!(
+                rows.iter().map(|d| d.code.as_str()).eq(codes),
+                "{n} {tail} {rows:?}"
+            );
+            if tail.is_empty() {
+                assert_eq!(owner.peak_bytes(), Owner::new().peak_bytes(), "{n} symbols");
+            }
+        }
+    }
 }
 
 /// The name one `#` definition row binds: the identifier its left-hand side

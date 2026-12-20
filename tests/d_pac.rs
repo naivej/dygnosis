@@ -1329,3 +1329,62 @@ fn pac_models_run_transform_in_sorted_name_order() {
         );
     }
 }
+
+#[test]
+fn direct_pac_target_simplification_controls_which_refusal_wins() {
+    // A missing operator must not mask a malformed target. Cancelled terms
+    // must not turn a valid linear target into a nonlinear or extra-variable error.
+    let control = fixture("quiet_single_pac.mod");
+    for (a, b) in [("x", "y"), ("y", "x")] {
+        for coefficient in ["", "2*"] {
+            let mut cases = vec![
+                (format!("{coefficient}{a}+{b}"), None),
+                (format!("0*({a}*{b})+{coefficient}{a}+{b}"), None),
+                (format!("{a}*{b}-{a}*{b}+{coefficient}{a}+{b}"), None),
+                (
+                    format!("{coefficient}{a}+{b}+z"),
+                    Some("contains a variable (z)"),
+                ),
+                (
+                    format!("{a}-{a}+{coefficient}{b}"),
+                    Some("does not appear in the model equation"),
+                ),
+            ];
+            // E193 proves a direct product of two endogenous names. A
+            // nested product such as 2*x*y needs Dynare's transformation.
+            if coefficient.is_empty() {
+                cases.push((format!("{a}*{b}"), Some("is not of the right form")));
+            }
+            for (expression, reason) in cases {
+                for missing in [false, true] {
+                    let mut source = control
+                        .replace("[name='V'] v=x+y;", &format!("[name='V'] v={expression};"));
+                    if missing {
+                        source = source.replace("pac_expectation(p)+ez", "pac_expectation(q)+ez");
+                    }
+                    let diagnostics = analyze(&parse(&source));
+                    let target: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| matches!(d.code.as_str(), "E193" | "E449"))
+                        .collect();
+                    let expected = if reason.is_some() {
+                        Some("E193")
+                    } else {
+                        missing.then_some("E449")
+                    };
+                    assert_eq!(
+                        target.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                        expected.into_iter().collect::<Vec<_>>(),
+                        "{expression} missing={missing}: {diagnostics:?}"
+                    );
+                    if let Some(message) = reason {
+                        assert!(
+                            target[0].message.contains(message),
+                            "{expression}: {target:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

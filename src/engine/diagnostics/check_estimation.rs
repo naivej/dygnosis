@@ -24,16 +24,6 @@ const E232_MSG: &str = "The filter_algorithm=gmf option is incompatible with dis
 const E234_MSG: &str =
     "both the 'prior_function' and 'posterior_function' commands require the 'function' option";
 
-/// True when a `data` statement carrying `file` or `series` is written **before**
-/// `at`. 7.1 sets that flag when the statement's own check pass runs, and the
-/// `estimation` pass reads it in file order.
-fn data_statement_before(model: &Model, at: u32) -> bool {
-    model
-        .data_statements
-        .iter()
-        .any(|stmt| stmt.span.start < at && stmt.has_file_or_series())
-}
-
 pub fn check_estimation(model: &Model) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let weight_in_est = has_dsge_prior_weight(model);
@@ -61,15 +51,40 @@ pub fn check_estimation(model: &Model) -> Vec<Diagnostic> {
     if let Some(span) = e226_span(model) {
         push(&mut out, span, "E226", E226_MSG);
     }
-    for stmt in &model.estimation_statements {
+    // Dynare 7.2 checks estimation against the first executed data command
+    // with a file or series. Both positions below are active parser indices.
+    // Their written byte offsets can coincide or run backwards in a loop.
+    let data = model.estimation_statements.first().and_then(|_| {
+        model
+            .data_statements
+            .iter()
+            .find(|row| row.has_file_or_series())
+    });
+    let estimations = model.fact_receipts.get("estimation_data");
+    for (index, stmt) in model.estimation_statements.iter().enumerate() {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
         if stmt.has_datafile {
             continue;
         }
-        if data_statement_before(model, stmt.span.start) {
-            continue;
+        if let Some(data) = data {
+            let earlier = estimations
+                .and_then(|rows| rows.get(index))
+                .filter(|receipt| {
+                    model
+                        .expanded_tokens
+                        .get(receipt.parse_order)
+                        .is_some_and(|token| token.span == stmt.span)
+                })
+                .zip(data.options.first())
+                .map_or_else(
+                    || data.span.start < stmt.span.start,
+                    |(receipt, option)| option.active_tokens.start < receipt.parse_order,
+                );
+            if earlier {
+                continue;
+            }
         }
         push(&mut out, stmt.span, "E227", E227_MSG);
     }

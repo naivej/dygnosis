@@ -438,6 +438,13 @@ fn valid_var_discount(model: &Model, expression: &WrittenExpression) -> bool {
 
 /// PAC target fields and the independent deterministic-trend warning.
 pub fn check_check(model: &Model) -> Vec<Diagnostic> {
+    check_check_with_usage(model, &std::cell::OnceCell::new())
+}
+
+pub(crate) fn check_check_with_usage<'a>(
+    model: &'a Model,
+    usage: &std::cell::OnceCell<super::usage::Usage<'a>>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut target_infos: BTreeMap<&str, Vec<&crate::engine::language::model::PacTargetInfoBlock>> =
         BTreeMap::new();
@@ -589,7 +596,7 @@ pub fn check_check(model: &Model) -> Vec<Diagnostic> {
     // implicit exogenous in Dynare. If the main model never uses it, checkPass
     // refuses with the existing unused-exogenous sentence. PAC growth (both
     // option and component row) exempts its exogenous names from that check.
-    let unused = unused_implicit_exogenous(model);
+    let unused = unused_implicit_exogenous(model, usage);
     if let Some((_, span)) = unused.first() {
         let names = unused
             .iter()
@@ -627,7 +634,13 @@ pub fn check_check(model: &Model) -> Vec<Diagnostic> {
     out
 }
 
-fn unused_implicit_exogenous(model: &Model) -> Vec<(Name, Span)> {
+fn unused_implicit_exogenous<'a>(
+    model: &'a Model,
+    shared: &std::cell::OnceCell<super::usage::Usage<'a>>,
+) -> Vec<(Name, Span)> {
+    if model.semi_structural_commands.is_empty() && model.pac_target_info.is_empty() {
+        return Vec::new();
+    }
     let mut declared: HashSet<Name> = model
         .endogenous
         .iter()
@@ -646,7 +659,7 @@ fn unused_implicit_exogenous(model: &Model) -> Vec<(Name, Span)> {
             declared.extend(model.exprs.walk_idents(lhs).map(|reference| reference.name));
         }
     }
-    let usage = crate::engine::diagnostics::usage::Usage::new(model);
+    let usage = shared.get_or_init(|| super::usage::Usage::new(model));
     let exempt = usage.exogenous_exemptions();
     let used_in_model = usage.model_names();
     let mut expressions = Vec::new();

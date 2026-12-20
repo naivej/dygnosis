@@ -1116,3 +1116,53 @@ fn legal_syntax_neighbours_stay_quiet() {
         assert!(errors.is_empty(), "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn reordering_moment_options_cannot_change_which_requirement_fails_first() {
+    // A later option check used to mask missing setup. Cross method, data,
+    // analytic and filter switches, with both orders of the written options.
+    for method in [None, Some("SMM"), Some("GMM"), Some("IRF_MATCHING")] {
+        for mask in 0..16 {
+            let mut options = Vec::new();
+            if let Some(name) = method {
+                options.push(format!("mom_method={name}"));
+            }
+            for (i, option) in [
+                "datafile='d.csv'",
+                "analytic_jacobian",
+                "hp_filter=100",
+                "bandpass_filter",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if mask & (1 << i) != 0 {
+                    options.push(option.to_string());
+                }
+            }
+            let failure = match method {
+                None => Some("E382"),
+                Some("GMM" | "SMM") if mask & 1 == 0 => Some("E383"),
+                Some("IRF_MATCHING" | "SMM") if mask & 2 != 0 => Some("E384"),
+                _ if mask & 12 == 12 => Some("E385"),
+                _ => None,
+            };
+            for _ in 0..2 {
+                let args = if options.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", options.join(", "))
+                };
+                let source = format!("{}method_of_moments{args};", head());
+                let got = analyze(&parse(&source));
+                let codes: Vec<_> = got
+                    .iter()
+                    .map(|d| d.code.as_str())
+                    .filter(|code| matches!(*code, "E382" | "E383" | "E384" | "E385" | "E001"))
+                    .collect();
+                assert_eq!(codes, failure.as_slice(), "{source} {got:?}");
+                options.reverse();
+            }
+        }
+    }
+}

@@ -18,7 +18,7 @@
 //! constants, and only `0` is their zero), and `*` walks the operand their node
 //! list holds first, which puts a constant before a variable.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::diagnostics::{Diagnostic, Severity};
@@ -44,7 +44,6 @@ const METHODS: &[&str] = &["GMM", "SMM", "IRF_MATCHING"];
 
 /// The one refusal this family's run would print, or none.
 pub fn check_mom(model: &Model) -> Vec<Diagnostic> {
-    let ctx = Ctx::new(model);
     let mut units: Vec<Unit> = Vec::new();
     let mut seq = 0u32;
     for syn in &model.mom_syntax {
@@ -59,7 +58,8 @@ pub fn check_mom(model: &Model) -> Vec<Diagnostic> {
             err(syn.span, "E001", syn.message.clone()),
         );
     }
-    collect_mom_statements(&ctx, &mut units, &mut seq);
+    collect_mom_statements(model, &mut units, &mut seq);
+    let ctx = Ctx::new(model);
     collect_matched_moments(&ctx, &mut units, &mut seq);
     collect_matched_irfs(&ctx, &mut units, &mut seq);
     collect_matched_irfs_weights(&ctx, &mut units, &mut seq);
@@ -67,7 +67,7 @@ pub fn check_mom(model: &Model) -> Vec<Diagnostic> {
     if let Some(unit) = units.into_iter().min_by_key(|u| (u.at, u.order, u.seq)) {
         return vec![unit.diag];
     }
-    check_statements(&ctx)
+    check_statements(model)
 }
 
 /// Pure Parse callbacks. Check-only method requirements remain in
@@ -84,7 +84,6 @@ pub(crate) fn parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
     {
         return Vec::new();
     }
-    let ctx = Ctx::new(model);
     let mut out: Vec<_> = model
         .mom_syntax
         .iter()
@@ -146,6 +145,7 @@ pub(crate) fn parse_refusals(model: &Model) -> Vec<(Diagnostic, usize)> {
             ));
         }
     }
+    let ctx = Ctx::new(model);
     for callback in &model.moment_name_callbacks {
         if crate::engine::control::cancelled() {
             return Vec::new();
@@ -255,8 +255,8 @@ fn err(span: Span, code: &str, message: impl Into<String>) -> Diagnostic {
 
 /// The shapes P-mom recorded but the grammar has no production for: an empty
 /// `(…)`, and a `mom_method` whose value is not one of the three bare methods.
-fn collect_mom_statements(ctx: &Ctx<'_>, units: &mut Vec<Unit>, seq: &mut u32) {
-    for stmt in &ctx.model.mom_statements {
+fn collect_mom_statements(model: &Model, units: &mut Vec<Unit>, seq: &mut u32) {
+    for stmt in &model.mom_statements {
         if crate::engine::control::cancelled() {
             return;
         }
@@ -810,6 +810,13 @@ impl Folded {
 struct Ctx<'a> {
     context: Cell<Option<SymbolContext>>,
     model: &'a Model,
+    // A recorded callback can answer from its own symbol context. Only a
+    // matched-moment product walk consumes the expression node order.
+    symbols: OnceCell<Symbols>,
+    nodes: OnceCell<NodeOrder>,
+}
+
+struct Symbols {
     endogenous: HashSet<Name>,
     exogenous: HashSet<Name>,
     deterministic_exogenous: HashSet<Name>,
@@ -817,6 +824,9 @@ struct Ctx<'a> {
     /// `#name` model-locals, a symbol type of their own: they are legal in the
     /// model tree and refused by the walk on their type.
     model_locals: HashSet<Name>,
+}
+
+struct NodeOrder {
     /// Where each `(name, timing)` first appears, standing in for their node
     /// order: their tree creates a node the first time the file mentions it.
     order: HashMap<(Name, i32), u32>,
@@ -831,8 +841,8 @@ const THREE_INDEX: u32 = 3;
 /// The first index a value created while reading the file can hold.
 const FIRST_FREE_INDEX: u32 = 4;
 
-impl<'a> Ctx<'a> {
-    fn new(model: &'a Model) -> Self {
+impl Symbols {
+    fn new(model: &Model) -> Self {
         let endogenous: HashSet<Name> = model.endogenous.iter().map(|d| d.name).collect();
         let exogenous: HashSet<Name> = model.exogenous.iter().map(|d| d.name).collect();
         let deterministic_exogenous: HashSet<Name> = model
@@ -861,7 +871,18 @@ impl<'a> Ctx<'a> {
         // An external function name is in their symbol table too, so a name slot
         // reports its type sentence rather than `Unknown symbol`.
         declared.extend(model.external_function_names.iter().copied());
+        Self {
+            endogenous,
+            exogenous,
+            deterministic_exogenous,
+            declared,
+            model_locals,
+        }
+    }
+}
 
+impl NodeOrder {
+    fn new(model: &Model) -> Self {
         // A name's node is created where the file first writes it, in token
         // order. Sorting the expression arena's identifiers by position mirrors
         // that closely enough to order two operands of one product.
@@ -894,23 +915,35 @@ impl<'a> Ctx<'a> {
             });
         }
         Self {
-            context: Cell::new(None),
-            model,
-            endogenous,
-            exogenous,
-            deterministic_exogenous,
-            declared,
-            model_locals,
             order,
             next_index: Cell::new(next),
         }
+    }
+}
+
+impl<'a> Ctx<'a> {
+    fn new(model: &'a Model) -> Self {
+        Self {
+            context: Cell::new(None),
+            model,
+            symbols: OnceCell::new(),
+            nodes: OnceCell::new(),
+        }
+    }
+
+    fn symbols(&self) -> &Symbols {
+        self.symbols.get_or_init(|| Symbols::new(self.model))
+    }
+
+    fn nodes(&self) -> &NodeOrder {
+        self.nodes.get_or_init(|| NodeOrder::new(self.model))
     }
 
     fn declared(&self, name: Name) -> bool {
         if let Some(context) = self.context.get() {
             return self.model.symbol_kind_in_context(name, context).is_some();
         }
-        self.declared.contains(&name)
+        self.symbols().declared.contains(&name)
     }
 
     /// Endogenous as of `at`: a later `model_remove` has not run yet.
@@ -919,7 +952,7 @@ impl<'a> Ctx<'a> {
             return self.model.symbol_kind_in_context(name, context) == Some("var")
                 && !self.model.heterogeneous_in_context(name, context);
         }
-        self.endogenous.contains(&name) || self.model.surgery_exit_after(name, 0)
+        self.symbols().endogenous.contains(&name) || self.model.surgery_exit_after(name, 0)
     }
 
     /// A plain `varexo`. The parser records a `varexo_det` name in both lists, so
@@ -929,7 +962,8 @@ impl<'a> Ctx<'a> {
             return self.model.symbol_kind_in_context(name, context) == Some("varexo")
                 && !self.model.heterogeneous_in_context(name, context);
         }
-        self.exogenous.contains(&name) && !self.deterministic_exogenous.contains(&name)
+        let symbols = self.symbols();
+        symbols.exogenous.contains(&name) && !symbols.deterministic_exogenous.contains(&name)
     }
 
     fn deterministic_exogenous(&self, name: Name) -> bool {
@@ -937,7 +971,7 @@ impl<'a> Ctx<'a> {
             return self.model.symbol_kind_in_context(name, context) == Some("varexo_det")
                 && !self.model.heterogeneous_in_context(name, context);
         }
-        self.deterministic_exogenous.contains(&name)
+        self.symbols().deterministic_exogenous.contains(&name)
     }
 
     fn syntax_in(&self, block: Span) -> bool {
@@ -950,7 +984,7 @@ impl<'a> Ctx<'a> {
     /// An expression outside `model`: a `#` local, a trend, an external function
     /// used as a name, or a parenthesized declared variable. A parameter is legal.
     fn outside_expr(&self, id: ExprId) -> Option<Diagnostic> {
-        outside_model_expression_with_locals(self.model, id, &self.model_locals)
+        outside_model_expression_with_locals(self.model, id, &self.symbols().model_locals)
     }
 
     fn source(&self, span: Span) -> &str {
@@ -1082,6 +1116,7 @@ impl<'a> Ctx<'a> {
                 name: *name,
                 timing: *timing,
                 index: self
+                    .nodes()
                     .order
                     .get(&(*name, *timing))
                     .copied()
@@ -1121,8 +1156,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn fresh_index(&self) -> u32 {
-        let index = self.next_index.get();
-        self.next_index.set(index + 1);
+        let next = &self.nodes().next_index;
+        let index = next.get();
+        next.set(index + 1);
         index
     }
 
@@ -1574,9 +1610,9 @@ fn has_lead(model: &Model, expr: ExprId) -> bool {
 /// The four `method_of_moments` sentences, in their `checkPass` order. Their two
 /// analytic flags are sticky across statements, so an earlier GMM statement
 /// silences a later `analytic_*` one.
-fn check_statements(ctx: &Ctx<'_>) -> Vec<Diagnostic> {
+fn check_statements(model: &Model) -> Vec<Diagnostic> {
     let mut gmm = false;
-    for stmt in &ctx.model.mom_statements {
+    for stmt in &model.mom_statements {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
@@ -1643,6 +1679,82 @@ fn has_flag(stmt: &MomStatement, name: &str) -> bool {
 #[cfg(test)]
 mod parse_receipt_tests {
     use super::*;
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn standalone_method_checks_do_not_order_unrelated_equations() {
+        // A model with no moment blocks used to sort every identifier for
+        // a product walk, even when only the method options were checked.
+        use crate::retained_memory::{Owner, Scope};
+        for n in [1, 37, 397] {
+            let terms = (1..=n)
+                .map(|i| format!("y(-{i})"))
+                .collect::<Vec<_>>()
+                .join("+");
+            for (command, code) in [
+                ("", None),
+                ("method_of_moments;", Some("E382")),
+                ("method_of_moments(mom_method=GMM);", Some("E383")),
+                ("method_of_moments(mom_method=IRF_MATCHING);", None),
+            ] {
+                let model = crate::parse(&format!("var y; model; y={terms}; end; {command}"));
+                assert_eq!(model.mom_statements.is_empty(), command.is_empty());
+                let owner = Owner::new();
+                let rows = {
+                    let _scope = Scope::enter(owner.clone());
+                    assert!(parse_refusals(&model).is_empty());
+                    check_mom(&model)
+                };
+                assert!(
+                    rows.iter().map(|d| d.code.as_str()).eq(code),
+                    "{n} {command} {rows:?}"
+                );
+                assert!(
+                    owner.peak_bytes() <= 4096,
+                    "{} bytes for {n} terms and {command}",
+                    owner.peak_bytes()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-reuse")]
+    #[test]
+    fn irf_counts_do_not_index_ordinary_expression_nodes() {
+        // A row with unequal period and value counts needs its original
+        // receipt even in a long model, but no matched-moment product walk.
+        use crate::retained_memory::{Owner, Scope};
+        for n in [1, 37, 397] {
+            let terms = (1..=n)
+                .map(|i| format!("y(-{i})"))
+                .collect::<Vec<_>>()
+                .join("+");
+            for values in ["1", "1 2"] {
+                let model = crate::parse(&format!(
+                    "var y;varexo e;model;y={terms}+e;end;matched_irfs;var y;varexo e;periods 1 2;values {values};end;"
+                ));
+                let owner = Owner::new();
+                let (receipts, rows) = {
+                    let _scope = Scope::enter(owner.clone());
+                    (parse_refusals(&model), check_mom(&model))
+                };
+                let expected = (values == "1").then_some("E390");
+                assert!(
+                    receipts.iter().map(|(d, _)| d.code.as_str()).eq(expected),
+                    "{receipts:?}"
+                );
+                assert!(
+                    rows.iter().map(|d| d.code.as_str()).eq(expected),
+                    "{rows:?}"
+                );
+                assert!(
+                    owner.peak_bytes() <= 8192,
+                    "{} bytes for {n} terms",
+                    owner.peak_bytes()
+                );
+            }
+        }
+    }
 
     #[test]
     fn moment_receipts_keep_stage_and_callback_order() {
