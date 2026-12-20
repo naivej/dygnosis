@@ -1041,3 +1041,41 @@ test("SCM contribution enables explicit resource selection independently of the 
   assert.match(scm.when, /scmProvider == git/); assert.match(scm.when, /resourceExtname/); assert.match(scm.when, /resourcePath in dygnosis\.knownIncludedPaths/);
   assert.equal(scm.when.includes("dygnosis.changesContext"), false); assert.equal(scm.when.includes("inc"), false, "include eligibility comes from proven paths rather than an extension list");
 });
+
+test("source rounds omit only a confirmed Git tree and retry an evicted manifest without repinning", async t => {
+  // The comparison must keep its acquired bodies and original Working
+  // revision, including when another editor takes the server's tree slot.
+  for (const mode of ["legacy", "declined", "reuse", "evicted"]) {
+    const { host, service, vscode, git, token } = createHost();
+    const { HistoricalSources } = load("history_sources", vscode);
+    const history = new HistoricalSources(async () => "unused");
+    t.after(() => history.dispose());
+    const { captureComparison } = load("snapshot_compare", vscode);
+    if (mode !== "legacy") service.client.initializeResult.capabilities.experimental.dygnosis.compareModelSnapshots.reuse_manifests = true;
+    let calls = 0, first;
+    host.engine = (_command, [request, options]) => {
+      if (++calls === 1) {
+        first = request;
+        assert.ok(first.before.manifest["computed.data"]);
+        assert.equal(options?.reuse_manifests, mode === "legacy" ? undefined : true);
+        return { state: "needs_sources", manifest_id: mode === "declined" ? undefined : "lease",
+          requests: [{ side: "before", input_id: request.before.input_id, file_keys: ["computed.data"] }] };
+      }
+      const reused = calls === 2 && (mode === "reuse" || mode === "evicted");
+      assert.deepEqual(request.after, first.after);
+      assert.deepEqual(request.before, {
+        ...first.before, manifest: reused ? {} : first.before.manifest,
+        sources: { ...first.before.sources, "computed.data": { kind: "text", text: "// 😀 computed.data\nmodel; y=1; end;\n" } },
+      });
+      if (reused) {
+        assert.equal(options.reuse_manifests, "lease");
+        if (mode === "evicted") return { state: "needs_manifests" };
+      }
+      return snapshotResponse(request);
+    };
+    const result = await captureComparison(service, async () => git, history, comparison(), token());
+    assert.equal(calls, mode === "evicted" ? 3 : 2);
+    assert.deepEqual(host.loaded, ["computed.data"]);
+    assert.equal(result.snapshot.complete, true);
+  }
+});

@@ -7,7 +7,7 @@ const path = require("node:path");
 const childProcess = require("node:child_process");
 const { Buffer } = require("node:buffer");
 const { pathToFileURL } = require("node:url");
-const { GitSources, GitSourceError, parseTreeManifest } = require(compiledModule("git_source"));
+const { GitSources, GitSourceError, GitBlobReader, parseTreeManifest } = require(compiledModule("git_source"));
 const { decodeGitDocument, decodeGitText, normalizeGitText } = require(compiledModule("git_provenance"));
 
 function fileUri(file) {
@@ -272,13 +272,14 @@ test("NUL manifests and source decoding preserve exact Git keys and Rust text ru
   assert.equal(decodeGitText(Buffer.from([0xe9, 0x0d, 0x41])), "é\nA");
 });
 
-test("concurrent history and refs share a pending ref read only in the same cancellation scope", async () => {
+test("concurrent history and refs share a pending ref read only in the same cancellation scope", async t => {
   // Guards duplicate ref scans in the unified picker without caching stale refs or coupling cancellation.
   let release, reads = 0;
   const pending = new Promise(resolve => { release = resolve; });
-  const repo = { rootUri: fileUri(process.cwd()), getRefs: () => { ++reads; return pending; } };
+  const folder = await temporaryFolder(t);
+  git(folder, "init", "-b", "main");
+  const repo = { rootUri: fileUri(folder), getRefs: () => { ++reads; return pending; } };
   const sources = new GitSources({ git: { path: "git" }, repositories: [repo] }, fileUri);
-  sources.resolve = async () => { throw new GitSourceError("no_head", "Empty repository"); };
   const signal = new globalThis.AbortController().signal;
   const history = sources.history(repo, undefined, signal), refs = sources.refs(repo, signal);
   assert.equal(reads, 1);
@@ -292,4 +293,289 @@ test("concurrent history and refs share a pending ref read only in the same canc
   const left = sources.refs(repo, new globalThis.AbortController().signal), right = sources.refs(repo, new globalThis.AbortController().signal);
   assert.equal(reads, 4, "independent cancellation scopes do not share pending reads");
   finish(); await Promise.all([left, right]);
+});
+
+test("picker reads commit metadata once per page or ref set and preserves every alias", async t => {
+  // A separate revision lookup per row made opening history take seconds.
+  // The displayed parent, tag target, timestamp and multiline title must
+  // still come from the same fixed local commit after aliases move.
+  const { folder, initial, second, repository: repo } = await fixture(t);
+  const ids = [initial, second];
+  for (let i = 0; i < 6; ++i) {
+    git(folder, "commit", "--allow-empty", "-m", "change λ " + i, "-m", "line 1\nline 2");
+    ids.push(git(folder, "rev-parse", "HEAD"));
+    git(folder, "branch", "branch-" + i, ids[i % 2]);
+    git(folder, "tag", "tag-" + i, ids.at(-1));
+  }
+  const expected = new Map();
+  for (const hash of git(folder, "rev-list", "HEAD").split("\n")) expected.set(hash, await repo.getCommit(hash));
+  const expectedRow = (entry, hash, ref) => {
+    const known = expected.get(hash);
+    assert.equal(entry.hash, hash);
+    assert.equal(entry.requested_ref, ref);
+    assert.deepEqual(entry.parents, known.parents);
+    assert.equal(entry.message, known.message);
+    assert.deepEqual(entry.commitDate, known.commitDate);
+  };
+  let reads = 0;
+  const getCommit = repo.getCommit, spawn = childProcess.spawn;
+  repo.getCommit = ref => { ++reads; return getCommit(ref); };
+  childProcess.spawn = (...args) => { ++reads; return spawn(...args); };
+  t.after(() => { childProcess.spawn = spawn; });
+  for (const size of [2, 5, 32]) {
+    const { sources } = service(folder, { historyPage: size });
+    const commits = [];
+    let cursor;
+    do {
+      reads = 0;
+      const page = await sources.history(repo, cursor);
+      assert.ok(reads <= (cursor ? 1 : 2), `${reads} Git reads for ${page.commits.length} commits`);
+      commits.push(...page.commits);
+      cursor = page.next;
+    } while (cursor);
+    assert.deepEqual(commits.map(row => row.hash), [...expected.keys()]);
+    for (const row of commits) expectedRow(row, row.hash, row.hash);
+    // A chosen row already pins a full ID. Verify it and read its metadata
+    // together, even if a different branch now points at the same object.
+    const selected = commits[size % commits.length].hash;
+    reads = 0;
+    expectedRow(await sources.resolve(repo, selected), selected, selected);
+    assert.equal(reads, 1, "resolving a pinned commit repeated the Git read");
+    git(folder, "branch", "-f", "branch-0", ids[size % ids.length]);
+    const names = await repo.getRefs({ count: 1024 });
+    reads = 0;
+    const refs = await sources.refs(repo);
+    assert.ok(reads <= 2, `${reads} Git reads for ${names.length} refs`);
+    assert.deepEqual(refs.map(row => row.name).sort(), names.map(row => row.name).sort());
+    for (const { name, revision } of refs) {
+      const hash = name === "refs/tags/release-one" ? initial : names.find(row => row.name === name).commit;
+      expectedRow(revision, hash, name);
+    }
+  }
+});
+
+test("interleaved pickers reuse only their own pending read until a failure or success", async () => {
+  // A second picker used to evict the first picker's still usable ref read.
+  // Neither its cancellation nor a transient failure may affect a retry.
+  for (const size of [2, 3, 7]) {
+    const releases = [];
+    const repo = { rootUri: fileUri(process.cwd()), getRefs: () => new Promise((resolve, reject) =>
+      releases.push({ resolve, reject })) };
+    const sources = new GitSources({ git: { path: "git" }, repositories: [repo] }, fileUri);
+    const controllers = Array.from({ length: size }, () => new globalThis.AbortController());
+    const reads = [...controllers, ...controllers.slice().reverse()].map(controller => sources.refs(repo, controller.signal));
+    controllers.at(-1).abort();
+    const settled = Promise.allSettled(reads);
+    for (const [i, gate] of releases.entries()) {
+      if (i === 0) gate.reject(new Error("try again"));
+      else gate.resolve([]);
+    }
+    const results = await settled;
+    assert.equal(releases.length, size);
+    for (let i = 0; i < size; ++i) {
+      for (const item of [results[i], results[2 * size - i - 1]]) {
+        if (i === 0) assert.match(item.reason.message, /try again/);
+        else if (i === size - 1) assert.equal(item.reason.code, "cancelled");
+        else assert.deepEqual(item.value, []);
+      }
+    }
+    const retry = sources.refs(repo, controllers[0].signal);
+    assert.equal(releases.length, size + 1);
+    releases.at(-1).resolve([]);
+    assert.deepEqual(await retry, []);
+  }
+});
+
+test("metadata overflow and nested tags preserve local commits without truncating labels", async t => {
+  // One large message or a tag of a tag must not corrupt another choice.
+  const { folder, repository: repo, sources, initial } = await fixture(t);
+  const message = path.join(folder, "message.txt");
+  const ids = [];
+  for (const label of ["α", "😀", "model"]) {
+    await fs.writeFile(message, label + "\n\n" + "x".repeat(720 * 1024));
+    git(folder, "commit", "--allow-empty", "-F", message);
+    ids.push(git(folder, "rev-parse", "HEAD"));
+    git(folder, "tag", "large-" + ids.length);
+  }
+  git(folder, "-c", "advice.nestedTag=false", "tag", "-a", "nested", "-m", "tag of tag", "release-one");
+  const history = await sources.history(repo);
+  const refs = await sources.refs(repo);
+  assert.equal(refs.find(row => row.name === "refs/tags/nested").revision.hash, initial);
+  for (const hash of ids) {
+    const expected = await repo.getCommit(hash);
+    assert.equal(history.commits.find(row => row.hash === hash).message, expected.message);
+    assert.equal(refs.find(row => row.revision.hash === hash).revision.message, expected.message);
+  }
+});
+
+test("deep ref sets keep pinned history order across the Windows command length boundary", async t => {
+  // A page cursor can carry up to one tip per advertised ref and HEAD.
+  // A single oversized command used to fail before Git saw the revisions.
+  const { second, renamed, initial, repository: repo, sources } = await fixture(t);
+  for (const count of [3, 600, 1024]) {
+    const commits = Array.from({ length: count }, (_, i) => [second, renamed, initial][i % 3]);
+    for (const offset of [0, 1]) {
+      const page = await sources.history(repo, { commits, offset });
+      assert.deepEqual(page.commits.map(row => row.hash), [renamed, second, initial].slice(offset));
+    }
+    commits[commits.length - 1] += "\n";
+    await assert.rejects(sources.history(repo, { commits, offset: 0 }), e => e.code === "invalid_revision");
+  }
+});
+
+test("one comparison reads only its requested blobs across rounds and pinned commits", async t => {
+  // The engine discovers one active include at a time. Each round must
+  // consume one framed result without restarting Git or reading neighbours.
+  const { initial, second, sources, repository: repo } = await fixture(t);
+  const commits = await Promise.all([initial, second].map(hash => sources.resolve(repo, hash)));
+  const children = [], nativeSpawn = childProcess.spawn;
+  childProcess.spawn = (command, args, options) => {
+    const child = nativeSpawn(command, args, options);
+    if (args.includes("cat-file")) {
+      assert.equal(options.env.GIT_NO_LAZY_FETCH, "1");
+      assert.equal(options.env.GIT_TERMINAL_PROMPT, "0");
+      assert.equal(options.shell, false);
+      children.push(child);
+    }
+    return child;
+  };
+  t.after(() => { childProcess.spawn = nativeSpawn; });
+  const reader = new GitBlobReader();
+  try {
+    for (const [index, commit] of commits.entries()) {
+      const capture = await sources.capture(repo, commit, "main.mod", undefined, reader);
+      assert.match(capture.source("main.mod").text, /😀 café/);
+      for (const key of ["__proto__", "includes/part.data", "__proto__"]) await capture.load([key]);
+      assert.equal(capture.source("__proto__").text, "a valid Git filename\n");
+      assert.equal(capture.source("includes/part.data").text, "model; y = " + (index + 1) + "; end;\n");
+      assert.equal(capture.source("includes/Unused.data").code, "source_not_loaded");
+      assert.equal(capture.stats.blobReads, index === 0 ? 3 : 1);
+    }
+    assert.equal(children.length, 1);
+  } finally {
+    await reader.close();
+  }
+  assert.ok(children.every(child => child.exitCode !== null || child.signalCode !== null));
+});
+
+test("historical capture resumes at an object boundary after cancellation and size refusals", async t => {
+  // Newlines, zero bytes and multi-chunk reads must leave the next header
+  // untouched. A stopped or excessive read cannot publish a partial body.
+  const { folder, repository: repo } = await fixture(t);
+  const sizes = [0, 1, 65535, 65536, 65537, 262144, 262145, 9];
+  const bytes = count => Buffer.from("a\0\nbc".repeat(Math.ceil(count / 5)).slice(0, count));
+  await Promise.all(sizes.map(n => fs.writeFile(path.join(folder, n + ".inc"), bytes(n))));
+  git(folder, "add", "."); git(folder, "commit", "-m", "variable size sources");
+  const { sources } = service(folder, { blobBytes: 262144 });
+  const reader = new GitBlobReader();
+  try {
+    const capture = await sources.capture(repo, await sources.resolve(repo, "HEAD"), "renamed.mod", undefined, reader);
+    for (const size of sizes) {
+      const key = size + ".inc";
+      if (size === 65536 || size === 262144) {
+        const controller = new globalThis.AbortController();
+        const pending = capture.load([key], controller.signal);
+        controller.abort();
+        await assert.rejects(pending, { code: "cancelled" });
+        assert.equal(capture.source(key).code, "source_not_loaded");
+      }
+      await capture.load([key]);
+      if (size > sources.limits.blobBytes) assert.equal(capture.source(key).code, "capture_limit");
+      else assert.deepEqual(capture.source(key), { kind: "text", text: bytes(size).toString() });
+    }
+    assert.equal(capture.stats.blobReads, sizes.length);
+  } finally {
+    await reader.close();
+  }
+});
+
+// The extension host can inherit overrides from an unrelated Git invocation.
+// Neither manifest discovery nor ordinary or batched blob reads may follow it.
+test("the selected repository owns historical objects despite inherited Git overrides", async t => {
+  const { folder, initial, repository: repo, sources } = await fixture(t);
+  const other = await temporaryFolder(t);
+  git(other, "init", "-b", "main");
+  const control = await sources.resolve(repo, initial);
+  const gitDir = path.join(other, ".git");
+  const prior = { ...process.env };
+  const redirects = {
+    GIT_DIR: gitDir, GIT_WORK_TREE: other, GIT_INDEX_FILE: path.join(gitDir, "index"),
+    GIT_COMMON_DIR: gitDir, GIT_OBJECT_DIRECTORY: path.join(gitDir, "objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(gitDir, "objects"),
+  };
+  const reader = new GitBlobReader();
+  try {
+    Object.assign(process.env, redirects);
+    for (const pipe of [undefined, reader]) {
+      sources.clear();
+      const capture = await sources.capture(repo, control, "main.mod", undefined, pipe);
+      await capture.load(["includes/part.data"]);
+      assert.equal(capture.source("includes/part.data").text, "model; y = 1; end;\n");
+    }
+    // An object visible only through a caller's alternate must stay absent.
+    for (const name of Object.keys(redirects)) delete process.env[name];
+    process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(folder, ".git", "objects");
+    const foreign = service(other);
+    await assert.rejects(foreign.sources.capture(foreign.repository, control, "main.mod"), GitSourceError);
+  } finally {
+    for (const name of Object.keys(redirects)) {
+      if (prior[name] === undefined) delete process.env[name]; else process.env[name] = prior[name];
+    }
+    await reader.close();
+  }
+});
+
+test("concurrent captures share pinned reads within a cancellation scope and charge each object once", async t => {
+  const { folder, initial, repository: repo, sources } = await fixture(t);
+  const commit = await sources.resolve(repo, initial);
+  const calls = [], spawn = childProcess.spawn;
+  childProcess.spawn = (command, args, options) => {
+    calls.push(args[2]);
+    return spawn(command, args, options);
+  };
+  t.after(() => { childProcess.spawn = spawn; });
+  const expected = {
+    blobEntries: 1, blobBytes: childProcess.execFileSync("git", ["-C", folder, "show", initial + ":main.mod"]).length,
+    manifestEntries: 1, manifestBytes: childProcess.execFileSync("git", ["-C", folder, "ls-tree", "-r", "-z", "--full-tree", initial]).length,
+  };
+  const first = new globalThis.AbortController(), second = new globalThis.AbortController();
+  for (const scopes of [[undefined, undefined], [first.signal, first.signal], [first.signal, second.signal]]) {
+    sources.clear();
+    calls.length = 0;
+    const rows = await Promise.all(scopes.map(signal => sources.capture(repo, commit, "main.mod", signal)));
+    assert.deepEqual(rows[0].source("main.mod"), rows[1].source("main.mod"));
+    assert.equal(rows[0].source("main.mod").kind, "text");
+    assert.deepEqual(sources.cacheStats(), expected);
+    const shared = scopes[0] === scopes[1];
+    assert.equal(calls.filter(name => name === "ls-tree").length, shared ? 1 : 2);
+    if (shared) assert.equal(calls.filter(name => name === "cat-file").length, 1);
+  }
+  sources.clear();
+  const pending = [first, second].map(c => sources.capture(repo, commit, "main.mod", c.signal));
+  first.abort();
+  const [aborted, live] = await Promise.allSettled(pending);
+  assert.equal(aborted.reason.code, "cancelled");
+  assert.equal(live.value.source("main.mod").kind, "text");
+  assert.deepEqual(sources.cacheStats(), expected);
+});
+
+// Charging the same path twice can replace good text with a limit failure.
+// Two different paths arriving together must still respect the source count.
+test("overlapping loads charge each historical path once without crossing the capture limit", async t => {
+  const { folder, initial, repository: repo, sources } = await fixture(t);
+  const pinned = await sources.resolve(repo, initial);
+  const root = "main.mod", part = "includes/part.data", other = "includes/Unused.data";
+  const budget = [root, part, other].reduce((sum, name) =>
+    sum + childProcess.execFileSync("git", ["-C", folder, "show", initial + ":" + name]).length, 0);
+  const exact = await service(folder, { captureBytes: budget }).sources.capture(repo, pinned, root);
+  await Promise.all([exact.load([part]), exact.load([part])]);
+  assert.equal(exact.source(part).text, "model; y = 1; end;\n");
+  await exact.load([other]);
+  assert.equal(exact.source(other).text, "unused body\n");
+  const limited = await service(folder, { captureSources: 2 }).sources.capture(repo, pinned, root);
+  const loads = await Promise.allSettled([limited.load([part]), limited.load([other])]);
+  assert.deepEqual(loads.map(row => row.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(loads.find(row => row.status === "rejected").reason.code, "capture_limit");
+  assert.equal(Object.keys(limited.sources).length, 2);
+  assert.equal(limited.source(root).kind, "text");
 });

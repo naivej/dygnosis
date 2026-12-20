@@ -85,16 +85,24 @@ test("typing filters retained choices without starting more Git reads or a secon
 
 test("arriving history retains the active ref rather than selecting the new first row", async () => {
   // Guards Enter comparing a different revision after an asynchronous item update.
-  const pending = deferred(); let publish;
-  const result = pickBaseline("main.mod", [], (_more, update) => { publish = update; return pending.promise; }, cancellation());
-  const ref = { label: "policy", mode: "ref", revision: { hash: "b".repeat(40), requested_ref: "policy" } };
-  publish([ref]); picker.activeItems = [ref];
-  const refreshedRef = { ...ref };
-  publish([{ label: "earlier ref", mode: "ref", revision: { hash: "a".repeat(40) } }, refreshedRef]);
-  assert.equal(picker.activeItems[0], refreshedRef);
-  picker.choose(picker.activeItems[0]);
-  assert.equal((await result).revision.hash, ref.revision.hash);
-  pending.resolve([]); await new Promise(resolve => setImmediate(resolve));
+  const ref = (name, hash) => ({ label: name, mode: "ref", revision: { hash: hash.repeat(40), requested_ref: name } });
+  // A branch, tag or history entry can share the hash or the label of a ref.
+  const choices = [ref("policy", "b"), ref("main", "b"), ref("policy", "a")];
+  for (const active of choices) {
+    for (let shift = 0; shift < choices.length; ++shift) {
+      const pending = deferred(); let publish;
+      const result = pickBaseline("main.mod", [], (_more, update) => { publish = update; return pending.promise; }, cancellation());
+      publish(choices);
+      picker.activeItems = [active];
+      const refreshed = choices.map(item => ({ ...item }));
+      publish([...refreshed.slice(shift), ...refreshed.slice(0, shift)]);
+      assert.equal(picker.activeItems[0], refreshed[choices.indexOf(active)], JSON.stringify({ shift, active }));
+      picker.choose(picker.activeItems[0]);
+      assert.deepEqual((await result).revision, active.revision);
+      pending.resolve([]);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
 });
 
 test("cancellation closes the picker and ignores late Git completion", async () => {

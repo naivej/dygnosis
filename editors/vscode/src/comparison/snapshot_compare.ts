@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { DygnosisClient } from "../client/client";
 import type { ModelSnapshot } from "../client/client";
 import { ComparisonResource, ModelSelector } from "./changes_resource";
-import { GitSources, HistoricalCapture, HistoricalInput } from "./git_source";
+import { GitBlobReader, GitSources, HistoricalCapture, HistoricalInput } from "./git_source";
 import { DiffSide, DiffSnapshot, parseSnapshotDiff } from "./diff_view";
 import { HistoricalSources } from "./history_sources";
 import { engineSettings } from "../client/settings";
@@ -162,6 +162,7 @@ export async function captureComparison(service: DygnosisClient, git: () => Prom
   if (!supported) throw new Error("This engine does not support current model comparisons. Use the bundled Dygnosis engine or update dynare.serverPath to a current LSP engine.");
   validateSemanticCapability(capability);
   const abort = new AbortController(), cancellation = token.onCancellationRequested(() => abort.abort());
+  const reader = new GitBlobReader();
   const captures = new Map<DiffSide, HistoricalCapture>(), working: CapturedComparison["working"] = [];
   const ids = { before: randomBytes(16).toString("hex"), after: randomBytes(16).toString("hex") };
   const selectors = { before: resource.before, after: resource.after };
@@ -186,7 +187,7 @@ export async function captureComparison(service: DygnosisClient, git: () => Prom
     if (repository.rootUri.toString() !== selector.repository_uri) throw new ComparisonFailure("REPOSITORY_CHANGED", "The selected repository is unavailable. Choose its source again.", side);
     const commit = await sources.resolve(repository, selector.commit, abort.signal);
     commit.requested_ref = selector.requested_ref;
-    const capture = await sources.capture(repository, commit, selector.root_file, abort.signal); captures.set(side, capture);
+    const capture = await sources.capture(repository, commit, selector.root_file, abort.signal, reader); captures.set(side, capture);
     const folders = (selector.search_paths ?? searchPaths ?? []).map(folder => {
       const relative = path.relative(repository.rootUri.fsPath, folder).split(path.sep).join("/");
       // Keep an external folder explicit; the engine must refuse it if an active include needs it.
@@ -197,10 +198,28 @@ export async function captureComparison(service: DygnosisClient, git: () => Prom
   let holder: object | undefined;
   try {
     const inputs = { before: await prepare("before", resource.before), after: await prepare("after", resource.after) };
-    for (let round = 0; round < 256; ++round) {
+    let reuse = withHistory && record(capability) && capability.reuse_manifests === true;
+    let manifestId: string | undefined;
+    const request = async (): Promise<unknown> => {
       assertActive(token);
       if (service.currentInstance !== instance) throw new ComparisonFailure("ENGINE_RESTARTED", "The engine restarted. Refresh this comparison.");
-      const result = await service.execute("dynare/compareModelSnapshots", [{ schema_version: 1, ...inputs }], token); assertActive(token);
+      const send = (input: WorkingInput | ConfiguredHistoricalInput) =>
+        manifestId && input.kind === "git" ? { ...input, manifest: {} } : input;
+      const args: unknown[] = [{ schema_version: 1, before: send(inputs.before), after: send(inputs.after) }];
+      if (reuse) args.push({ reuse_manifests: manifestId ?? true });
+      const result = await service.execute("dynare/compareModelSnapshots", args, token);
+      assertActive(token);
+      return result;
+    };
+    for (let round = 0; round < 256; ++round) {
+      let result = await request();
+      if (manifestId && record(result) && result.state === "needs_manifests") {
+        // Another comparison took the slot. Resend the same pinned inputs
+        // in full, without competing for it again or rereading Git.
+        manifestId = undefined;
+        reuse = false;
+        result = await request();
+      }
       if (!record(result)) throw new Error("The engine returned an invalid snapshot response.");
       if (result.state === "failure") {
         const side = result.side === "before" || result.side === "after" ? result.side : undefined;
@@ -221,6 +240,7 @@ export async function captureComparison(service: DygnosisClient, git: () => Prom
         throw new ComparisonFailure(String(result.code), `${side ? `${side === "before" ? "Before" : "After"}: ` : ""}${message}`, side, key, summaries);
       }
       if (result.state === "needs_sources") {
+        manifestId = reuse && typeof result.manifest_id === "string" && result.manifest_id ? result.manifest_id : undefined;
         if (!Array.isArray(result.requests) || !result.requests.length) throw new Error("Historical capture made no progress.");
         let progress = false;
         for (const request of result.requests) {
@@ -263,5 +283,5 @@ export async function captureComparison(service: DygnosisClient, git: () => Prom
     }
     throw new ComparisonFailure("CAPTURE_LIMIT", "Historical capture exceeded the source-loading limit.");
   } catch (error) { if (holder) history.release(holder); throw error; }
-  finally { cancellation.dispose(); }
+  finally { cancellation.dispose(); await reader.close(); }
 }
