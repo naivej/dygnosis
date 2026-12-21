@@ -368,8 +368,12 @@ impl Parser<'_> {
         let start_i = self.i;
         let was_in_model = self.in_model;
         self.in_model = true;
+        let refusals = self.ungrouped_power_refusals;
         let expr = self.parse_expr();
         self.in_model = was_in_model;
+        if self.ungrouped_power_refusals != refusals {
+            return None;
+        }
         let Some(id) = expr else {
             self.pac_syntax("");
             return None;
@@ -662,7 +666,7 @@ impl Parser<'_> {
             },
         };
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(Some(super::PowerRow::Trend));
         self.record_missing_end_if_unclosed("deterministic_trends", opener, body_i, body_end_i);
         let end = self.block_end_after_consume();
         let saved = self.i;
@@ -681,7 +685,10 @@ impl Parser<'_> {
                 continue;
             }
             self.bump();
-            let expression = self.read_pac_expression();
+            let Some(expression) = self.check_row_power(Self::read_pac_expression) else {
+                self.eat(TokenKind::Semi);
+                continue;
+            };
             if !self.at(TokenKind::RParen) {
                 self.pac_syntax("')'");
             } else {

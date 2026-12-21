@@ -386,7 +386,8 @@ fn analyze_positions_impl<'a>(
         return Vec::new();
     }
     let calibration = calibration::Calibration::new(model);
-    let shape_diags = diag_shape::check_shape(model, &calibration);
+    let (declaration_parse, conflicts) = check_e030::with_conflicts(model);
+    let shape_diags = diag_shape::check_shape(model, &calibration, &conflicts);
     let shape_syntax: Vec<Diagnostic> = shape_diags
         .iter()
         .filter(|d| d.code == "E001")
@@ -467,10 +468,6 @@ fn analyze_positions_impl<'a>(
     if crate::engine::control::cancelled() {
         return Vec::new();
     }
-    let declaration_parse = crate::engine::diagnostics::check_e030::check_e030(model);
-    if crate::engine::control::cancelled() {
-        return Vec::new();
-    }
     let occbin_diags = crate::engine::diagnostics::check_occbin::check_occbin(model);
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -500,7 +497,7 @@ fn analyze_positions_impl<'a>(
         return Vec::new();
     }
     if !before_selection {
-        out.extend(crate::engine::diagnostics::e010::check_e010(model));
+        out.extend(e010::check_count(model, || conflicts.aggregate_count));
     }
     if crate::engine::control::cancelled() {
         return Vec::new();
@@ -1475,7 +1472,8 @@ mod request_cancellation_tests {
             assert!(
                 within_checks(polls, || diag_shape::check_shape(
                     model,
-                    &calibration::Calibration::new(model)
+                    &calibration::Calibration::new(model),
+                    &Default::default()
                 ))
                 .is_err()
             );

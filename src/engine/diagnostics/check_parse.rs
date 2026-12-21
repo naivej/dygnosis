@@ -4,6 +4,7 @@ use crate::engine::diagnostics::{Diagnostic, Severity, TextEdit};
 use crate::engine::language::intern::Name;
 use crate::engine::language::lexer::{Token, TokenKind};
 use crate::engine::language::model::{Decl, Model, ParseIssueKind, ShocksSemiFamily};
+use crate::engine::language::parser::expression_boundary::expression_end;
 use crate::engine::language::span::{LineIndex, Span, SpanCoverage};
 
 const BLOCK_OPENERS: &[&str] = &[
@@ -292,80 +293,50 @@ fn at_statement_head(tokens: &[Token], i: usize) -> bool {
     k == 0 || tokens.get(k - 1).is_some_and(|t| t.kind == TokenKind::Semi)
 }
 
-fn last_eq_line(src: &str, index: &LineIndex, from: u32, to: u32) -> Option<u32> {
-    let to = to.min(src.len() as u32);
-    if from >= to {
+fn missing_end_fix(
+    src: &str,
+    index: &LineIndex,
+    semi: u32,
+    next: Option<&str>,
+    offset: u32,
+) -> Option<(String, TextEdit)> {
+    if src.as_bytes().get(semi as usize) != Some(&b';') {
         return None;
     }
-    let body = mask_line_comments(&src[from as usize..to as usize]);
-    let mut last = None;
-    let mut start = 0;
-    for (rel, _) in body.match_indices(';') {
-        if crate::engine::control::cancelled() {
-            return Default::default();
+    let (at, advice, text) = if let Some(label) = next {
+        let line = index.line(offset);
+        let prefix = src.get(index.line_start(line)?..offset as usize)?;
+        if offset <= semi || !src.get(offset as usize..)?.starts_with(label) {
+            return None;
         }
-        let stmt = body[start..rel].trim();
-        start = rel + 1;
-        if stmt.is_empty() || !stmt.chars().any(|c| c.is_ascii_alphabetic()) {
-            continue;
-        }
-        if let Some(first) = leading_ident(stmt) {
-            let after = stmt.trim_start()[first.len()..].trim_start();
-            // Skip command statements, not `ident =` even when ident is a catalog name.
-            if crate::engine::language::command_skip::is_parse_skip_command(first)
-                && !after.starts_with('=')
-            {
-                continue;
-            }
-        }
-        let semi_abs = from + rel as u32;
-        last = Some(index.line(semi_abs) + 1);
-    }
-    last
-}
-
-fn mask_line_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.split_inclusive('\n') {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        let (content, had_nl) = match line.strip_suffix('\n') {
-            Some(c) => (c, true),
-            None => (line, false),
-        };
-        let cut = content
-            .find("//")
-            .or_else(|| content.find('%'))
-            .unwrap_or(content.len());
-        out.push_str(&content[..cut]);
-        out.extend(std::iter::repeat_n(' ', content[cut..].len()));
-        if had_nl {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn leading_ident(s: &str) -> Option<&str> {
-    let s = s.trim_start();
-    let mut end = 0;
-    for (i, c) in s.char_indices() {
-        if crate::engine::control::cancelled() {
-            return Default::default();
-        }
-        if i == 0 {
-            if !(c.is_ascii_alphabetic() || c == '_') {
-                return None;
-            }
-            end = i + c.len_utf8();
-        } else if c.is_ascii_alphanumeric() || c == '_' {
-            end = i + c.len_utf8();
+        let text = if prefix.trim().is_empty() {
+            format!("end;\n{prefix}")
         } else {
-            break;
-        }
-    }
-    if end == 0 { None } else { Some(&s[..end]) }
+            "end; ".to_string()
+        };
+        (
+            offset,
+            format!("before '{label}' on line {}", line + 1),
+            text,
+        )
+    } else {
+        (
+            semi + 1,
+            format!("after the statement on line {}", index.line(semi) + 1),
+            "\nend;".to_string(),
+        )
+    };
+    let pos = index.position(src, at);
+    Some((
+        advice,
+        TextEdit {
+            start_line: pos.line,
+            start_char: pos.character,
+            end_line: pos.line,
+            end_char: pos.character,
+            new_text: text,
+        },
+    ))
 }
 
 fn format_recorded_issues(execution: &ExecutionTokens<'_>, index: &LineIndex) -> Vec<Diagnostic> {
@@ -414,46 +385,24 @@ fn format_issues(
             }
             ParseIssueKind::MissingEnd {
                 keyword,
+                last_stmt_semi,
                 next_block_label,
                 insert_offset,
-                ..
             } => {
-                let last = last_eq_line(src, index, issue.span.end, *insert_offset);
                 let start_line = index.line(issue.span.start) + 1;
-                let insert_line = index.line(*insert_offset) + 1;
-                let msg = if let (Some(label), Some(last_eq)) = (next_block_label.as_deref(), last)
-                {
-                    format!(
-                        "Missing 'end;' for '{keyword}' block (line {start_line}). \
-                         Fix: add a new line containing only 'end;' between \
-                         line {last_eq} and line {insert_line} (before '{label};')."
-                    )
-                } else if let Some(label) = next_block_label.as_deref() {
-                    format!(
-                        "Missing 'end;' for '{keyword}' block (line {start_line}). \
-                         Fix: add a new line containing only 'end;' before \
-                         '{label};' on line {insert_line}."
-                    )
-                } else {
-                    format!(
-                        "Missing 'end;' for '{keyword}' block (line {start_line}). \
-                         Fix: add 'end;' on its own line before line {insert_line}."
-                    )
-                };
-                let fix_line = last
-                    .unwrap_or(insert_line.saturating_sub(1))
-                    .saturating_sub(1);
-                out.push(e001(
-                    issue.span,
-                    msg,
-                    Some(TextEdit {
-                        start_line: fix_line,
-                        start_char: 999_999,
-                        end_line: fix_line,
-                        end_char: 999_999,
-                        new_text: "\nend;".to_string(),
-                    }),
-                ));
+                let mut msg = format!("Missing 'end;' for '{keyword}' block (line {start_line}).");
+                let fix = last_stmt_semi.and_then(|semi| {
+                    let (location, edit) = missing_end_fix(
+                        src,
+                        index,
+                        semi,
+                        next_block_label.as_deref(),
+                        *insert_offset,
+                    )?;
+                    msg.push_str(&format!(" Fix: add 'end;' {location}."));
+                    Some(edit)
+                });
+                out.push(e001(issue.span, msg, fix));
             }
             ParseIssueKind::MissingDeclSemi {
                 keyword,
@@ -1519,144 +1468,6 @@ fn command_separator_edit(
     })
 }
 
-const EXPR_UNARY_BP: u8 = 7;
-
-/// Binding powers of the infix tokens `parse_expr` already accepts.
-fn infix_binding(kind: TokenKind) -> Option<(u8, u8)> {
-    match kind {
-        TokenKind::Plus | TokenKind::Minus => Some((3, 4)),
-        TokenKind::Star | TokenKind::Slash => Some((5, 6)),
-        TokenKind::Caret => Some((9, 8)),
-        TokenKind::Lt
-        | TokenKind::Gt
-        | TokenKind::Le
-        | TokenKind::Ge
-        | TokenKind::EqEq
-        | TokenKind::Ne => Some((1, 2)),
-        _ => None,
-    }
-}
-
-struct ExprWalk<'a> {
-    tokens: &'a [Token],
-    i: usize,
-}
-
-impl<'a> ExprWalk<'a> {
-    fn kind(&self) -> Option<TokenKind> {
-        self.tokens.get(self.i).map(|token| token.kind)
-    }
-
-    /// One expression, using the parser's prefix, infix, call, and timing tokens.
-    /// A missing operand, an open delimiter, or a trailing operator returns false.
-    fn parse_bp(&mut self, min_bp: u8) -> bool {
-        if !self.parse_prefix() {
-            return false;
-        }
-        while let Some((left_bp, right_bp)) = self.kind().and_then(infix_binding) {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            if left_bp < min_bp {
-                break;
-            }
-            self.i += 1;
-            if !self.parse_bp(right_bp) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn parse_prefix(&mut self) -> bool {
-        let Some(kind) = self.kind() else {
-            return false;
-        };
-        match kind {
-            TokenKind::Plus | TokenKind::Minus => {
-                self.i += 1;
-                self.parse_bp(EXPR_UNARY_BP)
-            }
-            TokenKind::LParen => self.parse_grouping(),
-            TokenKind::Number | TokenKind::String => {
-                self.i += 1;
-                true
-            }
-            TokenKind::Ident => {
-                self.i += 1;
-                self.parse_postfix()
-            }
-            _ => false,
-        }
-    }
-
-    fn parse_postfix(&mut self) -> bool {
-        loop {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            match self.kind() {
-                Some(TokenKind::LParen) => {
-                    if !self.parse_call_args() {
-                        return false;
-                    }
-                }
-                Some(TokenKind::Dot) => {
-                    self.i += 1;
-                    if self.kind() != Some(TokenKind::Ident) {
-                        return false;
-                    }
-                    self.i += 1;
-                }
-                _ => return true,
-            }
-        }
-    }
-
-    /// Bare `(...)` is one nonempty expression and its close. A comma is a call argument.
-    fn parse_grouping(&mut self) -> bool {
-        if self.kind() != Some(TokenKind::LParen) {
-            return false;
-        }
-        self.i += 1;
-        if !self.parse_bp(0) || self.kind() != Some(TokenKind::RParen) {
-            return false;
-        }
-        self.i += 1;
-        true
-    }
-
-    /// Arguments of a call or a timing suffix. Empty `()` and `a, b` are allowed.
-    fn parse_call_args(&mut self) -> bool {
-        if self.kind() != Some(TokenKind::LParen) {
-            return false;
-        }
-        self.i += 1;
-        if self.kind() == Some(TokenKind::RParen) {
-            self.i += 1;
-            return true;
-        }
-        loop {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            if !self.parse_bp(0) {
-                return false;
-            }
-            if self.kind() == Some(TokenKind::Comma) {
-                self.i += 1;
-                continue;
-            }
-            break;
-        }
-        if self.kind() != Some(TokenKind::RParen) {
-            return false;
-        }
-        self.i += 1;
-        true
-    }
-}
-
 fn skip_leading_tags(tokens: &[Token]) -> usize {
     let mut i = 0;
     while tokens
@@ -1690,15 +1501,15 @@ fn skip_leading_tags(tokens: &[Token]) -> usize {
 /// `tokens` is one equation or assignment: optional tags, then a complete
 /// left-hand expression, `=`, and a complete right-hand expression.
 fn complete_equation(tokens: &[Token]) -> bool {
-    let mut walk = ExprWalk {
-        tokens,
-        i: skip_leading_tags(tokens),
-    };
-    if !walk.parse_bp(0) || walk.kind() != Some(TokenKind::Eq) {
-        return false;
+    equation_end(tokens) == Some(tokens.len())
+}
+
+fn equation_end(tokens: &[Token]) -> Option<usize> {
+    let lhs = expression_end(tokens, skip_leading_tags(tokens))?;
+    if tokens.get(lhs)?.kind != TokenKind::Eq {
+        return None;
     }
-    walk.i += 1;
-    walk.parse_bp(0) && walk.i == tokens.len()
+    expression_end(tokens, lhs + 1)
 }
 
 /// Semicolon for a merged equation, at a proved active-token boundary that
@@ -1717,9 +1528,7 @@ fn equation_separator_edit(
     ident_i: usize,
 ) -> Option<TextEdit> {
     let ident = tokens.get(ident_i)?;
-    if !proved_separator_edge(src, tokens, ident_i, ident.span.start)
-        || !complete_equation(&tokens[..ident_i])
-    {
+    if !proved_separator_edge(src, tokens, ident_i, ident.span.start) {
         return None;
     }
     let split_pos = index.position(src, ident.span.start);
@@ -1789,39 +1598,31 @@ fn merged_equation_diags(
             continue;
         }
         let second = eqs[1];
-        // Walk left from the second '=' to the next equation's left-hand name.
-        let mut ident_i = None;
-        let mut j = second;
-        while j > 0 {
-            if crate::engine::control::cancelled() {
-                return Default::default();
-            }
-            j -= 1;
-            if toks[j].kind == TokenKind::Ident {
-                ident_i = Some(j);
-                break;
-            }
-            if matches!(
-                toks[j].kind,
-                TokenKind::RParen | TokenKind::Number | TokenKind::RBrack
-            ) {
-                break;
-            }
-        }
-        let split_var = ident_i.map(|ii| toks[ii].text(src).to_string());
-        let fix = ident_i.and_then(|ii| equation_separator_edit(src, index, eq.span, toks, ii));
+        // The first unread token after a complete RHS starts the candidate
+        // left side. Walking back to the last name would lose factors in a*z.
+        let split = equation_end(&toks[..second]).filter(|&start| {
+            start < second
+                && toks[start].kind == TokenKind::Ident
+                && expression_end(&toks[..second], start) == Some(second)
+        });
+        let fix = split.and_then(|i| equation_separator_edit(src, index, eq.span, toks, i));
         let mut msg =
             "Equation appears to contain multiple equations merged due to a missing semicolon."
                 .to_string();
-        if let Some(var) = &split_var {
-            msg.push_str(&format!(
-                " It looks like '{var} = ...' should be a separate equation."
-            ));
-            if fix.is_some() {
-                msg.push_str(&format!(" Fix: add ';' before '{var}'."));
+        if let Some(i) = split
+            && fix.is_some()
+        {
+            let start = toks[i].span.start as usize;
+            let end = toks[second - 1].span.end as usize;
+            if let Some(lhs) = src.get(start..end)
+                && lhs.len() <= 120
+                && !lhs.contains(['\n', '\r', '@'])
+                && toks[i..second].iter().all(|t| t.lexeme.is_none())
+            {
+                msg.push_str(&format!(" Fix: add ';' before '{lhs}'."));
+            } else {
+                msg.push_str(" Fix: add ';' between the two equations.");
             }
-        } else if fix.is_some() {
-            msg.push_str(" Fix: add ';' between the two equations.");
         }
         out.push(e001(eq.span, msg, fix));
     }

@@ -3046,6 +3046,28 @@ impl Model {
         self.symbol_type_events.push(event);
     }
 
+    /// Expression reads can only introduce previously unknown local names
+    /// and external calls. Undo those events without rebuilding earlier links.
+    pub(crate) fn discard_implicit_declarations(&mut self, from: usize) {
+        while self.symbol_type_events.len() > from {
+            let event = self.symbol_type_events.pop().unwrap();
+            debug_assert!(matches!(
+                event.kind,
+                SymbolKind::ModFileLocal | SymbolKind::ExternalFunction
+            ));
+            let prior = self.history.previous.pop().unwrap();
+            debug_assert_eq!(prior, 0);
+            self.history.latest[event.name.index()] = prior;
+        }
+        while self
+            .type_event_occurrences
+            .last()
+            .is_some_and(|(event, _)| *event >= from)
+        {
+            self.type_event_occurrences.pop();
+        }
+    }
+
     /// Newest first, retaining event numbers even when source spans repeat.
     pub(crate) fn symbol_events_rev(
         &self,

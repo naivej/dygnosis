@@ -1466,6 +1466,7 @@ impl Parser<'_> {
                 && self.discard_refused_block_row(
                     allow_period_end
                         && (self.at_ident_ci("periods") || self.at_ident_ci("endogenize")),
+                    None,
                 )
             {
                 row_head = false;
@@ -1795,40 +1796,48 @@ impl Parser<'_> {
         self.record_shock_opener_refuse(opener_i, body_i, None);
         let options = self.shock_options_at(opener_i, body_i);
         let saved = self.i;
-        self.i = body_i;
         let mut entries = Vec::new();
-        while self.i < body_end_i {
-            let start = self.i;
+        for (raw, span, range) in self.statements_in(body_i, body_end_i) {
+            let start = range.start;
+            self.i = start;
+            if statement_is_end_word(&raw) {
+                self.record_issue(ParseIssue {
+                    kind: ParseIssueKind::UnexpectedEndAssign,
+                    span,
+                });
+                continue;
+            }
             if !self.at(TokenKind::Ident) {
-                self.bump();
                 continue;
             }
             let name_tok = self.bump();
             let name = self.intern.intern(name_tok.text(self.src));
             let operation = if self.at(TokenKind::Eq) {
-                self.bump();
                 ShockOperation::Values
             } else if self.at(TokenKind::Plus) && self.peek_kind(1) == Some(TokenKind::Eq) {
-                self.bump();
                 self.bump();
                 ShockOperation::Add
             } else if self.at(TokenKind::Star) && self.peek_kind(1) == Some(TokenKind::Eq) {
                 self.bump();
-                self.bump();
                 ShockOperation::Multiply
             } else {
-                while self.i < body_end_i && !self.at(TokenKind::Semi) {
-                    self.bump();
-                }
-                self.eat(TokenKind::Semi);
                 continue;
             };
+            self.bump();
             let value_start = self.i;
-            while self.i < body_end_i && !self.at(TokenKind::Semi) {
-                self.bump();
+            let value_end = range.end;
+            self.i = value_end;
+            // Both views must agree on whether this assignment was accepted.
+            let Some(value) =
+                self.check_row_power(|p| p.written_value_with_proof(value_start, value_end))
+            else {
+                continue;
+            };
+            if let Some(mut assignment) = self.assignment_from(&raw, span) {
+                assignment.active_tokens = range;
+                self.record_write(assignment.name, start);
+                self.model.endval.push(assignment);
             }
-            let value_end = self.i;
-            let value = self.written_value_with_proof(value_start, value_end);
             let row_end = if self.at(TokenKind::Semi) {
                 self.bump().span.end
             } else {

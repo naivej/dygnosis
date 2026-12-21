@@ -203,6 +203,237 @@ fn path_source(controlled: bool, periods: &str, values: &str) -> String {
     }
 }
 
+// Keep one oracle for the syntax, range, and recovery controls across readers.
+// Each caller checks the independent facts published by its own reader.
+fn refused_power(template: &str) -> dygnosis::Model {
+    let chain = if template.contains("matched_moments") {
+        "y^2^3"
+    } else {
+        "a^b^c"
+    };
+    let source = template.replace('?', chain);
+    let model = parse(&source);
+    let errors: Vec<_> = analyze(&model)
+        .into_iter()
+        .filter(|d| d.code == "E001")
+        .collect();
+    assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+    let caret = source.find(chain).unwrap() + 3;
+    official_parse(&source, false);
+    assert_eq!(errors[0].message, "syntax error, unexpected POWER");
+    assert_eq!(errors[0].span.start as usize, caret);
+    assert_eq!(errors[0].span.end as usize, caret + 1);
+    // A discarded expression must not supply a read to a later accepted row.
+    let left = (caret - 3) as u32;
+    assert!(
+        !model
+            .model_expression_uses
+            .iter()
+            .any(|r| r.span.start == left),
+        "{source}"
+    );
+    assert!(
+        !model
+            .outside_expression_uses
+            .iter()
+            .any(|(_, span, _)| span.start == left),
+        "{source}"
+    );
+    model
+}
+
+const PARAMS: &str = "parameters a b c; a=2; b=3; c=2;";
+const POWER_MODEL: &str = "var y z; varexo u v; model; y=y(-1)+u; z=z(-1)+v; end;";
+
+#[test]
+fn rejected_objective_cannot_occupy_the_next_objectives_slot() {
+    let prefix = format!("{PARAMS} {POWER_MODEL} planner_objective ?;");
+    let alone = refused_power(&prefix);
+    assert!(alone.planner_objective_span.is_none());
+    assert!(alone.planner_objective_expr.is_none());
+    assert!(
+        !alone
+            .statements
+            .iter()
+            .any(|s| s.name == "planner_objective")
+    );
+    let model = refused_power(&format!("{prefix} planner_objective z;"));
+    assert_eq!(
+        model.planner_objective_spans,
+        [model.planner_objective_span.unwrap()]
+    );
+    assert_eq!(
+        model.planner_objective_span.unwrap().start as usize,
+        model.source.rfind("planner_objective").unwrap()
+    );
+}
+
+#[test]
+fn power_recovery_keeps_the_next_moment_constraint_or_weight() {
+    let prefix = format!("{PARAMS} {POWER_MODEL}");
+    let moments = refused_power(&format!("{prefix} matched_moments; ?; z; end;"));
+    assert_eq!(moments.matched_moments.len(), 1);
+    assert_eq!(moments.matched_moments[0].text, "z");
+    let constraints = refused_power(&format!("{prefix} ramsey_constraints; y > ?; z < 3; end;"));
+    assert_eq!(constraints.ramsey_constraints.len(), 1);
+    assert_eq!(
+        constraints.ramsey_constraints[0].span.start as usize,
+        constraints.source.find("z <").unwrap()
+    );
+    let weights = refused_power(&format!("{prefix} optim_weights; y, z ?; z 1; end;"));
+    assert_eq!(weights.optim_weights.len(), 1);
+    assert_eq!(weights.name(weights.optim_weights[0].first), "z");
+}
+
+#[test]
+fn power_refusals_leave_no_assignment_write_or_endval_instruction() {
+    let prefix = format!("{PARAMS} {POWER_MODEL}");
+    let terminal = refused_power(&format!("{prefix} endval; y=?; z=1; end;"));
+    assert_eq!(terminal.endval.len(), 1);
+    assert_eq!(terminal.name(terminal.endval[0].name), "z");
+    let entries = &terminal.endval_instructions[0].entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(terminal.name(entries[0].name), "z");
+
+    let history = refused_power(&format!("{prefix} histval; y(0)=?; z(-1)=1; end;"));
+    assert_eq!(history.histval.len(), 1);
+    assert_eq!(history.name(history.histval[0].name), "z");
+    assert_eq!(history.histval[0].lag, -1);
+    for model in [&terminal, &history] {
+        let targets: Vec<_> = model
+            .write_targets
+            .iter()
+            .map(|t| model.name(t.name))
+            .collect();
+        assert!(
+            targets.contains(&"z") && !targets.contains(&"y"),
+            "{targets:?}"
+        );
+    }
+}
+
+#[test]
+fn discarded_powers_cannot_declare_implicit_names() {
+    let source = "var y; endval; y=foo(a)^b^c; end; var a foo; model; y=1; a=1; foo=1; end;";
+    let model = parse(source);
+    assert!(
+        analyze(&model)
+            .iter()
+            .any(|d| d.message.contains("unexpected POWER"))
+    );
+    assert!(model.mod_file_locals.is_empty());
+    assert!(model.external_function_names.is_empty());
+    let names: Vec<_> = model
+        .symbol_type_events
+        .iter()
+        .map(|e| model.name(e.name))
+        .collect();
+    assert_eq!(names, ["y", "a", "foo"]);
+    assert_eq!(
+        model.final_symbol_kind(model.intern.lookup("a").unwrap()),
+        Some("var")
+    );
+}
+
+#[test]
+fn the_second_caret_precedes_a_later_unexpected_block_closer() {
+    for row in [
+        "histval; y(0)=",
+        "endval; y=",
+        "optim_weights; y ",
+        "ramsey_constraints; y > ",
+        "shocks; var u; stderr ",
+        "deterministic_trends; y(",
+    ] {
+        for tail in [" end;", "^exp(\nend;"] {
+            let source = format!("{PARAMS} {POWER_MODEL} {row}?{tail} var w;");
+            let model = refused_power(&source);
+            assert_eq!(model.name(model.endogenous.last().unwrap().name), "w");
+        }
+    }
+}
+
+#[test]
+fn refused_stderr_does_not_claim_its_shock_or_swallow_the_next_one() {
+    let model = refused_power(&format!(
+        "{PARAMS} {POWER_MODEL} shocks; var u; stderr ?; var v; stderr 1; end;"
+    ));
+    assert_eq!(model.shock_stmts.len(), 1);
+    assert_eq!(model.shock_blocks[0].stochastic.len(), 1);
+    assert_eq!(
+        model
+            .shocks_vars
+            .iter()
+            .map(|&id| model.name(id))
+            .collect::<Vec<_>>(),
+        ["v"]
+    );
+}
+
+#[test]
+fn refused_trend_does_not_make_the_following_trend_a_duplicate() {
+    let model = refused_power(&format!(
+        "{PARAMS} {POWER_MODEL} deterministic_trends; y(?); y(1); end;"
+    ));
+    assert!(model.deterministic_trends_dups.is_empty());
+    let rows = &model.deterministic_trends[0].rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].expression.text, "1");
+}
+
+#[test]
+fn refused_deflator_does_not_declare_names_and_stops_at_the_semicolon() {
+    for expression in ["?", "(?)", "?^exp("] {
+        let model = refused_power(&format!(
+            "{PARAMS} var(deflator={expression}) y q; var z; model; z=0; end;"
+        ));
+        assert!(model.nonstationary_vars.is_empty());
+        let names: Vec<_> = model
+            .endogenous
+            .iter()
+            .map(|d| model.name(d.name))
+            .collect();
+        assert_eq!(names, ["z"]);
+        assert_eq!(
+            model.statements.iter().filter(|s| s.name == "var").count(),
+            1
+        );
+        assert_eq!(model.equations[0].lhs, "z");
+    }
+}
+
+#[test]
+fn valid_power_syntax_preserves_moment_restrictions_and_policy_expressions() {
+    // Grouping resolves the syntax error but cannot make a power base a variable.
+    for (expr, invalid_moment) in [
+        ("y^(2^3)", false),
+        ("y^2*z^3", false),
+        ("(y^2)^3", true),
+        ("y^-2^3", true),
+    ] {
+        let source = format!("{POWER_MODEL} varobs y z; matched_moments; {expr}; end;");
+        let errors: Vec<_> = analyze(&parse(&source))
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(
+            errors,
+            if invalid_moment { vec!["E386"] } else { vec![] },
+            "{source}"
+        );
+    }
+    for expr in ["(a^b)^c", "a^(b^c)", "a^-b^c", "a^b*c^b"] {
+        let source = format!("{PARAMS} {POWER_MODEL} planner_objective {expr}; ramsey_model;");
+        let model = parse(&source);
+        assert!(model.planner_objective_expr.is_some());
+        assert!(
+            !analyze(&model).iter().any(|d| d.code == "E001"),
+            "{source}"
+        );
+    }
+}
+
 fn official_parse(source: &str, accepted: bool) {
     if let Some(binary) = find_preprocessor(None) {
         let result = run_preprocessor(

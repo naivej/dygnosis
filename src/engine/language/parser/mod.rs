@@ -36,6 +36,8 @@ use crate::engine::language::model::{
 };
 use crate::engine::language::span::{Span, SpanCoverage};
 
+pub(crate) mod expression_boundary;
+use expression_boundary::PowerRow;
 mod pac_parser;
 mod resid_parser;
 mod shock_parser;
@@ -712,6 +714,23 @@ fn top_options(tokens: &[Token], src: &str, from: usize, to: usize) -> Vec<TopOp
 
 const UNARY_BP: u8 = 7;
 
+fn infix_binding(kind: TokenKind, nonassociative_power: bool) -> Option<(u8, u8, BinOp)> {
+    match kind {
+        TokenKind::Plus => Some((3, 4, BinOp::Add)),
+        TokenKind::Minus => Some((3, 4, BinOp::Sub)),
+        TokenKind::Star => Some((5, 6, BinOp::Mul)),
+        TokenKind::Slash => Some((5, 6, BinOp::Div)),
+        TokenKind::Caret => Some((9, if nonassociative_power { 10 } else { 8 }, BinOp::Pow)),
+        TokenKind::Lt => Some((1, 2, BinOp::Lt)),
+        TokenKind::Gt => Some((1, 2, BinOp::Gt)),
+        TokenKind::Le => Some((1, 2, BinOp::Le)),
+        TokenKind::Ge => Some((1, 2, BinOp::Ge)),
+        TokenKind::EqEq => Some((1, 2, BinOp::EqEq)),
+        TokenKind::Ne => Some((1, 2, BinOp::Ne)),
+        _ => None,
+    }
+}
+
 /// Static copy of Python `_KEYWORD_TYPO_MAP`.
 const KEYWORD_TYPO_MAP: &[(&str, &str)] = &[
     ("mdoel", "model"),
@@ -1208,6 +1227,14 @@ struct SupplementalName {
     untyped_locals: usize,
 }
 
+#[derive(Default)]
+struct DeclarationOptions {
+    log: bool,
+    log_deflator: bool,
+    deflator: Option<ExprId>,
+    heterogeneity: Option<(Name, Span)>,
+}
+
 struct Parser<'a> {
     cancellation: Option<Arc<AtomicBool>>,
     src: &'a str,
@@ -1441,7 +1468,9 @@ impl Parser<'_> {
             let native_assignment = assignment && declared_assignment.is_none();
             let resid_limit = (self.at_ident_ci("resid") && self.at_statement_boundary())
                 .then(|| self.resid_syntax_limit());
-            if !native_assignment && self.refuse_active_row_with_limit(false, false, resid_limit) {
+            if !native_assignment
+                && self.refuse_active_row_with_limit(false, false, resid_limit, None)
+            {
                 self.advance_initial_source_cursor();
                 continue;
             }
@@ -1521,7 +1550,9 @@ impl Parser<'_> {
                 self.advance_initial_source_cursor();
                 continue;
             } else if head == "var" {
+                let before = self.ungrouped_power_refusals;
                 let decls = self.parse_declaration("var");
+                recognized = self.ungrouped_power_refusals == before;
                 self.record_decl_roles(&decls, EstimatedNameRole::Endogenous);
                 self.model.endogenous.extend(decls);
             } else if head == "varexo_det" {
@@ -1590,7 +1621,7 @@ impl Parser<'_> {
             } else if head == "observation_trends" {
                 self.parse_observation_trends_block();
             } else if head == "planner_objective" {
-                self.parse_planner_objective();
+                recognized = self.parse_planner_objective();
             } else if head == "osr_params_bounds" {
                 self.parse_osr_params_bounds();
             } else if head == "osr_params" {
@@ -2146,20 +2177,24 @@ impl Parser<'_> {
         let keyword_is_varexo = self.at_ident_ci("varexo");
         let keyword_is_parameters = self.at_ident_ci("parameters");
         self.advance();
-        let mut log_transform = false;
-        let mut log_deflator = false;
-        let mut deflator = None;
-        let mut heterogeneity = None;
-        if self.at(TokenKind::LParen) {
-            let (log, is_log_deflator, expr, het) = self.parse_declaration_options();
-            log_transform = keyword_is_var && log;
-            log_deflator = is_log_deflator;
-            deflator = expr;
-            // `heterogeneity=` is grammatical on these three kinds only
-            // (7.2 `DynareBison.yy`); the other declarations take no option list.
-            if keyword_is_var || keyword_is_varexo || keyword_is_parameters {
-                heterogeneity = het;
-            }
+        let DeclarationOptions {
+            log,
+            log_deflator,
+            deflator,
+            mut heterogeneity,
+        } = if self.at(TokenKind::LParen) {
+            let Some(options) = self.parse_declaration_options() else {
+                self.eat(TokenKind::Semi);
+                return Vec::new();
+            };
+            options
+        } else {
+            DeclarationOptions::default()
+        };
+        let log_transform = keyword_is_var && log;
+        // Only these three declaration types take heterogeneity= in Dynare 7.2.
+        if !(keyword_is_var || keyword_is_varexo || keyword_is_parameters) {
+            heterogeneity = None;
         }
         let kw_range_end = self.current_start();
         let mut decls: Vec<Decl> = Vec::new();
@@ -2379,7 +2414,7 @@ impl Parser<'_> {
     /// next token with `syntax error, unexpected COMMA, expecting ')'` — recorded
     /// on that token. A `heterogeneity` that is not the list's first option keeps
     /// today's lenient reading.
-    fn parse_declaration_options(&mut self) -> (bool, bool, Option<ExprId>, Option<(Name, Span)>) {
+    fn parse_declaration_options(&mut self) -> Option<DeclarationOptions> {
         let mut log = false;
         let mut log_deflator = false;
         let mut deflator = None;
@@ -2438,7 +2473,7 @@ impl Parser<'_> {
                     self.bump();
                     if self.at(TokenKind::Eq) {
                         self.bump();
-                        let expr = self.parse_expr();
+                        let expr = self.check_row_power(Self::parse_expr)?;
                         if !saw_deflator {
                             saw_deflator = true;
                             deflator = expr;
@@ -2461,7 +2496,12 @@ impl Parser<'_> {
             self.bump();
         }
         self.eat(TokenKind::RParen);
-        (log, log_deflator, deflator, heterogeneity)
+        Some(DeclarationOptions {
+            log,
+            log_deflator,
+            deflator,
+            heterogeneity,
+        })
     }
 
     fn skip_option_value(&mut self) {
@@ -3569,7 +3609,7 @@ impl Parser<'_> {
                             && token.text(self.src).eq_ignore_ascii_case("end")
                     });
             if let Some((index, expected)) = self.ss_scalar_target_refusal() {
-                if self.refuse_active_row_with_limit(true, end_in_targets, Some(index)) {
+                if self.refuse_active_row_with_limit(true, end_in_targets, Some(index), None) {
                     continue;
                 }
                 self.refuse_ss_target(index, expected);
@@ -3991,29 +4031,13 @@ impl Parser<'_> {
         let opener_span = self.bump_init_end_opener(false);
         let start = opener_span.start;
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(Some(PowerRow::Assignment));
         self.record_missing_end_if_unclosed("endval", opener_span, body_i, body_end_i);
         if self.i > body_end_i {
             self.record_missing_final("endval", body_i, body_end_i);
         }
         let end = self.block_end_after_consume();
         self.model.endval_block = Some(Span { start, end });
-        for (raw, span, range) in self.statements_in(body_i, body_end_i) {
-            if statement_is_end_word(&raw) {
-                self.record_issue(ParseIssue {
-                    kind: ParseIssueKind::UnexpectedEndAssign,
-                    span,
-                });
-                continue;
-            }
-            if let Some(mut a) = self.assignment_from(&raw, span) {
-                a.active_tokens = range.clone();
-                if self.tokens[range.start].kind == TokenKind::Ident {
-                    self.record_write(a.name, range.start);
-                }
-                self.model.endval.push(a);
-            }
-        }
         self.collect_endval_instruction(opener_i, body_i, body_end_i, end);
     }
 
@@ -4021,7 +4045,7 @@ impl Parser<'_> {
         let opener_span = self.bump_histval_opener();
         let start = opener_span.start;
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(Some(PowerRow::Assignment));
         self.record_missing_end_if_unclosed("histval", opener_span, body_i, body_end_i);
         let end = self.block_end_after_consume();
         if self.model.histval_block.is_none() {
@@ -4116,7 +4140,7 @@ impl Parser<'_> {
         };
         let has_equal = self.at(TokenKind::Eq);
         self.eat(TokenKind::Eq);
-        let expr = self.parse_expr();
+        let expr = self.check_row_power(Self::parse_expr)?;
         let accepted_assignment = valid_lag
             && has_equal
             && self.i < end_i
@@ -5026,7 +5050,7 @@ impl Parser<'_> {
         let start = self.current_start();
         let expr_from = self.i;
         let use_from = self.model.model_expression_uses.len();
-        let expr = self.parse_expr();
+        let expr = self.check_row_power(Self::parse_expr)?;
         if !self.at(TokenKind::Semi) {
             // `y = 3` stops on EQUAL and names nothing it expected.
             let expecting = if self.at(TokenKind::Eq) {
@@ -6894,7 +6918,7 @@ impl Parser<'_> {
         block: bool,
         allow_embedded_end: bool,
     ) -> bool {
-        self.refuse_active_row_with_limit(block, allow_embedded_end, None)
+        self.refuse_active_row_with_limit(block, allow_embedded_end, None, None)
     }
 
     fn refuse_active_row_with_limit(
@@ -6902,6 +6926,7 @@ impl Parser<'_> {
         block: bool,
         allow_embedded_end: bool,
         scan_limit: Option<usize>,
+        power_row: Option<PowerRow>,
     ) -> bool {
         #[cfg(test)]
         if !block
@@ -6955,7 +6980,18 @@ impl Parser<'_> {
         let Some((span, message)) = failure else {
             return false;
         };
-        self.push_bison(span, message.to_string());
+        if message == "syntax error, unexpected END"
+            && let Some(row) = power_row
+            && let Some(caret) = row.earlier_power(&self.tokens[from..end], self.src)
+        {
+            self.i = from + caret;
+            self.push_bison(
+                self.tokens[self.i].span,
+                "syntax error, unexpected POWER".into(),
+            );
+        } else {
+            self.push_bison(span, message.to_string());
+        }
         self.i = end;
         // Keep END for the enclosing block reader. Consuming it here would
         // turn one rejected row into an additional missing-END refusal.
@@ -8657,7 +8693,7 @@ impl Parser<'_> {
             self.model.optim_weights_span = Some(opener_span);
         }
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(Some(PowerRow::Weight));
         self.record_missing_end_if_unclosed("optim_weights", opener_span, body_i, body_end_i);
         self.model
             .optim_weights_block_starts
@@ -8700,7 +8736,7 @@ impl Parser<'_> {
                 second = Some((self.intern.intern(&lex), second_tok.span));
             }
         }
-        let expr = self.parse_expr();
+        let expr = self.check_row_power(Self::parse_expr)?;
         let end = self.finish_shock_stmt(end_i);
         Some(OptimWeight {
             active_tokens: row_i..self.i,
@@ -8731,7 +8767,7 @@ impl Parser<'_> {
         let opener_span = self.bump_plain_opener();
         let start = opener_span.start;
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(Some(PowerRow::Constraint));
         self.record_missing_end_if_unclosed("ramsey_constraints", opener_span, body_i, body_end_i);
         let end = self.block_end_after_consume();
         if self.model.ramsey_constraints_span.is_none() {
@@ -8746,7 +8782,9 @@ impl Parser<'_> {
             }
             let before = self.i;
             let stmt_start = self.current_start();
-            let expr = self.parse_expr();
+            let Some(expr) = self.check_row_power(Self::parse_expr) else {
+                continue;
+            };
             let stmt_end = self.finish_shock_stmt(body_end_i);
             if expr.is_none() && self.i <= before {
                 self.bump();
@@ -9027,35 +9065,20 @@ impl Parser<'_> {
             end: opener_end,
         };
         let body_i = self.i;
-        let body_end_i = self.consume_until_end();
+        let body_end_i = self.consume_block_end(record_stmts.then_some(PowerRow::Shock));
         let end = self.block_end_after_consume();
         if is_shocks || keyword == "mshocks" {
             self.model.shocks_block = Some(Span { start, end });
         }
         let block_kind = self.shock_block_kind(opener_i, body_i);
-        if !matches!(
-            block_kind,
-            crate::engine::language::model::ShockBlockKind::Heterogeneous
-        ) {
-            self.collect_shock_vars(
-                body_i,
-                body_end_i,
-                matches!(
-                    block_kind,
-                    crate::engine::language::model::ShockBlockKind::Regular
-                ),
-            );
-        }
-        if record_stmts
-            && matches!(
-                block_kind,
-                crate::engine::language::model::ShockBlockKind::Regular
-            )
-        {
+        let regular = block_kind == crate::engine::language::model::ShockBlockKind::Regular;
+        if record_stmts && regular {
             self.model
                 .shock_stmt_block_starts
                 .push(self.model.shock_stmts.len());
             self.collect_shock_stmts(body_i, body_end_i);
+        } else if block_kind != crate::engine::language::model::ShockBlockKind::Heterogeneous {
+            self.collect_shock_vars(body_i, body_end_i, regular);
         }
         self.collect_shock_block(opener_i, body_i, body_end_i, end, block_kind);
         if self.i > body_end_i {
@@ -9334,7 +9357,7 @@ impl Parser<'_> {
     fn consume_estimated_remove_until_end(&mut self) -> usize {
         let mut row_head = true;
         loop {
-            if row_head && self.discard_refused_block_row(false) {
+            if row_head && self.discard_refused_block_row(false, None) {
                 row_head = false;
                 continue;
             }
@@ -9659,11 +9682,14 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_planner_objective(&mut self) {
+    fn parse_planner_objective(&mut self) -> bool {
         let start = self.current_start();
         self.bump();
         let expr_i = self.i;
-        let expr = self.parse_expr();
+        let Some(expr) = self.check_row_power(Self::parse_expr) else {
+            self.eat(TokenKind::Semi);
+            return false;
+        };
         let expr_end_i = self.i;
         while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::LParen) {
@@ -9689,6 +9715,7 @@ impl Parser<'_> {
                 self.model.planner_objective_tokens = Some(expr_i..expr_end_i);
             }
         }
+        true
     }
 
     fn parse_osr_params(&mut self) {
@@ -10352,6 +10379,7 @@ impl Parser<'_> {
 
     fn collect_shock_stmts(&mut self, start_i: usize, end_i: usize) {
         let saved = self.i;
+        let mut names_from = start_i;
         self.i = start_i;
         while self.i < end_i {
             if self.at(TokenKind::Semi) {
@@ -10365,8 +10393,16 @@ impl Parser<'_> {
                     self.i += 3;
                 } else if self.shock_var_is_scheduled(self.i, end_i) {
                     self.skip_scheduled_shock(end_i);
-                } else if let Some(stmt) = self.parse_shock_var_stmt(end_i) {
-                    self.model.shock_stmts.push(stmt);
+                } else {
+                    let start = self.i;
+                    if let Some(stmt) = self.parse_shock_var_stmt(end_i) {
+                        self.model.shock_stmts.push(stmt);
+                    } else {
+                        // Exclude the complete rejected var / stderr pair from
+                        // the name inventory. Other occurrences still count.
+                        self.collect_shock_vars(names_from, start, true);
+                        names_from = self.i;
+                    }
                 }
             } else if self.at_ident_ci("corr") {
                 if let Some(stmt) = self.parse_shock_corr_stmt(end_i) {
@@ -10385,6 +10421,7 @@ impl Parser<'_> {
                 }
             }
         }
+        self.collect_shock_vars(names_from, end_i, true);
         self.i = saved;
     }
 
@@ -10424,7 +10461,7 @@ impl Parser<'_> {
             let stderr_i = self.i;
             self.bump();
             // Stderr keeps the expression for analysis, never a folded RHS.
-            rhs_expr = self.parse_expr();
+            rhs_expr = self.check_row_power(Self::parse_expr)?;
             if name_complete && self.at(TokenKind::Semi) && self.i < end_i && rhs_expr.is_some() {
                 self.model
                     .format_rows
@@ -10590,7 +10627,7 @@ impl Parser<'_> {
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
         }
         self.eat(TokenKind::Semi);
-        self.consume_block_end(true);
+        self.consume_until_end();
     }
 
     /// VERBATIM_BLOCK reads emitted bytes, not Dynare tokens. A bare END and
@@ -10961,13 +10998,13 @@ impl Parser<'_> {
     }
 
     fn consume_until_end(&mut self) -> usize {
-        self.consume_block_end(true)
+        self.consume_block_end(None)
     }
 
-    fn consume_block_end(&mut self, inspect_rows: bool) -> usize {
+    fn consume_block_end(&mut self, power_row: Option<PowerRow>) -> usize {
         let mut row_head = true;
         loop {
-            if inspect_rows && row_head && self.discard_refused_block_row(false) {
+            if row_head && self.discard_refused_block_row(false, power_row) {
                 row_head = false;
                 continue;
             }
@@ -10987,9 +11024,13 @@ impl Parser<'_> {
 
     /// Collected blocks read their rows after locating END. Remove only a
     /// refused row, retaining its semicolon and all completed earlier rows.
-    pub(super) fn discard_refused_block_row(&mut self, allow_embedded_end: bool) -> bool {
+    fn discard_refused_block_row(
+        &mut self,
+        allow_embedded_end: bool,
+        power_row: Option<PowerRow>,
+    ) -> bool {
         let from = self.i;
-        if !self.refuse_active_row_with_embedded_end(true, allow_embedded_end) {
+        if !self.refuse_active_row_with_limit(true, allow_embedded_end, None, power_row) {
             return false;
         }
         let mut after = self.i;
@@ -11817,25 +11858,13 @@ impl Parser<'_> {
     }
 
     fn record_missing_end(&mut self, keyword: &str, opener_span: Span, body_i: usize) {
-        let insert_offset = if self.at_block_opener() {
-            self.current_start()
-        } else {
-            self.src.len() as u32
-        };
-        let next_block_label = if self.at_block_opener() {
-            let raw = self.lexeme(&self.tokens[self.i]);
-            Some(
-                BLOCK_OPENERS
-                    .iter()
-                    .copied()
-                    .find(|k| raw.eq_ignore_ascii_case(k))
-                    .unwrap_or(raw)
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-        let last_stmt_semi = self.last_semi_in_body(body_i);
+        let boundary = self.missing_end_boundary(keyword, body_i);
+        let last_stmt_semi = boundary.map(|at| self.tokens[at - 1].span.start);
+        let next = boundary
+            .and_then(|at| self.tokens.get(at))
+            .filter(|token| token.kind == TokenKind::Ident);
+        let insert_offset = next.map_or(self.src.len() as u32, |token| token.span.start);
+        let next_block_label = next.map(|token| token.text(self.src).to_owned());
         self.record_issue(ParseIssue {
             kind: ParseIssueKind::MissingEnd {
                 keyword: keyword.to_string(),
@@ -11908,11 +11937,87 @@ impl Parser<'_> {
         });
     }
 
-    fn last_semi_in_body(&self, body_i: usize) -> Option<u32> {
-        (body_i..self.i)
-            .rev()
-            .find(|&i| self.tokens[i].kind == TokenKind::Semi)
-            .map(|i| self.tokens[i].span.start)
+    /// Only a suffix of commands can follow the missing closer. A declared
+    /// command spelling in a model can instead be a homogeneous equation.
+    fn missing_end_boundary(&self, keyword: &str, body_i: usize) -> Option<usize> {
+        let body = self.tokens.get(body_i..self.i)?;
+        if body.last()?.kind != TokenKind::Semi {
+            return None;
+        }
+        let mut at = self.i;
+        let mut start = body_i;
+        let mut previous_end = 0;
+        let mut depth = 0usize;
+        for (offset, token) in body.iter().enumerate() {
+            // One written insertion must execute once. A macro loop can
+            // revisit even a verbatim semicolon or command name.
+            if token.span.start < previous_end || self.cancelled() {
+                return None;
+            }
+            previous_end = token.span.end;
+            match token.kind {
+                TokenKind::LParen => {
+                    depth += 1;
+                    continue;
+                }
+                TokenKind::RParen => {
+                    depth = depth.checked_sub(1)?;
+                    continue;
+                }
+                TokenKind::Semi => {}
+                _ => continue,
+            }
+            let end = body_i + offset;
+            if start == end || depth != 0 {
+                return None;
+            }
+            let head = &self.tokens[start];
+            let second = self.tokens[start + 1].kind;
+            let command_shape = second == TokenKind::Semi
+                || (second == TokenKind::LParen && self.tokens[end - 1].kind == TokenKind::RParen);
+            let command = head.kind == TokenKind::Ident
+                && (keyword == "model"
+                    || command_shape
+                    || is_trailing_symbol_command(head.text(self.src)))
+                && second != TokenKind::Eq
+                && !self.declared_spelling(head.text(self.src))
+                && crate::engine::language::command_skip::is_parse_skip_command(
+                    head.text(self.src),
+                );
+            if command {
+                if !command_shape || start == body_i || head.lexeme.is_some() {
+                    return None;
+                }
+                at = at.min(start);
+            } else if at != self.i {
+                return None;
+            }
+            start = end + 1;
+        }
+        let semi = &self.tokens[at - 1];
+        let next = self.tokens.get(at)?;
+        // The next opener may be outside the inspected body, in a loop.
+        // Never move a closer across a written macro boundary.
+        let gap = self
+            .src
+            .get(semi.span.end as usize..next.span.start as usize)?;
+        if gap.contains("@#") || next.lexeme.is_some() {
+            return None;
+        }
+        if keyword == "model"
+            && !matches!(
+                self.tokens[at - 2].kind,
+                TokenKind::Ident | TokenKind::Number | TokenKind::RParen
+            )
+        {
+            return None;
+        }
+        (semi.lexeme.is_none()
+            && self
+                .src
+                .get(semi.span.start as usize..semi.span.end as usize)
+                == Some(";"))
+        .then_some(at)
     }
 
     fn in_complete_block(&self, blocks: &std::cell::OnceCell<SpanCoverage>, byte: u32) -> bool {
@@ -12229,6 +12334,40 @@ impl Parser<'_> {
         let expression = self.parse_expr();
         self.nonassociative_power = previous;
         expression
+    }
+
+    /// A power refusal can be nested in an otherwise complete expression.
+    /// Leave the delimiter to the caller and skip committing this row only.
+    fn check_row_power<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let before = self.ungrouped_power_refusals;
+        let model_uses = self.model.model_expression_uses.len();
+        let ordinary_uses = self.model.outside_expression_uses.len();
+        let events = self.model.symbol_type_events.len();
+        let locals = self.model.mod_file_locals.len();
+        let externals = self.model.external_function_names.len();
+        let previous = self.nonassociative_power;
+        self.nonassociative_power = true;
+        let row = read(self);
+        self.nonassociative_power = previous;
+        if before == self.ungrouped_power_refusals {
+            return Some(row);
+        }
+        // Preserve earlier diagnostic callbacks, but do not let these reads
+        // borrow the next accepted statement's identity.
+        self.model.model_expression_uses.truncate(model_uses);
+        self.model.outside_expression_uses.truncate(ordinary_uses);
+        self.model.discard_implicit_declarations(events);
+        self.model.mod_file_locals.truncate(locals);
+        for id in self.model.external_function_names.drain(externals..) {
+            if let Some(info) = self.supplemental_names.get_mut(&id) {
+                info.external = false;
+                info.implicit_call = false;
+            }
+        }
+        if let Some(reads) = &mut self.model.history.local_reads {
+            reads.truncate(reads.partition_point(|&i| i < model_uses));
+        }
+        None
     }
 
     fn parse_bp(&mut self, min_bp: u8) -> Option<ExprId> {
@@ -13056,24 +13195,7 @@ impl Parser<'_> {
     }
 
     fn infix_op(&self) -> Option<(u8, u8, BinOp)> {
-        match self.tokens.get(self.i)?.kind {
-            TokenKind::Plus => Some((3, 4, BinOp::Add)),
-            TokenKind::Minus => Some((3, 4, BinOp::Sub)),
-            TokenKind::Star => Some((5, 6, BinOp::Mul)),
-            TokenKind::Slash => Some((5, 6, BinOp::Div)),
-            TokenKind::Caret => Some((
-                9,
-                if self.nonassociative_power { 10 } else { 8 },
-                BinOp::Pow,
-            )),
-            TokenKind::Lt => Some((1, 2, BinOp::Lt)),
-            TokenKind::Gt => Some((1, 2, BinOp::Gt)),
-            TokenKind::Le => Some((1, 2, BinOp::Le)),
-            TokenKind::Ge => Some((1, 2, BinOp::Ge)),
-            TokenKind::EqEq => Some((1, 2, BinOp::EqEq)),
-            TokenKind::Ne => Some((1, 2, BinOp::Ne)),
-            _ => None,
-        }
+        infix_binding(self.tokens.get(self.i)?.kind, self.nonassociative_power)
     }
 
     fn at_expr_stop(&self) -> bool {

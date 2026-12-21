@@ -17,6 +17,7 @@ const OP_CHARS: &[char] = &[
 pub(super) fn check_shape(
     model: &Model,
     calibration: &super::calibration::Calibration<'_>,
+    conflicts: &super::check_e030::DeclarationConflicts,
 ) -> Vec<Diagnostic> {
     let index = model.line_index();
     let mut out = super::equation_check(model, &model.history.unique_equations, || {
@@ -30,7 +31,7 @@ pub(super) fn check_shape(
     out.extend(check_w042(model));
     out.extend(check_i050(model));
     out.extend(check_w050_w053(model));
-    out.extend(check_w051(model));
+    out.extend(check_w051(model, &conflicts.names));
     out.extend(check_w052(model));
     out.extend(check_e217(model));
     out.extend(check_e218(model));
@@ -961,7 +962,7 @@ fn check_w050_w053(model: &Model) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn check_w051(model: &Model) -> Vec<Diagnostic> {
+fn check_w051(model: &Model, conflicts: &HashSet<Name>) -> Vec<Diagnostic> {
     if crate::engine::diagnostics::check_w211::perfect_foresight_command(model) {
         return Vec::new();
     }
@@ -981,7 +982,7 @@ fn check_w051(model: &Model) -> Vec<Diagnostic> {
         if crate::engine::control::cancelled() {
             return Default::default();
         }
-        if exo.contains(&entry.name) {
+        if exo.contains(&entry.name) && !conflicts.contains(&entry.name) {
             let name = model.name(entry.name);
             diagnostics.push(Diagnostic {
                 span: entry.span,

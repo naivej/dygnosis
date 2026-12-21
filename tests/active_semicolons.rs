@@ -16,6 +16,95 @@ use tower_lsp::lsp_types::*;
 const MERGED: &str = "merged due to a missing semicolon";
 const UNBALANCED: &str = "Unbalanced parentheses";
 
+// A line-end guess can move a homogeneous equation out of the model or
+// swallow commands on the same line as the last equation.
+#[test]
+fn missing_model_end_uses_the_same_boundary_for_advice_and_edit() {
+    for (prefix, tail, line, equations) in [
+        ("var y;\nmodel;\ny=1;\n", "resid;\nsteady;\ncheck;\n", 4, 1),
+        ("var y;\nmodel;\ny=1;\n", "resid;\nsteady;\ncheck;", 4, 1),
+        ("var y; model; y=1; ", "resid; steady; check;", 1, 1),
+        (
+            "var y check;\nmodel;\ny=1;\ncheck;\n",
+            "resid;\nsteady;",
+            5,
+            2,
+        ),
+    ] {
+        let text = format!("{prefix}{tail}");
+        let issue = check_parse(&parse(&text))
+            .into_iter()
+            .find(|d| d.message.contains("Missing 'end;'"))
+            .unwrap();
+        assert!(
+            issue.message.contains("resid") && issue.message.contains(&format!("line {line}")),
+            "{issue:?}"
+        );
+        let fixed = apply_fix(&text, &[issue.fix.unwrap()]);
+        assert!(fixed.trim_end().ends_with(tail.trim_end()), "{fixed}");
+        let model = parse(&fixed);
+        assert_eq!(model.equations.len(), equations, "{fixed}");
+        assert!(check_parse(&model).is_empty(), "{fixed}");
+    }
+}
+
+#[test]
+fn a_command_spelling_alone_does_not_prove_a_block_boundary() {
+    for body in [
+        "y=1; check + 1;",
+        "y=1; resid; y=2;",
+        "y=1; steady",
+        "y=1 +; resid;",
+        "y=1; resid(;",
+        "y=1;\n@#for i in 1:2\nresid;\n@#endfor\n",
+        "y=1;\n@#for i in 1:2\ninitval; y=1; end;\n@#endfor\n",
+        "\n@#for i in 1:2\ny=@{i};\n@#endfor\n",
+    ] {
+        let text = format!("var y; model; {body}");
+        let issue = check_parse(&parse(&text))
+            .into_iter()
+            .find(|d| d.message.contains("Missing 'end;'"))
+            .unwrap();
+        assert!(
+            issue.fix.is_none() && !issue.message.contains("Fix:"),
+            "{text}: {issue:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_closer_cannot_trap_commands_in_other_blocks() {
+    let uncertain = "var y; model; y=1; end; histval; y(0)=1; stoch_simul(order=1) y;";
+    let missing = check_parse(&parse(uncertain))
+        .into_iter()
+        .find(|d| d.message.contains("Missing 'end;'"))
+        .unwrap();
+    assert!(
+        missing.fix.is_none() && !missing.message.contains("Fix:"),
+        "{missing:?}"
+    );
+    for body in [
+        "histval; y(0)=1;",
+        "matched_moments; y;",
+        "optim_weights; y 1;",
+        "ramsey_constraints; y>0;",
+    ] {
+        let source = format!("var y; model; y=1; end; {body} steady;");
+        let issue = check_parse(&parse(&source))
+            .into_iter()
+            .find(|d| d.message.contains("Missing 'end;'"))
+            .unwrap();
+        if let Some(edit) = issue.fix {
+            assert!(
+                apply_fix(&source, &[edit]).ends_with("end; steady;"),
+                "{body}"
+            );
+        } else {
+            assert!(!issue.message.contains("Fix:"), "{issue:?}");
+        }
+    }
+}
+
 fn messages(text: &str) -> Vec<String> {
     check_parse(&parse(text))
         .into_iter()
@@ -476,6 +565,33 @@ fn repaired(text: &str) -> String {
     );
     assert!(!has_needle(&edited, MERGED), "{edited}");
     edited
+}
+
+#[test]
+fn merged_equation_advice_preserves_the_whole_left_side() {
+    let prefix = "var y z; parameters a; a=2; model;\n";
+    let source = format!("{prefix}y = 1\na*z = y;\nend;");
+    let issue = merged_diag(&source);
+    assert!(issue.message.contains("a*z"), "{issue:?}");
+    assert!(!issue.message.contains("'z ="), "{issue:?}");
+    let fixed = repaired(&source);
+    assert_eq!(fixed, format!("{prefix}y = 1;\na*z = y;\nend;"));
+    // An unfinished first expression makes the apparent split ambiguous.
+    let ambiguous = merged_diag(&format!("{prefix}y = 1 +\na*z = y;\nend;"));
+    assert!(ambiguous.fix.is_none());
+    assert!(
+        !ambiguous.message.contains("Fix:") && !ambiguous.message.contains("a*z"),
+        "{ambiguous:?}"
+    );
+    let ungrouped = merged_diag(&format!("{prefix}y = 1 a^2^3*z = y; end;"));
+    assert!(
+        ungrouped.fix.is_none() && !ungrouped.message.contains("a^2"),
+        "{ungrouped:?}"
+    );
+    for lhs in ["a^(2^3)*z", "a^-2^3*z", "a^2*z^3"] {
+        let source = format!("{prefix}y = 1\n{lhs} = y; end;");
+        assert!(merged_diag(&source).fix.is_some(), "{source}");
+    }
 }
 
 #[test]

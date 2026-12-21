@@ -1,5 +1,29 @@
 use dygnosis::{Severity, analyze, parse};
 
+// Declaration order cannot settle a disputed type or hide an independent warning.
+#[test]
+fn conflicting_types_withhold_only_advice_that_uses_the_conflict() {
+    for names in ["var y; varexo y;", "varexo y; var y;"] {
+        let text = format!("{names} varexo u; model; y=u; end; initval; y=1; u=1; end;");
+        let rows = analyze(&parse(&text));
+        assert!(rows.iter().any(|d| d.code == "E030"), "{text}");
+        assert!(!rows.iter().any(|d| d.code == "W013"), "{text}");
+        let warned: Vec<_> = rows
+            .iter()
+            .filter(|d| d.code == "W051")
+            .map(|d| &text[d.span.start as usize..d.span.end as usize])
+            .collect();
+        assert_eq!(warned, ["u=1;"], "{text}");
+    }
+    for names in ["parameters u; varexo u;", "varexo u; parameters u;"] {
+        let text = format!("var y; {names} model; y=1; y=2; end;");
+        let rows = analyze(&parse(&text));
+        for code in ["E030", "W013"] {
+            assert!(rows.iter().any(|d| d.code == code), "{text}: {code}");
+        }
+    }
+}
+
 #[test]
 fn a_failed_qualified_assignment_suppresses_only_its_own_calibration_warning() {
     // All iterations share one written span. A span-based filter used to hide

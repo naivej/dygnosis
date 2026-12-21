@@ -3,6 +3,17 @@
 Each entry describes the release at the time. Feature names and interfaces can
 change in later releases; see Dygnosis Help for current guidance.
 
+## v0.13.1
+
+In VS Code and MCP, missing `end;` messages agree with the suggested edit,
+and missing semicolon hints preserve the full left side of an equation.
+Conflicting declarations no longer trigger advice that depends on the
+variable's disputed type.
+
+Dygnosis flags the second `^` in `a^b^c` in more places, including
+`endval`, `histval`, shock standard deviations and policy objectives.
+Use parentheses to specify which power to evaluate first.
+
 ## v0.13.0
 
 In VS Code, diagnostics and hover update faster as you edit large models.

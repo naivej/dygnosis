@@ -1,11 +1,41 @@
 //! E030 different-types / duplicate `#`, and W031 same-kind duplicate declaration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::diagnostics::{Diagnostic, RelatedDiagnostic, Severity};
 use crate::engine::language::expr::ExprKind;
 use crate::engine::language::intern::Name;
-use crate::engine::language::model::Model;
+use crate::engine::language::model::{Model, SymbolKind};
+
+#[derive(Default)]
+pub(super) struct DeclarationConflicts {
+    pub names: HashSet<Name>,
+    pub aggregate_count: bool,
+}
+
+pub(super) fn with_conflicts(model: &Model) -> (Vec<Diagnostic>, DeclarationConflicts) {
+    let mut conflicts = DeclarationConflicts::default();
+    let mut diagnostics = Vec::new();
+    if !visit_duplicates(model, |row| {
+        if row.conflict {
+            conflicts
+                .names
+                .insert(model.symbol_type_events[row.index].name);
+            conflicts.aggregate_count |= row.changes_count;
+        }
+        diagnostics.push(row.diagnostic(model));
+    }) {
+        return Default::default();
+    }
+    diagnostics.extend(check_model_local_dups(model, &mut Vec::new()));
+    (diagnostics, conflicts)
+}
+
+/// Standalone and post-selection count checks have no prior declaration report.
+pub(super) fn aggregate_count_disputed(model: &Model) -> bool {
+    let mut disputed = false;
+    !visit_duplicates(model, |row| disputed |= row.changes_count) || disputed
+}
 
 pub fn check_e030(model: &Model) -> Vec<Diagnostic> {
     parse_receipts(model)
@@ -16,7 +46,13 @@ pub fn check_e030(model: &Model) -> Vec<Diagnostic> {
 
 pub(crate) fn parse_receipts(model: &Model) -> Vec<(Diagnostic, usize)> {
     let mut orders = Vec::new();
-    let mut out = check_duplicate_declarations(model, &mut orders, &mut Vec::new());
+    let mut out = Vec::new();
+    if !visit_duplicates(model, |row| {
+        orders.push(declaration_callback_order(model, row.index));
+        out.push(row.diagnostic(model));
+    }) {
+        return Vec::new();
+    }
     out.extend(check_model_local_dups(model, &mut orders));
     out.into_iter().zip(orders).collect()
 }
@@ -44,45 +80,72 @@ pub(crate) fn declaration_callback_order(model: &Model, event_index: usize) -> u
 /// The failing declaration event is part of the same sequential driver loop
 /// as earlier successful names, even when they share one statement boundary.
 pub(crate) fn conflicting_declaration_events(model: &Model) -> Vec<(usize, usize)> {
-    let mut orders = Vec::new();
     let mut events = Vec::new();
-    let diagnostics = check_duplicate_declarations(model, &mut orders, &mut events);
-    diagnostics
-        .into_iter()
-        .zip(orders)
-        .zip(events)
-        .filter_map(|((diagnostic, order), event)| {
-            (diagnostic.severity == Severity::Error).then_some((event, order))
-        })
-        .collect()
+    if !visit_duplicates(model, |row| {
+        if row.conflict {
+            events.push((row.index, declaration_callback_order(model, row.index)));
+        }
+    }) {
+        return Vec::new();
+    }
+    events
 }
 
-fn check_duplicate_declarations(
-    model: &Model,
-    orders: &mut Vec<usize>,
-    events: &mut Vec<usize>,
-) -> Vec<Diagnostic> {
+struct Duplicate {
+    first: usize,
+    index: usize,
+    conflict: bool,
+    changes_count: bool,
+}
+
+impl Duplicate {
+    fn diagnostic(&self, model: &Model) -> Diagnostic {
+        let event = &model.symbol_type_events[self.index];
+        let first = &model.symbol_type_events[self.first];
+        let name = model.name(event.name);
+        let (severity, code, message) = if self.conflict {
+            (
+                Severity::Error,
+                "E030",
+                format!("Symbol {name} declared twice with different types!"),
+            )
+        } else {
+            (
+                Severity::Warning,
+                "W031",
+                format!("Symbol {name} declared twice."),
+            )
+        };
+        Diagnostic {
+            span: event.span,
+            severity,
+            code: code.to_string(),
+            message,
+            fix: None,
+            related: vec![RelatedDiagnostic::type_event(first.span, self.first)],
+            tags: Vec::new(),
+            model_dimension: None,
+            display_keyword: None,
+            writing: None,
+        }
+    }
+}
+
+/// A cancelled walk has no usable prefix, including for standalone callers.
+#[must_use]
+fn visit_duplicates(model: &Model, mut visit: impl FnMut(Duplicate)) -> bool {
     if model.declarations_are_unique() {
-        return Vec::new();
+        return true;
     }
     // Expanded tokens retain their written spans, so two macro iterations can
     // have the same span. Use the event order captured during parsing instead.
-    let mut seen: HashMap<
-        Name,
-        (
-            crate::engine::language::model::SymbolKind,
-            bool,
-            crate::engine::language::span::Span,
-            usize,
-        ),
-    > = HashMap::new();
-    let mut diagnostics = Vec::new();
+    let mut seen: HashMap<Name, (SymbolKind, bool, usize)> = HashMap::new();
     // Both lists follow parser execution order. Implicit events can have no
     // written declaration and dimension rows can share the previous context.
     let mut written = model.written_declarations.iter().peekable();
     for (event_index, event) in model.symbol_type_events.iter().enumerate() {
         if crate::engine::control::cancelled() {
-            return Default::default();
+            return false;
         }
         if event.changed {
             if let Some(previous) = seen.get_mut(&event.name) {
@@ -98,49 +161,19 @@ fn check_duplicate_declarations(
         let heterogeneous = written
             .next_if(|row| row.declaration.symbol_type_context.index() == event_index + 1)
             .is_some_and(|row| row.declaration.heterogeneity.is_some());
-        let Some(&(prev_kind, previous_heterogeneous, first_span, first_index)) =
-            seen.get(&event.name)
-        else {
-            seen.insert(
-                event.name,
-                (event.kind, heterogeneous, event.span, event_index),
-            );
+        let Some(&(prev_kind, previous_heterogeneous, first_index)) = seen.get(&event.name) else {
+            seen.insert(event.name, (event.kind, heterogeneous, event_index));
             continue;
         };
-        let name = model.name(event.name);
-        if prev_kind == event.kind && previous_heterogeneous == heterogeneous {
-            orders.push(declaration_callback_order(model, event_index));
-            events.push(event_index);
-            diagnostics.push(Diagnostic {
-                span: event.span,
-                severity: Severity::Warning,
-                code: "W031".to_string(),
-                message: format!("Symbol {name} declared twice."),
-                fix: None,
-                related: vec![RelatedDiagnostic::type_event(first_span, first_index)],
-                tags: Vec::new(),
-                model_dimension: None,
-                display_keyword: None,
-                writing: None,
-            });
-            continue;
-        }
-        orders.push(declaration_callback_order(model, event_index));
-        events.push(event_index);
-        diagnostics.push(Diagnostic {
-            span: event.span,
-            severity: Severity::Error,
-            code: "E030".to_string(),
-            message: format!("Symbol {name} declared twice with different types!"),
-            fix: None,
-            related: vec![RelatedDiagnostic::type_event(first_span, first_index)],
-            tags: Vec::new(),
-            model_dimension: None,
-            display_keyword: None,
-            writing: None,
+        visit(Duplicate {
+            first: first_index,
+            index: event_index,
+            conflict: prev_kind != event.kind || previous_heterogeneous != heterogeneous,
+            changes_count: (prev_kind == SymbolKind::Var && !previous_heterogeneous)
+                != (event.kind == SymbolKind::Var && !heterogeneous),
         });
     }
-    diagnostics
+    true
 }
 
 fn check_model_local_dups(model: &Model, orders: &mut Vec<usize>) -> Vec<Diagnostic> {

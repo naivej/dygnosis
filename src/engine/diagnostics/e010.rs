@@ -8,6 +8,10 @@ use crate::engine::language::model::{Decl, Equation, Model, PolicyCommand};
 use crate::engine::language::span::Span;
 
 pub fn check_e010(model: &Model) -> Vec<Diagnostic> {
+    check_count(model, || super::check_e030::aggregate_count_disputed(model))
+}
+
+pub(super) fn check_count(model: &Model, disputed: impl FnOnce() -> bool) -> Vec<Diagnostic> {
     if model.model_rows_rejected() {
         return Vec::new();
     }
@@ -19,7 +23,7 @@ pub fn check_e010(model: &Model) -> Vec<Diagnostic> {
     let endogenous = model.final_endogenous();
     let n_endo = endogenous.len();
     let expected = planner_expected_delta(model);
-    if n_eq as i32 - n_endo as i32 == expected.unwrap_or(0) {
+    if n_eq as i32 - n_endo as i32 == expected.unwrap_or(0) || disputed() {
         return Vec::new();
     }
 
