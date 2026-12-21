@@ -30,6 +30,15 @@ link. Add lookup folders in [Dynare: Search Paths](settings:dynare.searchPaths)
 (resolved relative to the workspace folder, or the model root's folder for an
 outside file).
 
+For a relative `@#include`, Dynare starts in the model root folder, even
+inside another include. It then checks configured search paths and folders
+added by earlier `@#includepath` directives. For example, if `parts/model.inc`
+needs `parts/params.inc`, write `@#include "parts/params.inc"` there.
+
+Right-click the directive and choose **Dygnosis: Explain include resolution**
+to see which file each call selected, the macro values used in the filename
+and the folders tried. See [Macro directives in the Dynare manual](https://www.dynare.org/manual/the-model-file.html#macro-directives).
+
 ## Model structure and counts
 
 The status bar shows variable and equation counts across the aggregate model

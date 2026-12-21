@@ -17,6 +17,8 @@ pub(crate) struct SourcePreview {
     pub text: String,
     pub ranges: Vec<Span>,
     pub token_spans: Vec<Option<Span>>,
+    // Compact join offsets already verified against these same displayed tokens.
+    pub(crate) emitted: Vec<(Span, usize)>,
     pub hover_inventory: Option<Box<SourceInventory>>,
     /// False when active tokens disagree with the stored expansion.
     pub proven: bool,
@@ -180,6 +182,7 @@ pub(crate) fn source_with_evaluations(
         text: layout.text,
         ranges,
         token_spans,
+        emitted,
         hover_inventory,
         proven,
         fragments: layout.fragments,

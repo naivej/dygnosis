@@ -86,7 +86,7 @@ export interface ModelInfo {
   status?: string; message?: string;
   incomplete_reasons?: { code?: string; message?: string; location?: unknown }[];
   analysis?: AnalysisMetadata; source_browsing?: boolean; browsing_documents?: string[];
-  macro_actions?: { definition: boolean; branch: boolean };
+  macro_actions?: { definition: boolean; branch: boolean; include?: boolean };
   has_named_equation?: boolean;
 }
 export function record(value: unknown): value is Record<string, unknown> {
@@ -218,7 +218,7 @@ export function parseModelInfo(value: unknown, root: string, document: string, d
       !strings(value.owner_roots) ||
       !(value.browsing_documents === undefined || strings(value.browsing_documents)) ||
       !(value.source_browsing === undefined || typeof value.source_browsing === "boolean") ||
-      (value.macro_actions !== undefined && (!record(value.macro_actions) || typeof value.macro_actions.definition !== "boolean" || typeof value.macro_actions.branch !== "boolean")) ||
+      (value.macro_actions !== undefined && (!record(value.macro_actions) || typeof value.macro_actions.definition !== "boolean" || typeof value.macro_actions.branch !== "boolean" || (value.macro_actions.include !== undefined && typeof value.macro_actions.include !== "boolean"))) ||
       (value.has_named_equation !== undefined && typeof value.has_named_equation !== "boolean") ||
       !(value.dependency_candidates === undefined || strings(value.dependency_candidates)) ||
       !(value.inactive_ranges === undefined || Array.isArray(value.inactive_ranges) && value.inactive_ranges.every(range)) ||

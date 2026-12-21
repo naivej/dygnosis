@@ -89,7 +89,8 @@ const vscode = {
     createOutputChannel: () => ({ appendLine: message => host.clientLogs.push(message), append() {}, show() {}, dispose() {} }),
     showErrorMessage: async message => { host.messages.push(message); },
     showTextDocument: async (document, options) => {
-      host.shown.push({ document, options }); host.editor = { document, selection: new Range(1, 0), viewColumn: options?.viewColumn, setDecorations() {} };
+      host.shown.push({ document, options }); host.editor = { document, selection: new Range(1, 0), viewColumn: options?.viewColumn, setDecorations() {},
+        revealRange(range) { host.revealed = range; } };
       host.active.fire(host.editor); return host.editor;
     },
     createTextEditorDecorationType: () => ({ dispose() {}, key: "macro" }),
@@ -199,7 +200,13 @@ function setup(options = {}) {
   Object.assign(service, options);
   const previews = registerEffectivePreview(service), registration = registerOriginJumps(service, previews);
   const run = id => host.commands.get(`dygnosis.${id}`)();
-  const show = async () => { await run("showEffectiveModel"); await flush(); return previews.sessions().at(-1); };
+  const show = async () => {
+    await run("showEffectiveModel"); await flush();
+    // Most navigation tests use the older engine handshake. Only subsequent
+    // action outcomes belong to the navigation assertions.
+    if (host.messages[0]?.includes("cannot locate written positions")) host.messages.shift();
+    return previews.sessions().at(-1);
+  };
   const activate = session => { host.editor = { document: session.document, selection: new Range(1, 0), setDecorations() {} }; host.active.fire(host.editor); };
   const edit = (document = rootDocument) => { ++document.version; host.edited.fire({ document, contentChanges: [{ text: "changed" }] }); };
   const close = session => { session.document.isClosed = true; host.documents.delete(session.uri.toString()); host.closed.fire(session.document); };
@@ -223,7 +230,44 @@ test("preview menu URI retains the root picker and opens the selected preview", 
   assert.deepEqual(env.service.requests.map(({ command, args }) => ({ command, args })),
     [{ command: "dynare/showEffectiveModel", args: [{ root_uri: main, layout: "source" }] }]);
   assert.equal(env.host.shown.length, 1);
+  assert.match(env.host.messages[0], /cannot locate written positions.*Showing the start/);
   env.registration.dispose(); env.previews.dispose();
+});
+
+test("written position opens the selected occurrence from the captured selection", async () => {
+  // Guards losing the initial selection or jumping to the first repeated expansion.
+  const env = setup();
+  env.service.client.initializeResult.capabilities.experimental.dygnosis.effectivePreview.written_position = true;
+  env.host.editor.selection = { start: { line: 1, character: 2 }, active: { line: 1, character: 4 }, end: { line: 1, character: 4 } };
+  env.host.editor.selections = [env.host.editor.selection, new Range(0, 0)];
+  env.service.value = payload({ written_matches: { complete: true, matches: [
+    { effective_range: new Range(1, 0, 1, 1), snippet: "y", context: "first" },
+    { effective_range: new Range(2, 0, 2, 3), snippet: "end", context: "second" },
+  ] } });
+  env.host.pick = items => items[1];
+  await env.run("showEffectiveModel");
+  assert.deepEqual(env.service.requests[0].args[0].written_position, {
+    document_uri: main, document_version: 1, position: { line: 1, character: 2 },
+  });
+  assert.deepEqual(env.host.revealed, new Range(2, 0, 2, 3));
+  assert.ok(env.service.validations.length >= 1);
+  env.registration.dispose(); env.previews.dispose();
+});
+
+test("cancelled and stale written-position choices leave the source open", async () => {
+  // Guards navigation after cancellation or an edit during the picker.
+  for (const stale of [false, true]) {
+    const env = setup();
+    env.service.client.initializeResult.capabilities.experimental.dygnosis.effectivePreview.written_position = true;
+    env.service.value = payload({ written_matches: { complete: false, matches: [
+      { effective_range: new Range(1, 0, 1, 1), snippet: "y" },
+    ] } });
+    env.host.pick = items => { if (stale) { env.edit(); return items[0]; } return undefined; };
+    await env.run("showEffectiveModel");
+    assert.equal(env.host.shown.length, 0);
+    assert.equal(env.previews.sessions().length, 0);
+    env.registration.dispose(); env.previews.dispose();
+  }
 });
 
 // Guards stale snapshots and canceled requests returning hover for a replaced preview.
@@ -876,6 +920,20 @@ test("owner presentation updates do not stale previews and root invalidations st
   env.activate(first); assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), true);
   env.activate(second); assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), false);
   env.registration.dispose(); env.previews.dispose();
+});
+
+test("pending preview checks the actual revision after a dependency notification", async () => {
+  for (const changed of [true, false]) {
+    const env = setup(), pending = deferred();
+    env.service.executeHook = () => pending.promise;
+    const showing = env.show(); await flush();
+    env.service.changed.fire({ root: main, reason: "input" });
+    if (changed) env.service.value.revision = "edited";
+    pending.resolve(payload()); await showing;
+    assert.ok(env.service.validations.some(call => call.revision === payload().revision));
+    assert.equal(env.host.shown.length, changed ? 0 : 1);
+    env.registration.dispose(); env.previews.dispose();
+  }
 });
 
 test("initial preview discards old engine and native document contexts before exposing a session", async () => {

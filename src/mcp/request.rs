@@ -30,6 +30,19 @@ pub(crate) struct Target {
     pub column: u32,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WrittenPosition {
+    /// Exact source file key. Omit for the root.
+    pub file: Option<String>,
+    /// One-based written line.
+    #[schemars(range(min = 1))]
+    pub line: u32,
+    /// One-based Unicode-scalar column.
+    #[schemars(range(min = 1))]
+    pub column: u32,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct LineRange {
     /// First selected line, one-based and inclusive.
@@ -65,6 +78,10 @@ pub(crate) struct ScopedEquation {
 /// tool accepts only its own projection; validation checks cross-field rules.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct Params {
+    /// Find generated occurrences of this written position.
+    pub written_position: Option<WrittenPosition>,
+    /// Explain the include directive at this written position.
+    pub include_position: Option<WrittenPosition>,
     pub view: Option<super::canonical::View>,
     #[serde(skip)]
     #[schemars(skip)]
@@ -172,7 +189,7 @@ fn fields(tool: &str) -> Vec<&'static str> {
     }
     fields.extend_from_slice(match tool {
         "dynare_diagnose" => &["code", "severity", "file"],
-        "dynare_model_info" => &["file"],
+        "dynare_model_info" => &["file", "include_position"],
         "dynare_related_files" => &[],
         "dynare_find_references" => &[
             "symbol",
@@ -198,7 +215,12 @@ fn fields(tool: &str) -> Vec<&'static str> {
             "view",
             "file",
         ],
-        "dynare_expand" => &["line_range", "expanded_range", "equation_id"],
+        "dynare_expand" => &[
+            "line_range",
+            "expanded_range",
+            "equation_id",
+            "written_position",
+        ],
         "dynare_format" => &[
             "file",
             "line_range",
@@ -275,6 +297,28 @@ pub(crate) fn prune_definitions(schema: &mut serde_json::Map<String, Value>) {
     }
 }
 
+pub(super) fn validate_positions(
+    written: Option<&WrittenPosition>,
+    include: Option<&WrittenPosition>,
+    another_selector: bool,
+) -> Result<(), rmcp::ErrorData> {
+    if [written, include]
+        .into_iter()
+        .flatten()
+        .any(|p| p.line == 0 || p.column == 0)
+    {
+        return Err(invalid(
+            "Written positions require a one-based line and column",
+        ));
+    }
+    if written.is_some() && another_selector {
+        return Err(invalid(
+            "written_position cannot be combined with equation, line_range or expanded_range",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn decode(tool: &str, value: &Value) -> Result<Params, rmcp::ErrorData> {
     let object = value
         .as_object()
@@ -296,6 +340,13 @@ pub(crate) fn decode(tool: &str, value: &Value) -> Result<Params, rmcp::ErrorDat
     }
     let params: Params =
         serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
+    validate_positions(
+        params.written_position.as_ref(),
+        params.include_position.as_ref(),
+        params.equation_id.is_some()
+            || params.line_range.is_some()
+            || params.expanded_range.is_some(),
+    )?;
     if params
         .scope
         .as_ref()
@@ -451,13 +502,15 @@ fn dispatch_query(
     control
         .check()
         .map_err(|e| rmcp::ErrorData::internal_error(e.message, None))?;
-    let mut projected_pages =
-        if params.agent_output && params.view == Some(super::canonical::View::Source) {
-            // The final paging step preserves the existing invalid cursor outcome.
-            prepare_pages(tool, &arguments, &params, &snapshot.revision).ok()
-        } else {
-            None
-        };
+    let mut projected_pages = if params.agent_output
+        && (params.view == Some(super::canonical::View::Source)
+            || params.include_position.is_some())
+    {
+        // The final paging step preserves the existing invalid cursor outcome.
+        prepare_pages(tool, &arguments, &params, &snapshot.revision).ok()
+    } else {
+        None
+    };
     let mut result = match tool {
         "dynare_symbol_info" if params.view == Some(super::canonical::View::Source) => {
             super::source_views::symbols(&snapshot, &params, projected_pages.as_mut())?
@@ -501,14 +554,58 @@ fn dispatch_query(
             }
             ToolResult::new(rows)
         }
-        "dynare_model_info" => ToolResult::new(model_info(&mut snapshot, &params)?),
+        "dynare_model_info" => {
+            let mut data = model_info(&mut snapshot, &params)?;
+            if let Some(pos) = &params.include_position {
+                let (file, byte) = written_target(&snapshot, pos)?;
+                data["include_resolution"] = snapshot
+                    .workspace
+                    .include_resolution(
+                        &snapshot.root,
+                        &file,
+                        byte,
+                        byte,
+                        |n, complete| {
+                            projected_pages.as_mut().map_or(0..n, |p| {
+                                p.projection_range("include_resolution.executions", n, complete)
+                            })
+                        },
+                        |file, span| written_location(&snapshot, file, span),
+                    )
+                    .map_err(invalid)?;
+            }
+            let mut result = ToolResult::new(data);
+            if result.data["include_resolution"]["complete"] == false {
+                let message = result.data["include_resolution"]["message"]
+                    .as_str()
+                    .unwrap_or("The include trace is incomplete.")
+                    .to_owned();
+                result.cause("partial", "INCLUDE_TRACE_INCOMPLETE", message);
+                if result.data["include_resolution"]["limited"] == true {
+                    result.limits.push(json!({"code":"INCLUDE_TRACE_LIMIT","affected_work":"include resolution","omitted":"executions or value details"}));
+                }
+            }
+            result
+        }
         "dynare_equations" if params.view == Some(super::canonical::View::Source) => {
             super::source_views::equations(&snapshot, &params, projected_pages.as_mut())?
         }
         "dynare_equations" => {
             equation_query(&mut snapshot, &params, &arguments, &mut projected_pages)?
         }
-        "dynare_expand" => expand_query(&snapshot, &params, &arguments, &mut projected_pages)?,
+        "dynare_expand" => {
+            if let Some(pos) = &params.written_position {
+                written_matches(
+                    &mut snapshot,
+                    pos,
+                    &params,
+                    &arguments,
+                    &mut projected_pages,
+                )?
+            } else {
+                expand_query(&snapshot, &params, &arguments, &mut projected_pages)?
+            }
+        }
         "dynare_related_files" => {
             if snapshot.root_file.is_none() {
                 return Err(invalid(
@@ -901,6 +998,154 @@ pub(super) fn line_bytes(
         .line_start(range.start_line - 1)
         .ok_or_else(invalid_range)?;
     Ok(start..index.line_start(range.end_line).unwrap_or(text.len()))
+}
+
+fn written_location(
+    snapshot: &SourceSnapshot,
+    file: &str,
+    span: crate::engine::language::span::Span,
+) -> Option<Value> {
+    Some(json!({"file":snapshot.written_file(Some(file)),"range":snapshot.range(file,span)?}))
+}
+
+fn written_target(
+    snapshot: &SourceSnapshot,
+    pos: &WrittenPosition,
+) -> Result<(String, u32), rmcp::ErrorData> {
+    if snapshot.root_file.is_none() && pos.file.is_some() {
+        return Err(invalid("Omit file for a text source"));
+    }
+    let file = pos.file.as_ref().unwrap_or(&snapshot.root);
+    let Some((text, index)) = snapshot
+        .sources
+        .get(file)
+        .zip(snapshot.line_indexes.get(file))
+    else {
+        return Err(invalid("Use an exact file key from this model's sources"));
+    };
+    Ok((
+        file.clone(),
+        byte_position(index, text, pos.line, pos.column)?,
+    ))
+}
+
+fn written_matches(
+    snapshot: &mut SourceSnapshot,
+    pos: &WrittenPosition,
+    params: &Params,
+    arguments: &Value,
+    projected: &mut Option<Pages>,
+) -> Result<ToolResult, rmcp::ErrorData> {
+    use crate::engine::preview::{
+        preview_source::source_with_evaluations,
+        source_navigation::{WrittenMatches, excerpt},
+    };
+    let (file, byte) = written_target(snapshot, pos)?;
+    let root = &snapshot.root;
+    let ws = &mut snapshot.workspace;
+    let report = snapshot.report.full();
+    let unavailable = || {
+        let mut result = ToolResult::new(json!({"matches":[]}));
+        result.cause(
+            "partial",
+            "UNVERIFIED_MAPPING",
+            "The expansion or its source mapping is incomplete. No matches could be verified.",
+        );
+        Ok(result)
+    };
+    if snapshot.coverage["complete"] != true || !report.navigation_complete {
+        return unavailable();
+    }
+    let Some(source) = ws.source_document(root, &file) else {
+        return unavailable();
+    };
+    let Some(origins) = ws.effective_origins(root) else {
+        return unavailable();
+    };
+    let Ok(Some(preview)) = source_with_evaluations(
+        report,
+        &snapshot.model,
+        &ws.source_layout_gaps(root),
+        &ws.source_line_segments(root),
+        &ws.source_evaluations(root),
+        ws.root_macro_work_limit(root),
+        false,
+    ) else {
+        return unavailable();
+    };
+    let mut query = WrittenMatches::new(file, byte, source);
+    if !preview.proven
+        || query
+            .collect(&preview, &ws.source_file_cuts(root), &origins)
+            .is_err()
+    {
+        return unavailable();
+    }
+    let Ok(mut pages) = prepare_pages("dynare_expand", arguments, params, &snapshot.revision)
+    else {
+        return Ok(ToolResult::new(Value::Null));
+    };
+    let mut rows = PageRows::new(Some(&mut pages), "matches");
+    let index = std::cell::LazyCell::new(|| LineIndex::written(&report.effective_text));
+    let mut unmapped = false;
+    for (hit, context) in query.rows() {
+        rows.push(|| {
+            let mut item = json!({"snippet":excerpt(&preview.text,hit)});
+            if let Some((compact, row)) = preview.compact_match(report, hit) {
+                item["expanded_range"] = indexed_range(&index, &report.effective_text, compact);
+                if let Some(row) = row {
+                    item["equation_id"] =
+                        json!(equation_id(snapshot, &report.navigation[row].equation))
+                }
+            } else {
+                unmapped = true
+            }
+            if let Some(context) = context {
+                let frames = context
+                    .loops
+                    .iter()
+                    .filter_map(|f| {
+                        Some(json!({"variable":f.variable.as_ref()?,"value":f.value.as_ref()?}))
+                    })
+                    .collect::<Vec<_>>();
+                if !frames.is_empty() {
+                    item["macro_frames"] = json!(frames)
+                }
+                if let Some(chain) =
+                    snapshot
+                        .workspace
+                        .include_chain(root, context.include_call, |file, span| {
+                            written_location(snapshot, file, span)
+                        })
+                {
+                    item["include_chain"] = json!(chain)
+                }
+            }
+            item
+        })
+    }
+    let mut result = ToolResult::new(json!({"matches":rows.finish(query.complete).1}));
+    *projected = Some(pages);
+    if unmapped {
+        result.cause("partial","UNVERIFIED_COMPACT_RANGE","The source layout contains matching text with no verified compact token or equation range. Those excerpts have no expanded_range.");
+    }
+    if !query.complete {
+        result.limits.push(
+            json!({"code":"WRITTEN_POSITION_LIMIT","omitted":"matches beyond the verified search"}),
+        );
+    }
+    if let Some(message) = query.message() {
+        result.cause(
+            if query.complete {
+                "unchanged"
+            } else {
+                "partial"
+            },
+            "WRITTEN_POSITION",
+            message,
+        )
+    }
+    Ok(result)
 }
 
 fn expand_query(

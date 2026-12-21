@@ -118,23 +118,32 @@ pub(super) fn literal_links(
         .iter()
         .filter(|token| token.kind == TokenKind::MacroDir && !token.comment_context)
         .filter_map(|token| {
-            crate::engine::language::parser::literal_include_filename(token.text(text))
-                .map(|literal| (token, literal))
+            let raw = token.text(text);
+            crate::engine::language::macro_expand::directive_name(raw)
+                .eq_ignore_ascii_case("include")
+                .then(|| {
+                    (
+                        token,
+                        crate::engine::language::parser::literal_include_filename(raw),
+                    )
+                })
         })
         .peekable();
     if literals.peek().is_none() {
         return Vec::new();
     }
-    let including = normalize_uri(document.as_str());
     let Ok(mut lookup) = inner.workspace.source_include_lookup(root.as_str()) else {
         return Vec::new();
     };
     let mut links = Vec::new();
+    let file = normalize_uri(document.as_str());
     for (token, literal) in literals {
-        let target = match inner
-            .workspace
-            .source_include_target(&mut lookup, &including, &literal)
-        {
+        let target = match inner.workspace.source_include_target(
+            &mut lookup,
+            &file,
+            token.span,
+            literal.as_deref(),
+        ) {
             Ok(Some(target)) => target,
             Ok(None) => continue,
             Err(_) => break,
@@ -145,7 +154,10 @@ pub(super) fn literal_links(
         links.push(DocumentLink {
             range: span_range(index, text, token.span),
             target: Some(uri),
-            tooltip: Some(format!("Open Source: {literal}")),
+            tooltip: Some(format!(
+                "Open Source: {}",
+                literal.as_deref().unwrap_or(&target)
+            )),
             data: Some(json!({"dygnosis_source_include":true,"root_uri":root})),
         });
     }
@@ -518,6 +530,136 @@ fn declaration_description(
     parts.join("\n\n")
 }
 
+fn cross_file_candidates(
+    inner: &mut Inner,
+    root: &Url,
+    doc: &Url,
+    version: i32,
+    name: &str,
+    byte: u32,
+) -> Value {
+    use std::hash::{Hash, Hasher};
+    let unavailable =
+        |message: &str| json!({"code":"SOURCE_CANDIDATE_UNAVAILABLE","error":message});
+    if !is_model_root(root) || (doc != root && !inner.context_roots(doc).contains(root)) {
+        return unavailable("Choose the current owner of the written source and try again.");
+    }
+    inner.prepare_root(root);
+    let mut structure = match inner
+        .workspace
+        .source_structure(root.as_str(), &SourceStructureQuery::default())
+    {
+        Ok(value) => value,
+        Err(error) => return unavailable(&error.message),
+    };
+    let acquired = structure.files.len();
+    let (lookup, routes) = inner
+        .workspace
+        .declaration_routes(root.as_str(), &mut structure);
+    let root_key = normalize_uri(root.as_str());
+    let doc_key = normalize_uri(doc.as_str());
+    let Some(cursor) = structure
+        .files
+        .iter()
+        .position(|f| f.file.as_deref().unwrap_or(&root_key) == doc_key)
+    else {
+        return unavailable(
+            lookup
+                .cause
+                .as_deref()
+                .unwrap_or("The written source is no longer reachable from this model."),
+        );
+    };
+    let path = structure.files[cursor].inventory.macro_path(byte);
+    let mut revision = std::collections::hash_map::DefaultHasher::new();
+    root_key.hash(&mut revision);
+    inner
+        .analysis_configuration
+        .generation(root)
+        .hash(&mut revision);
+    inner
+        .workspace
+        .root_analysis_configuration(root.as_str())
+        .name
+        .hash(&mut revision);
+    lookup.resolutions.hash(&mut revision);
+    inner
+        .analysis_configuration
+        .paths_for(root)
+        .hash(&mut revision);
+    for guard in structure.input_guards.iter().chain(&lookup.guards) {
+        (
+            &guard.file,
+            guard.exists,
+            guard.directory,
+            &guard.text_sha256,
+        )
+            .hash(&mut revision)
+    }
+    let mut cause = lookup.cause;
+    let mut rows = vec![];
+    let mut remaining = 1024 * 1024usize;
+    for (i, file) in structure.files.iter().enumerate() {
+        let key = file.file.as_deref().unwrap_or(&root_key);
+        (key, &file.source_revision).hash(&mut revision);
+        if let Some(message) = &file.inventory.coverage_cause {
+            cause.get_or_insert_with(|| message.clone());
+        }
+        let uri = if key == doc_key {
+            Some(doc.clone())
+        } else if key == root_key {
+            Some(root.clone())
+        } else {
+            client_spelled_file_url(inner, root, key).or_else(|| file_url_from_path_key(key))
+        };
+        let Some(uri) = uri else {
+            cause.get_or_insert_with(|| "A declaration file has no editor location.".into());
+            continue;
+        };
+        let target_version = inner.document(&uri).map(|doc| doc.version);
+        let index = std::cell::LazyCell::new(|| inner.workspace.written_index(key, &file.text));
+        for (j, item) in file.inventory.items.iter().enumerate() {
+            if crate::engine::control::cancelled() {
+                return unavailable("Declaration lookup was cancelled.");
+            }
+            if item.kind != SourceItemKind::Declaration
+                || item.span != item.selection
+                || item.name.as_deref() != Some(name)
+                || !routes.compatible(cursor, path, i, item)
+            {
+                continue;
+            }
+            let state = file
+                .availability
+                .get(j)
+                .map_or(SourceAvailability::Unknown, |row| row.availability);
+            let row = json!({"source_id":item.source_id.render(),"name":name,"label":"source candidate · unverified","kind":item.written_kind,"availability":availability_label(state),"document_version":target_version,"executed":i<acquired,
+            "location":{"uri":uri,"range":span_range(&index,&file.text,item.selection)}});
+            let size = row.to_string().len();
+            if rows.len() >= 1024 || size > remaining {
+                cause.get_or_insert_with(|| {
+                    "The declaration result limit was reached. Some choices were omitted.".into()
+                });
+                break;
+            }
+            remaining -= size;
+            rows.push(row);
+        }
+    }
+    for row in &rows {
+        row["availability"].as_str().hash(&mut revision)
+    }
+    let complete = cause.is_none();
+    let message = cause.unwrap_or_else(|| {
+        if rows.is_empty() {
+            format!("No written declaration of {name} was found in this model.")
+        } else {
+            "Choose a written declaration.".to_owned()
+        }
+    });
+    json!({"schema_version":1,"root_uri":root,"document_uri":doc,"document_version":version,"source_revision":format!("{:016x}",revision.finish()),"candidates":rows,"complete":complete,"message":message})
+}
+
 pub(super) fn candidates(inner: &mut Inner, arguments: &[Value]) -> Value {
     let Some(params) = arguments
         .first()
@@ -536,6 +678,12 @@ pub(super) fn candidates(inner: &mut Inner, arguments: &[Value]) -> Value {
     let Some((name, _)) = syntax_intel::word_at(&text, byte) else {
         return json!({"code":"SOURCE_CANDIDATE_UNAVAILABLE","error":"Place the cursor on a written name to find source candidates."});
     };
+    if arguments[0]["cross_file"] == true {
+        let Ok(root) = serde_json::from_value::<Url>(arguments[0]["root_uri"].clone()) else {
+            return json!({"code":"ROOT_REQUIRED","error":"Choose a model owner to search across files."});
+        };
+        return cross_file_candidates(inner, &root, document, version, &name, byte);
+    }
     let Some(inventory) = inner.workspace.source_inventory(document.as_str()) else {
         return json!({"code":"SOURCE_CANDIDATE_UNAVAILABLE","error":"Written source information is unavailable for this document."});
     };
@@ -679,8 +827,9 @@ mod tests {
     impl IncludeFiles {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "dygnosis-hover-includes-{}-{}",
+                "dygnosis-hover-includes-{}-{:?}-{}",
                 std::process::id(),
+                std::thread::current().id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -1464,6 +1613,101 @@ mod tests {
                 "{text}:{character}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cross_file_search_respects_caller_arms_and_rechecks_closed_files() {
+        let files = IncludeFiles::new();
+        let root = files.root();
+        let child = files.0.join("decl.inc");
+        let other = files.0.join("nested.inc");
+        std::fs::write(&child, "parameters rho;\n").unwrap();
+        std::fs::write(&other, "parameters rho;\n").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        server.upsert(root.clone(),"@#if true\n@#include \"decl.inc\"\nrho=0.7;\n@#else\n@#include \"nested.inc\"\n@#endif\nvar y; model; y=rho; end;".into(),1);
+        let search = |line, character| {
+            server.execute("dynare/sourceCandidates",&[json!({"textDocument":{"uri":root},"position":{"line":line,"character":character},"root_uri":root,"cross_file":true})]).unwrap()
+        };
+        let both = search(6, 17);
+        assert_eq!(
+            both["candidates"].as_array().map(Vec::len),
+            Some(2),
+            "{both}"
+        );
+        assert_eq!(both["candidates"][0]["availability"], "active");
+        assert_eq!(both["candidates"][1]["availability"], "inactive");
+        assert_eq!(search(2, 1)["candidates"].as_array().unwrap().len(), 1);
+        server.upsert(
+            Url::from_file_path(&other).unwrap(),
+            "parameters rho;\n".into(),
+            1,
+        );
+        assert_eq!(search(6, 17)["source_revision"], both["source_revision"]);
+        server.upsert(
+            Url::from_file_path(&other).unwrap(),
+            "parameters other;\n".into(),
+            2,
+        );
+        let edited = search(6, 17);
+        assert_ne!(edited["source_revision"], both["source_revision"]);
+        assert_eq!(edited["candidates"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn computed_include_targets_belong_to_their_actual_caller_only() {
+        let files = IncludeFiles::new();
+        let root = files.root();
+        std::fs::write(files.0.join("decl.inc"), "parameters rho;\n").unwrap();
+        std::fs::write(files.0.join("nested.inc"), "@#include f\n").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        server.upsert(root.clone(),"@#if true\n@#define f = \"decl.inc\"\n@#include \"nested.inc\"\n@#else\n@#define f = \"other.inc\"\n@#include \"nested.inc\"\nrho=1;\n@#endif\n".into(),1);
+        let result=server.execute("dynare/sourceCandidates",&[json!({"textDocument":{"uri":root},"position":{"line":6,"character":1},"root_uri":root,"cross_file":true})]).unwrap();
+        assert_eq!(result["candidates"], json!([]), "{result}");
+        assert_eq!(result["complete"], false);
+    }
+
+    #[tokio::test]
+    async fn routing_survives_truncated_include_detail() {
+        let files = IncludeFiles::new();
+        let root = files.root();
+        std::fs::write(files.0.join("decl.inc"), "parameters rho;\n").unwrap();
+        std::fs::write(files.0.join("nested.inc"), "\n").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        server.upsert(root.clone(),"@#define f=\"nested.inc\"\n@#for i in 1:1025\n@#if i==1025\n@#define f=\"decl.inc\"\n@#endif\n@#include f\n@#endfor\nrho=1;\n".into(),1);
+        let result=server.execute("dynare/sourceCandidates",&[json!({"textDocument":{"uri":root},"position":{"line":7,"character":1},"root_uri":root,"cross_file":true})]).unwrap();
+        assert_eq!(
+            result["candidates"].as_array().map(Vec::len),
+            Some(1),
+            "{result}"
+        );
+        assert!(server.document_links(&root).unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn include_report_uses_editor_version_and_the_selected_call() {
+        let files = IncludeFiles::new();
+        let root = files.root();
+        std::fs::write(files.0.join("decl.inc"), "parameters rho;\n").unwrap();
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        server.upsert(root.clone(), "@#include \"decl.inc\"\n".into(), 1);
+        server.lock_inner().analysis_configuration.enabled = true;
+        let trace = |version| {
+            server.execute("dynare/explainIncludeResolution",&[json!({"document_uri":root,"root_uri":root,"document_version":version,"position":{"line":0,"character":3}})]).unwrap()
+        };
+        let result = trace(1);
+        let call = &result["include_resolution"]["executions"][0];
+        assert_eq!(call["attempts"][0]["result"], "Selected", "{result}");
+        assert!(
+            call["target"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("decl.inc")
+        );
+        assert_eq!(trace(2)["code"], "STALE_DOCUMENT");
     }
 
     #[tokio::test]

@@ -120,7 +120,7 @@ test("the palette exposes user actions in their context and hides aliases and ta
   const groups = [
     [undefined, ["openHelp", "restartServer", "showOutput", "openSettings", "workspaceStatus", "showDiagnostic", "showAllDiagnostics"]],
     ["false", ["editSettingsJson", "ignoreWorkspaceFolder"]],
-    ["dygnosis.analysisDocument", ["jumpToEquation", "chooseModelOwner", "filterOutline", "overrideMacroDefinition", "skipMacroDefinition", "previewMacroBranch", "goToSourceCandidate", "filterAnalysisByEquation"]],
+    ["dygnosis.analysisDocument", ["jumpToEquation", "chooseModelOwner", "filterOutline", "overrideMacroDefinition", "skipMacroDefinition", "previewMacroBranch", "goToSourceCandidate", "filterAnalysisByEquation", "explainIncludeResolution"]],
     ["dygnosis.analysisDocument && !editorReadonly", ["renameSymbol"]],
     ["dygnosis.modelContext", ["showEffectiveModel"]],
     ["dygnosis.analysisDocument && resourceExtname =~ /\\.(mod|dyn)$/i", ["treatAsRoot"]],
@@ -164,12 +164,14 @@ test("editor context commands form one ordered prefixed block with file and prev
     ["filterAnalysisByEquation", `${sourceMenu} && dygnosis.hasNamedEquation`],
     ["chooseModelOwner", `${sourceMenu} && dygnosis.hasModelOwnerChoice`],
     ["treatAsRoot", `${sourceMenu} && dygnosis.canTreatAsRoot`],
+    ["showEffectiveModel", "dygnosis.modelContext && dygnosis.contextActions"],
+    ["explainIncludeResolution", `${sourceMenu} && dygnosis.hasMacroInclude`],
   ];
   assert.deepEqual(context, expected.map(([command, when], index) => ({ command: `dygnosis.${command}`, when, group: `0_navigation_dygnosis@${index + 1}` })));
   for (const row of context) assert.match(commands.find(command => command.command === row.command)?.title, /^Dygnosis: \S/);
 
   const candidate = commands.find(row => row.command === "dygnosis.goToSourceCandidate");
-  assert.equal(candidate?.title, "Dygnosis: Find possible declarations…");
+  assert.equal(candidate?.title, "Dygnosis: Find declarations across macro branches…");
   assert.ok(contributes.menus["editor/title"].some(row => row.command === "dygnosis.showEffectiveModel"));
   assert.ok(contributes.menus["editor/title"].some(row => row.command === "dygnosis.openChanges"));
 

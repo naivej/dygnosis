@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use crate::engine::analysis_configuration::{DirectiveSite, source_revision};
 use crate::engine::language::lexer::{Token, tokenize_raw};
 use crate::engine::language::macro_expand::{
-    MacroEvalError, scan_macro_tokens, source_syntax_sites,
+    MacroEvalError, scan_macro_source, source_syntax_sites,
 };
 use crate::engine::language::macro_expr::MacroBudget;
 use crate::engine::language::span::{LineIndex, SourceLines, Span};
@@ -120,6 +120,7 @@ pub(crate) struct MacroSource {
     pub tokens: Arc<[Token]>,
     raw_tokens: Mutex<RawTokens>,
     pub sites: Arc<[DirectiveSite]>,
+    pub has_include: bool,
     pub has_definition: bool,
     pub has_branch: bool,
     pub syntax_refusal: Option<MacroSyntaxRefusal>,
@@ -280,7 +281,7 @@ impl MacroSource {
         let before = budget.remaining_work();
         budget.spend_work(original.len().saturating_mul(2).max(1))?;
         let normalized = normalized_text(&original);
-        let tokens = scan_macro_tokens(&normalized);
+        let (tokens, has_include) = scan_macro_source(&normalized);
         budget.spend_work(1)?;
         Ok(Arc::new(Self {
             original,
@@ -290,6 +291,7 @@ impl MacroSource {
             tokens: tokens.into(),
             raw_tokens: Mutex::default(),
             sites: Arc::from([]),
+            has_include,
             has_definition: false,
             has_branch: false,
             syntax_refusal: None,
@@ -313,7 +315,7 @@ impl MacroSource {
         budget.spend_work(original.len().saturating_mul(3).max(1))?;
         let revision = source_revision(&original);
         let normalized = normalized_text(&original);
-        let tokens = scan_macro_tokens(&normalized);
+        let (tokens, has_include) = scan_macro_source(&normalized);
         let (mut sites, syntax_refusal) =
             source_syntax_sites(&normalized, &revision, &tokens, budget)?;
         let mut has_definition = false;
@@ -349,6 +351,7 @@ impl MacroSource {
             tokens: tokens.into(),
             raw_tokens: Mutex::default(),
             sites: sites.into(),
+            has_include,
             has_definition,
             has_branch,
             syntax_refusal,

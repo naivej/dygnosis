@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::request::{ExpandedRange, LineRange, Target};
+use super::request::{ExpandedRange, LineRange, Target, WrittenPosition};
 use super::result::{Detail, Pages, ResultOptions, ToolResult};
 use super::source::{RequestControl, SourceInput};
 use crate::engine::analysis_configuration::AnalysisConfiguration;
@@ -175,6 +175,10 @@ struct Params {
     diagnostic_ids: Vec<String>,
     line_range: Option<LineRange>,
     expanded_range: Option<ExpandedRange>,
+    /// Find generated occurrences of a written position. Exclusive with equation and text ranges.
+    written_position: Option<WrittenPosition>,
+    /// Explain resolution of the include directive at this written position.
+    include_position: Option<WrittenPosition>,
     #[serde(rename = "formatIndent")]
     format_indent: Option<Value>,
     /// Split verified statements onto separate lines. Defaults to false.
@@ -230,7 +234,7 @@ fn fields(tool: &str) -> Vec<&'static str> {
             "file",
             "root",
         ],
-        "dynare_model_info" => &["file"],
+        "dynare_model_info" => &["file", "include_position"],
         "dynare_symbol_info" => &["symbol", "view", "include_declaration", "occurrences"],
         "dynare_equations" => &[
             "symbol",
@@ -242,7 +246,12 @@ fn fields(tool: &str) -> Vec<&'static str> {
             "view",
             "file",
         ],
-        "dynare_expand" => &["line_range", "expanded_range", "equation"],
+        "dynare_expand" => &[
+            "line_range",
+            "expanded_range",
+            "equation",
+            "written_position",
+        ],
         "dynare_actions" => &[
             "target",
             "action_id",
@@ -315,6 +324,16 @@ pub(super) fn input_schema(tool: &str) -> Arc<serde_json::Map<String, Value>> {
     if tool == "dynare_equations" {
         schema.insert("allOf".into(),json!([{"if":{"required":["view"],"properties":{"view":{"const":"source"}}},"then":{"not":{"anyOf":[{"required":["symbol"]},{"required":["equation"]},{"required":["scope"]},{"required":["dimension"]}]}}}]));
     }
+    if tool == "dynare_expand" {
+        schema.insert("allOf".into(), json!([{
+            "if": {"required": ["written_position"], "properties": {"written_position": {"type": "object"}}},
+            "then": {"not": {"anyOf": [
+                {"required": ["equation"], "properties": {"equation": {"type": "object"}}},
+                {"required": ["line_range"], "properties": {"line_range": {"type": "object"}}},
+                {"required": ["expanded_range"], "properties": {"expanded_range": {"type": "object"}}}
+            ]}}
+        }]));
+    }
     if tool == "dynare_symbol_info" {
         schema.insert("allOf".into(),json!([{"if":{"required":["view"],"properties":{"view":{"const":"source"}}},"then":{"properties":{"sections":{"maxItems":0}},"not":{"anyOf":[{"required":["occurrences"]},{"required":["include_declaration"]},{"properties":{"symbol":{"required":["binding_id"]}},"required":["symbol"]}]}}}]));
     }
@@ -363,10 +382,10 @@ pub(super) fn advertised_tools(structured: bool) -> Vec<Tool> {
             "dynare_syntax"=>"Look up Dynare syntax and fixed choices. Use name or search to find forms. Use kind, context and parent to narrow results. For a command option, set parent to the command and option to the option name. For another written position, use parent and slot, such as change_type and target_type. Search with kind=nested_setting to find nested paths. Use a case-sensitive path as slot, such as optim.NumgradAlgorithm, to get its value rules and selector conditions. Use either option or slot. With slot, omit kind or set it to syntax_value. For macro booleans, use context=macro_expression and slot=boolean_literal and omit parent. Omit name to list choices. Write numeric names as strings. No model source is needed.",
             "dynare_diagnostic_info"=>"Look up diagnostic meaning and correction guidance. An exact code returns its explanation; kind, severity and search return bounded catalog summaries. This catalog does not report problems in a model. No model source is needed.",
             "dynare_diagnose"=>"Check one source with optional analysis choices, or an explicit batch. configured_sources.jobs contains source and analysis for each job and permits repeated roots. job:1, job:2 and later identities key expected_revisions; each job spends the finite root-job allowance. Other batches cannot share analysis. Results distinguish jobs from distinct roots, and retain each partial, failed or unfinished cause. An incomplete zero count is not a clean-model claim.",
-            "dynare_model_info"=>"Give a configured model overview or inspect written source. Default summary has effective counts and model kind before transformations. Select analysis for explicit choices and override receipts; source_structure returns written items, guarded directive targets and branch IDs, availability and separate source coverage. Optional file selects one source under the same input policy, without making it an executed include. Other sections are structure, declarations, assignments, model_locals, statements, blocks, sources, includes and scope. Written source-item counts are not effective equation counts.",
+            "dynare_model_info"=>"Give a configured model overview or inspect written source. Default summary has effective counts and model kind before transformations. Select analysis for explicit choices and override receipts; source_structure returns written items, guarded directive targets and branch IDs, availability and separate source coverage. Optional file selects one source under the same input policy, without making it an executed include. Use include_position with a written file, line and column to explain include resolution at that directive. Other sections are structure, declarations, assignments, model_locals, statements, blocks, sources, includes and scope. Written source-item counts are not effective equation counts.",
             "dynare_symbol_info"=>"Inspect a resolved binding with view=effective (default), using a unique name, written target or returned binding identity. Default sections are definition, metadata and references; assignments and expanded occurrences are optional. References-only works directly. view=source accepts a literal name or written target and returns written candidates with availability and coverage. An inactive name use can select a written declaration or model-local definition through literal includes, with available labels or expression. Source results have no binding identity, accepted references, parameter values or model timing.",
             "dynare_equations"=>"Inspect view=effective equations (default), tags, timing and verified locations under the requested analysis. Name, tag, scope/dimension and resolved-symbol filters combine with AND; scoped indices are zero-based. Incomplete analysis withholds authoritative counts. view=source returns written equation templates filtered by name, tags or file, with source_id, conditions, availability and separate coverage. Source-item counts are not equation counts; source IDs cannot select expansion or extraction.",
-            "dynare_expand"=>"Show include/macro-expanded text with verified written origins. Focus with inclusive line_range, exclusive-end expanded_range or an equation identity. A range cutting a row omits its origin and states why. Partial expansion retains available text and its causes.",
+            "dynare_expand"=>"Show include/macro-expanded text with verified written origins. Focus with inclusive line_range, exclusive-end expanded_range or an equation identity. Use written_position alone to find generated occurrences of a written location. A range cutting a row omits its origin and states why. Partial expansion retains available text and its causes.",
             "dynare_actions"=>"Discover source action summaries or request a complete verified proposal. Select action_id with its expected_revision for one alternative. Set fixes=true to propose compatible proven diagnostic fixes, optionally by code, target or diagnostic_ids, without a discovery call. Alternatives are never combined automatically. Skipped and remaining work is explained. No file is written.",
             "dynare_rename"=>"Propose a complete rename of one resolved binding. A unique name works directly; a target or binding identity can disambiguate. Incomplete sources, collisions, generated names or incompatible checked owners withhold the complete proposal with a cause. No file is written.",
             "dynare_format"=>"Propose whitespace formatting for the root or selected source file. Optional whole-line line_range is one-based and inclusive. formatIndent is tab or one to eight spaces. Set splitStatements to put verified statements on separate lines or alignAssignments to align consecutive assignments; both default to false. Native text and source outside the selected lines retain their layout. No file is written.",
@@ -442,6 +461,11 @@ pub(super) fn dispatch(
     );
     let params: Params = serde_json::from_value(std::mem::replace(&mut arguments, options))
         .map_err(|e| invalid(e.to_string()))?;
+    super::request::validate_positions(
+        params.written_position.as_ref(),
+        params.include_position.as_ref(),
+        params.equation.is_some() || params.line_range.is_some() || params.expanded_range.is_some(),
+    )?;
     if params
         .page_size
         .is_some_and(|size| !(1..=1000).contains(&size))
@@ -1181,6 +1205,218 @@ pub(super) fn page_collections(path: &str, value: &mut Value, pages: &mut Pages,
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    #[test]
+    fn include_position_distinguishes_failed_skipped_and_unreached_calls() {
+        let input = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#if false\n@#include \"off.inc\"\n@#endif\n@#include \"missing.inc\"\n@#include \"later.inc\"\n"}});
+        let site = |line| {
+            call(
+                "dynare_model_info",
+                json!({"source":input,"include_position":{"line":line,"column":3}}),
+            )["data"]["include_resolution"]
+                .clone()
+        };
+        let missing = site(4);
+        assert_eq!(
+            missing["executions"][0]["attempts"][0]["result"], "Not found",
+            "{missing}"
+        );
+        assert_eq!(site(5)["executions"], json!([]));
+        assert!(!site(5)["message"].as_str().unwrap().contains("inactive"));
+        let off = call(
+            "dynare_model_info",
+            json!({"source":source("@#if false\n@#include \"off.inc\"\n@#endif\n"),"include_position":{"line":2,"column":1}}),
+        );
+        assert!(
+            off["data"]["include_resolution"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inactive"),
+            "{off}"
+        );
+        let bad = call(
+            "dynare_model_info",
+            json!({"source":source("@#include 42\n"),"include_position":{"line":1,"column":1}}),
+        );
+        assert_eq!(
+            bad["data"]["include_resolution"]["executions"][0]["attempts"],
+            json!([])
+        );
+        assert_eq!(bad["data"]["include_resolution"]["complete"], false);
+    }
+
+    #[test]
+    fn failed_second_filename_and_deduplicated_paths_keep_their_own_evidence() {
+        let input = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#includepath \".\"\n@#includepath \"alt\"\n@#for x in [\"a.inc\",42]\n@#include x\n@#endfor\n","alt/a.inc":"// ok\n"}});
+        let result = call(
+            "dynare_model_info",
+            json!({"source":input,"include_position":{"line":4,"column":2}}),
+        );
+        let trace = &result["data"]["include_resolution"];
+        let calls = &trace["executions"];
+        assert_eq!(
+            calls[0]["attempts"][1]["location"]["range"]["line"], 2,
+            "{result}"
+        );
+        assert!(calls[0]["context"].as_str().unwrap().contains("a.inc"));
+        assert_eq!(calls[1]["attempts"], json!([]), "{trace}");
+        assert!(calls[1]["cause"].is_string());
+        assert_eq!(trace["complete"], false);
+    }
+
+    #[test]
+    fn limited_trace_cannot_claim_a_total_and_copied_comments_explain_missing_ranges() {
+        let input = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#for i in 1:1025\n@#include \"a.inc\"\n@#endfor\n","a.inc":"\n"}});
+        let result = call(
+            "dynare_model_info",
+            json!({"source":input,"include_position":{"line":2,"column":1},"page_size":1}),
+        );
+        assert_eq!(
+            result["data"]["include_resolution"]["complete"], false,
+            "{result}"
+        );
+        assert_eq!(result["limits"][0]["code"], "INCLUDE_TRACE_LIMIT");
+        let page = &result["selection"]["collections"]["include_resolution.executions"];
+        assert_eq!(page["returned_count"], 1);
+        assert!(page["total_matches"].is_null());
+        let response = call(
+            "dynare_expand",
+            json!({"source":source("// comment\nvar y; model; y=0; end;"),"written_position":{"line":1,"column":5}}),
+        );
+        assert_eq!(response["outcome"]["status"], "partial", "{response}");
+        assert_eq!(response["data"]["matches"][0]["snippet"], "// comment");
+    }
+
+    #[test]
+    fn repeated_include_matches_and_trace_have_guarded_pages() {
+        let input = json!({"kind":"map","root":"main.mod","files":{"main.mod":"var y; model;\n@#for i in 1:2\n@#include \"a.inc\"\n@#endfor\nend;","a.inc":"y = 1;\n"}});
+        for (tool, key, position) in [
+            (
+                "dynare_expand",
+                "written_position",
+                json!({"file":"a.inc","line":1,"column":1}),
+            ),
+            (
+                "dynare_model_info",
+                "include_position",
+                json!({"line":3,"column":1}),
+            ),
+        ] {
+            let mut q = json!({"source":input,"page_size":1});
+            q[key] = position;
+            let first = call(tool, q.clone());
+            let token = &first["selection"]["continuation"];
+            assert!(token.is_string(), "{first}");
+            q["continuation"] = token.clone();
+            q["expected_revision"] = first["inputs"][0]["revision"].clone();
+            let second = call(tool, q.clone());
+            assert!(second["selection"]["continuation"].is_null(), "{second}");
+            if tool == "dynare_expand" {
+                let a = &first["data"]["matches"][0];
+                let b = &second["data"]["matches"][0];
+                assert_eq!(a["snippet"], b["snippet"]);
+                assert_eq!(a["include_chain"][0]["file"], "main.mod", "{first}");
+                assert_ne!(a["equation_id"], b["equation_id"]);
+            } else {
+                assert_eq!(
+                    second["data"]["include_resolution"]["executions"][0]["call"], 2,
+                    "{second}"
+                )
+            }
+            q["source"]["files"]["a.inc"] = json!("y=2;\n");
+            let stale = call(tool, q);
+            assert_eq!(stale["outcome"]["status"], "refused", "{stale}");
+        }
+    }
+
+    #[test]
+    fn configured_filename_skips_unused_values_and_stops_at_first_search_hit() {
+        let input = json!({"kind":"map","root":"main.mod","include_dirs":["base","alt"],"files":{"main.mod":"@#include fname\n","base/p.inc":"// 1\n","alt/p.inc":"// 2\n"}});
+        let result = call(
+            "dynare_model_info",
+            json!({"source":input,"include_position":{"line":1,"column":1},"analysis":{"defines":[{"name":"unused","expression":"1"},{"name":"fname","expression":"\"p.inc\""}]}}),
+        );
+        let call = &result["data"]["include_resolution"]["executions"][0];
+        assert_eq!(
+            call["values"],
+            json!([{"name":"fname","value":"\"p.inc\"","origin":"Analysis configuration"}]),
+            "{result}"
+        );
+        assert_eq!(call["target"]["file"], "base/p.inc");
+        assert_eq!(call["attempts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn include_position_keeps_call_order_and_actual_search_prefix() {
+        let src = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#define f = \"unused.inc\"\n@#includepath \"base\"\n@#for f in [\"a.inc\",\"a.inc\",\"b.inc\"]\n@#include f\n@#endfor\n","base/a.inc":"// a\n","base/b.inc":"// b\n"}});
+        let response = call(
+            "dynare_model_info",
+            json!({"source":src,"include_position":{"line":4,"column":4}}),
+        );
+        let trace = &response["data"]["include_resolution"];
+        let calls = &trace["executions"];
+        assert_eq!(calls.as_array().map(Vec::len), Some(3), "{response}");
+        assert_eq!(calls[2]["filename"], "b.inc");
+        assert_eq!(calls[0]["values"][0]["value"], "\"a.inc\"");
+        assert_eq!(calls[0]["values"][0]["location"]["range"]["line"], 3);
+        assert_eq!(calls[0]["attempts"][0]["result"], "Not found");
+        assert_eq!(calls[0]["attempts"][1]["result"], "Selected");
+        assert_eq!(calls[0]["attempts"][1]["location"]["range"]["line"], 2);
+        assert_eq!(calls[1]["target"]["file"], "base/a.inc");
+    }
+
+    #[test]
+    fn source_name_includes_dormant_literal_alternatives_only() {
+        let source = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#if true\n@#include \"active.inc\"\n@#else\n@#include \"alt.inc\"\n@#endif\nvar y; model; y=rho*y(-1); end;","active.inc":"parameters rho;","alt.inc":"parameters rho;","other.inc":"parameters rho;"}});
+        let response = call(
+            "dynare_symbol_info",
+            json!({"source":source,"view":"source","symbol":{"kind":"name","name":"rho"}}),
+        );
+        assert_eq!(
+            response["data"]["candidates"].as_array().map(Vec::len),
+            Some(2),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn written_position_selects_generated_names_and_reusable_equations() {
+        // An expanded row alone cannot identify a generated declaration or one loop copy.
+        let source = json!({"kind":"map","root":"main.mod","files":{"main.mod":"@#for co in [\"US\",\"EA\"]\nvar Y_@{co};\n@#endfor\nmodel;\n@#for co in [\"US\",\"EA\"]\nY_@{co} = 1;\n@#endfor\nend;\n"}});
+        for (line, column) in [(2, 7), (6, 3)] {
+            let response = call(
+                "dynare_expand",
+                json!({"source":source,"written_position":{"line":line,"column":column}}),
+            );
+            let matches = &response["data"]["matches"];
+            assert_eq!(matches.as_array().map(Vec::len), Some(2), "{response}");
+            assert!(response["data"].get("effective_text").is_none());
+            let ea = &matches[1];
+            assert!(ea["snippet"].as_str().unwrap().contains("Y_EA"), "{ea}");
+            let rev = &response["inputs"][0]["revision"];
+            let range = call(
+                "dynare_expand",
+                json!({"source":source,"expected_revision":rev,"expanded_range":ea["expanded_range"]}),
+            );
+            assert!(
+                range["data"]["effective_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Y_EA"),
+                "{range}"
+            );
+            if line == 6 {
+                let eq = call(
+                    "dynare_expand",
+                    json!({"source":source,"expected_revision":rev,"equation":{"kind":"id","equation_id":ea["equation_id"]}}),
+                );
+                assert_eq!(eq["data"]["effective_text"], "Y_EA = 1");
+                assert_eq!(ea["macro_frames"][0]["variable"], "co");
+            } else {
+                assert!(ea.get("equation_id").is_none());
+            }
+        }
+    }
+
     #[test]
     fn option_value_queries_keep_the_option_owner_and_meaning() {
         // Guards dropped values and sharing a same-spelling value across options.
@@ -1958,6 +2194,42 @@ mod tests {
             json!({"source":source(MODEL),"symbol":{"kind":"target","line":1,"column":5}}),
         );
         assert_eq!(target["data"]["binding"]["name"], "y");
+    }
+
+    #[test]
+    fn written_position_selectors_are_scoped_and_exclusive() {
+        // Guards discovery exposing the wrong selector and conflicting requests
+        // silently selecting one expansion view.
+        let expand = input_schema("dynare_expand");
+        let info = input_schema("dynare_model_info");
+        assert!(expand["properties"].get("written_position").is_some());
+        assert!(expand["properties"].get("include_position").is_none());
+        assert!(info["properties"].get("include_position").is_some());
+        assert!(info["properties"].get("written_position").is_none());
+        let position = json!({"line":1,"column":1});
+        for (key, selector) in [
+            ("equation", json!({"kind":"id","equation_id":"example"})),
+            ("line_range", json!({"start_line":1,"end_line":1})),
+            (
+                "expanded_range",
+                json!({"line":1,"column":1,"end_line":1,"end_column":2}),
+            ),
+        ] {
+            let mut args = json!({"source":source(MODEL),"written_position":position});
+            args[key] = selector;
+            let error = dispatch("dynare_expand", args, RequestControl::default()).unwrap_err();
+            assert!(error.message.contains("written_position"));
+        }
+        for position in [json!({"line":0,"column":1}), json!({"line":1,"column":0})] {
+            for (tool, field) in [
+                ("dynare_expand", "written_position"),
+                ("dynare_model_info", "include_position"),
+            ] {
+                let mut args = json!({"source":source(MODEL)});
+                args[field] = position.clone();
+                assert!(dispatch(tool, args, RequestControl::default()).is_err());
+            }
+        }
     }
 
     #[test]

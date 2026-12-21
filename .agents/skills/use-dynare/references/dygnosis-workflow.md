@@ -63,8 +63,9 @@ Single-model requests use one explicit `source`:
   files and required dependencies; editor buffers are not inputs.
 
 Maps read only supplied keys. Lookup normalizes slash direction and dot
-segments, rejects colliding keys, then searches the including file's folder
-and explicit or executed macro include folders in engine order. Supply all
+segments and rejects colliding keys. Relative includes start in the root
+model's folder at every depth, then use explicit include folders followed
+by paths from earlier executed `@#includepath` directives. Supply all
 required executed source. Unrelated `.mod` keys are not inferred as owners.
 
 Model Info defaults to scalar counts and model kind. Select `sources` for
@@ -125,6 +126,12 @@ job's result and retain `root_revisions` by job identity for continuation.
 Each job uses the finite job allowance. Other batch forms use Source and
 reject shared `analysis`.
 
+For a name query in source view, Symbol Info searches compatible written
+declarations across the model's include routes, including inactive branches.
+For example, use `{"view":"source","symbol":{"kind":"name","name":"rho"}}`.
+Read each candidate's file, activity and coverage before editing. A written
+target restricts candidates to compatible branches at that location.
+
 ## Select names and equations
 
 Symbol Info, Equations and Rename share one typed `symbol` selector:
@@ -158,6 +165,15 @@ with the same `source` and `analysis` and the generated spelling, for example
 To limit expansion, select an equation identity or text range. Inclusive
 `line_range` and exclusive-end `expanded_range` refer to expanded text. Use
 verified written locations from Expand for edits in their file and macro context.
+To find where written text generated output, pass
+`written_position: {"file":"parts.inc","line":12,"column":3}` to
+`dynare_expand`. Omit file for the root. This selector cannot be combined with
+equation, line_range or expanded_range. Read the paged matches and their
+verified expanded ranges; repeated occurrences can have identical text.
+Pass a returned range and the original revision to inspect that occurrence.
+To explain a written include, pass the same position shape as
+`include_position` to `dynare_model_info`. Read the ordered executions,
+search attempts and coverage to see which file was selected and why.
 
 ## Read and continue results
 

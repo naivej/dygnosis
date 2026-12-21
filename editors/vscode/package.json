@@ -3,7 +3,7 @@
   "displayName": "Dygnosis",
   "icon": "media/logo_s.png",
   "description": "Language support for Dynare",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "publisher": "CoconutWater",
   "private": true,
   "license": "GPL-3.0-or-later",
@@ -158,8 +158,7 @@
       },
       {
         "command": "dygnosis.showEffectiveModel",
-        "title": "Expand macros",
-        "category": "Dygnosis",
+        "title": "Dygnosis: Show in macro expansion",
         "enablement": "dygnosis.modelContext",
         "icon": "$(open-preview)"
       },
@@ -312,8 +311,13 @@
         "enablement": "dygnosis.analysisDocument || dygnosis.effectivePreview"
       },
       {
+        "command": "dygnosis.explainIncludeResolution",
+        "title": "Dygnosis: Explain include resolution",
+        "enablement": "dygnosis.analysisDocument"
+      },
+      {
         "command": "dygnosis.goToSourceCandidate",
-        "title": "Dygnosis: Find possible declarations…",
+        "title": "Dygnosis: Find declarations across macro branches…",
         "enablement": "dygnosis.analysisDocument"
       }
     ],
@@ -405,6 +409,16 @@
           "command": "dygnosis.treatAsRoot",
           "when": "dygnosis.analysisDocument && dygnosis.contextActions && dygnosis.canTreatAsRoot",
           "group": "0_navigation_dygnosis@8"
+        },
+        {
+          "command": "dygnosis.showEffectiveModel",
+          "when": "dygnosis.modelContext && dygnosis.contextActions",
+          "group": "0_navigation_dygnosis@9"
+        },
+        {
+          "command": "dygnosis.explainIncludeResolution",
+          "when": "dygnosis.analysisDocument && dygnosis.contextActions && dygnosis.hasMacroInclude",
+          "group": "0_navigation_dygnosis@10"
         }
       ],
       "extension/context": [
@@ -516,6 +530,10 @@
         },
         {
           "command": "dygnosis.goToSourceCandidate",
+          "when": "dygnosis.analysisDocument"
+        },
+        {
+          "command": "dygnosis.explainIncludeResolution",
           "when": "dygnosis.analysisDocument"
         },
         {

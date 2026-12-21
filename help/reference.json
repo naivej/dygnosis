@@ -1,5 +1,5 @@
 {
-  "version": "0.13.1",
+  "version": "0.13.2",
   "tools": [
     {
       "name": "dynare_syntax",
@@ -1091,7 +1091,7 @@
     },
     {
       "name": "dynare_model_info",
-      "description": "Give a configured model overview or inspect written source. Default summary has effective counts and model kind before transformations. Select analysis for explicit choices and override receipts; source_structure returns written items, guarded directive targets and branch IDs, availability and separate source coverage. Optional file selects one source under the same input policy, without making it an executed include. Other sections are structure, declarations, assignments, model_locals, statements, blocks, sources, includes and scope. Written source-item counts are not effective equation counts. Optional analysis selects macro inputs, guarded overrides and equation tags by explicit values. Equation selection uses a tag name (default name) and one or more tag values. Omission selects Source; names do not load editor presets. Discover override targets with dynare_model_info source_structure. Overrides and equation selection create previews that withhold Rename and diagnostic-fix proposals. Equation selection follows full-source Parse and Check; failed selection withholds model facts. Read application receipts and coverage separately. Invocation settings and hooks are not imported. Read outcome and coverage beside data. Default 25 rows share one response allowance; selection reports counts and continuation. Changed inputs or filters require a new first page. Source maps read only supplied files. Positions are one-based Unicode scalars with exclusive ends. Reused identities require their original expected revision guards. No tool writes files or executes MATLAB/Octave.",
+      "description": "Give a configured model overview or inspect written source. Default summary has effective counts and model kind before transformations. Select analysis for explicit choices and override receipts; source_structure returns written items, guarded directive targets and branch IDs, availability and separate source coverage. Optional file selects one source under the same input policy, without making it an executed include. Use include_position with a written file, line and column to explain include resolution at that directive. Other sections are structure, declarations, assignments, model_locals, statements, blocks, sources, includes and scope. Written source-item counts are not effective equation counts. Optional analysis selects macro inputs, guarded overrides and equation tags by explicit values. Equation selection uses a tag name (default name) and one or more tag values. Omission selects Source; names do not load editor presets. Discover override targets with dynare_model_info source_structure. Overrides and equation selection create previews that withhold Rename and diagnostic-fix proposals. Equation selection follows full-source Parse and Check; failed selection withholds model facts. Read application receipts and coverage separately. Invocation settings and hooks are not imported. Read outcome and coverage beside data. Default 25 rows share one response allowance; selection reports counts and continuation. Changed inputs or filters require a new first page. Source maps read only supplied files. Positions are one-based Unicode scalars with exclusive ends. Reused identities require their original expected revision guards. No tool writes files or executes MATLAB/Octave.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -1382,6 +1382,35 @@
                 "type": "object"
               }
             ]
+          },
+          "WrittenPosition": {
+            "additionalProperties": false,
+            "properties": {
+              "column": {
+                "description": "One-based Unicode-scalar column.",
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "file": {
+                "description": "Exact source file key. Omit for the root.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "description": "One-based written line.",
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "line",
+              "column"
+            ],
+            "type": "object"
           }
         },
         "properties": {
@@ -1425,6 +1454,17 @@
               "string",
               "null"
             ]
+          },
+          "include_position": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WrittenPosition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Explain resolution of the include directive at this written position."
           },
           "macro_work_limit": {
             "allOf": [
@@ -2902,10 +2942,60 @@
     },
     {
       "name": "dynare_expand",
-      "description": "Show include/macro-expanded text with verified written origins. Focus with inclusive line_range, exclusive-end expanded_range or an equation identity. A range cutting a row omits its origin and states why. Partial expansion retains available text and its causes. Optional analysis selects macro inputs, guarded overrides and equation tags by explicit values. Equation selection uses a tag name (default name) and one or more tag values. Omission selects Source; names do not load editor presets. Discover override targets with dynare_model_info source_structure. Overrides and equation selection create previews that withhold Rename and diagnostic-fix proposals. Equation selection follows full-source Parse and Check; failed selection withholds model facts. Read application receipts and coverage separately. Invocation settings and hooks are not imported. Read outcome and coverage beside data. Default 25 rows share one response allowance; selection reports counts and continuation. Changed inputs or filters require a new first page. Source maps read only supplied files. Positions are one-based Unicode scalars with exclusive ends. Reused identities require their original expected revision guards. No tool writes files or executes MATLAB/Octave.",
+      "description": "Show include/macro-expanded text with verified written origins. Focus with inclusive line_range, exclusive-end expanded_range or an equation identity. Use written_position alone to find generated occurrences of a written location. A range cutting a row omits its origin and states why. Partial expansion retains available text and its causes. Optional analysis selects macro inputs, guarded overrides and equation tags by explicit values. Equation selection uses a tag name (default name) and one or more tag values. Omission selects Source; names do not load editor presets. Discover override targets with dynare_model_info source_structure. Overrides and equation selection create previews that withhold Rename and diagnostic-fix proposals. Equation selection follows full-source Parse and Check; failed selection withholds model facts. Read application receipts and coverage separately. Invocation settings and hooks are not imported. Read outcome and coverage beside data. Default 25 rows share one response allowance; selection reports counts and continuation. Changed inputs or filters require a new first page. Source maps read only supplied files. Positions are one-based Unicode scalars with exclusive ends. Reused identities require their original expected revision guards. No tool writes files or executes MATLAB/Octave.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "written_position": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "written_position"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "equation": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "equation"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "line_range": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "line_range"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "expanded_range": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "expanded_range"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
         "definitions": {
           "AnalysisConfiguration": {
             "additionalProperties": false,
@@ -3295,6 +3385,35 @@
                 "type": "object"
               }
             ]
+          },
+          "WrittenPosition": {
+            "additionalProperties": false,
+            "properties": {
+              "column": {
+                "description": "One-based Unicode-scalar column.",
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "file": {
+                "description": "Exact source file key. Omit for the root.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "description": "One-based written line.",
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "line",
+              "column"
+            ],
+            "type": "object"
           }
         },
         "properties": {
@@ -3399,6 +3518,17 @@
                 }
               }
             ]
+          },
+          "written_position": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WrittenPosition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Find generated occurrences of a written position. Exclusive with equation and text ranges."
           }
         },
         "required": [

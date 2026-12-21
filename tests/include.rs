@@ -347,6 +347,43 @@ fn includepath_resolves_non_sibling() {
 }
 
 #[test]
+fn nested_include_keeps_invocation_directory_when_filenames_collide() {
+    // A child-relative lookup silently selects the wrong equation, or masks E061.
+    let dir = tmp_unique();
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    let main = dir.join("main.mod");
+    let child = dir.join("parts/block.inc");
+    let root_file = dir.join("params.inc");
+    fs::write(
+        &main,
+        "var y;\nmodel;\n@#include \"parts/block.inc\"\nend;\n",
+    )
+    .unwrap();
+    fs::write(&child, "@#include \"params.inc\"\n").unwrap();
+    fs::write(dir.join("parts/params.inc"), "y = 2;\n").unwrap();
+    let check = || {
+        let mut ws = Workspace::new();
+        ws.load_from_disk(&main).unwrap();
+        ws.include_records(main.to_str().unwrap()).unwrap().clone()
+    };
+    let missing = check();
+    assert_eq!(
+        missing.unresolved[0].searched,
+        [normalize_uri(dir.to_str().unwrap())]
+    );
+    fs::write(&root_file, "y = 1;\n").unwrap();
+    assert!(check().resolved.iter().any(|r| r.path == root_file));
+    fs::write(child, "@#include \"parts/params.inc\"\n").unwrap();
+    assert!(
+        check()
+            .resolved
+            .iter()
+            .any(|r| r.path == dir.join("parts/params.inc"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn nested_includepath_resolves_from_root_directory() {
     let dir = tmp_unique();
     fs::create_dir_all(dir.join("parts/more")).unwrap();

@@ -8,10 +8,11 @@ class Range { constructor(line, character, endLine, endCharacter) { this.start =
 let host;
 const vscode = {
   Disposable, Range,
+  Uri: { parse(value) { return { scheme: value.split(":")[0], fsPath: value.slice("file://".length), toString: () => value }; } },
   commands: { registerCommand(id, action) { host.commands.set(id, action); return new Disposable(() => host.commands.delete(id)); } },
   window: {
     get activeTextEditor() { return host.editor; },
-    async showQuickPick(items) { host.picks.push(items); return host.pick ? host.pick(items) : items[0]; },
+    async showQuickPick(items, options) { host.picks.push(items); host.pickOptions = options; return host.pick ? host.pick(items) : items[0]; },
     async showInformationMessage(message) { host.messages.push(message); },
   },
   workspace: { asRelativePath() { return "main.mod"; } },
@@ -30,9 +31,12 @@ function setup() {
       location: { uri: uri.toString(), range: { start: { line: 0, character: 4 }, end: { line: 0, character: 11 } } } }] };
   host = { commands: new Map(), editor: { document, selection: { active: { line: 0, character: 5 } } }, picks: [], shown: [], messages: [], calls: 0 };
   const service = { currentInstance: 1, log() {}, async ensureStarted() {},
-    async execute() { host.calls++; return globalThis.structuredClone(host.fresh?.() ?? proof); },
+    get client() { return host.cross ? { initializeResult: { capabilities: { experimental: { dygnosis: { analysisConfiguration: { cross_file_candidates: true } } } } } } : undefined; },
+    async rootForDocument() { return host.root ?? uri; },
+    documentContextIdentity() { return host.context ?? "context"; },
+    async execute(command, args) { host.calls++; host.args = args; return globalThis.structuredClone(host.fresh?.() ?? proof); },
     async openLocation(location, root, guard) {
-      const decision = await guard(document);
+      const decision = await guard(host.target ?? document);
       if (!decision || typeof decision !== "boolean" && !decision.isCurrent()) throw new Error("The written source changed; request the source jump again.");
       host.shown.push({ location, root });
     } };
@@ -49,6 +53,44 @@ test("one unverified candidate still needs an explicit picker and a fresh source
   assert.equal(host.calls, 2);
   assert.equal(host.shown.length, 1);
   assert.equal(host.shown[0].root, undefined);
+  state.registration.dispose();
+});
+
+test("cross-file candidates show the target and validate its written name after loading", async () => {
+  // A closed target may acquire a version when it opens, while its written identity must still match.
+  const state = setup();
+  const targetUri = vscode.Uri.parse("file:///model/part.inc");
+  host.cross = true;
+  state.proof.root_uri = state.document.uri.toString();
+  state.proof.complete = false;
+  state.proof.message = "Some source routes could not be inspected.";
+  state.proof.candidates[0].location.uri = targetUri.toString();
+  state.proof.candidates[0].document_version = null;
+  host.target = { ...state.document, uri: targetUri, version: 1 };
+  await state.invoke();
+  assert.equal(host.args[0].cross_file, true);
+  assert.equal(host.args[0].root_uri, state.document.uri.toString());
+  assert.equal(host.shown[0].root.toString(), state.document.uri.toString());
+  assert.equal(host.pickOptions.placeHolder, state.proof.message);
+  // A dormant nested declaration can be reached without execution ownership.
+  state.proof.candidates[0].executed = false;
+  await state.invoke();
+  assert.equal(host.shown.length, 2);
+  assert.equal(host.shown[1].root, undefined);
+  state.registration.dispose();
+});
+
+test("a changed closed target with the same candidate proof cannot be opened", async () => {
+  // The loaded bytes must match the selected declaration even if the server proof is unchanged.
+  const state = setup();
+  const targetUri = vscode.Uri.parse("file:///model/part.inc");
+  host.cross = true;
+  state.proof.root_uri = state.document.uri.toString();
+  state.proof.candidates[0].location.uri = targetUri.toString();
+  state.proof.candidates[0].document_version = null;
+  host.target = { ...state.document, uri: targetUri, getText: () => "changed" };
+  await state.invoke();
+  assert.equal(host.shown.length, 0);
   state.registration.dispose();
 });
 

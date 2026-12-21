@@ -2082,43 +2082,15 @@ impl Backend {
         let mut inner = self.lock_inner();
         let source = inner.source_document(uri)?;
         let text = source.source();
-        let model = inner.workspace.model_snapshot(uri.as_str());
         let index = source.source_index();
         let mut links = Vec::new();
-        // Resolving executed includes can discover owners. Resolve before
-        // choosing the context used for both executed and written links.
-        let records = inner.workspace.include_records(uri.as_str());
-        if let (Some(model), Some(records)) = (model, records)
-            && !model.includes.is_empty()
-        {
-            // Preserve the first matching record, whether by site or filename.
-            let mut by_site = HashMap::new();
-            let mut by_name = HashMap::new();
-            for (i, record) in records.resolved.iter().enumerate() {
-                by_site.entry(record.span).or_insert(i);
-                by_name.entry(&record.filename).or_insert(i);
-            }
-            for inc in &model.includes {
-                let Some(&i) = by_site
-                    .get(&inc.span)
-                    .into_iter()
-                    .chain(by_name.get(&inc.filename))
-                    .min()
-                else {
-                    continue;
-                };
-                let Ok(target) = Url::from_file_path(&records.resolved[i].path) else {
-                    continue;
-                };
-                links.push(DocumentLink {
-                    range: span_range(&index, text, inc.span),
-                    target: Some(target),
-                    tooltip: Some(format!("Open {}", inc.filename)),
-                    data: None,
-                });
-            }
+        if let [root] = inner.context_roots(uri).as_slice() {
+            inner.prepare_root(root);
+            // A site can have several executed targets. Only offer a direct
+            // link when this owner has one unambiguous result for that file.
+            inner.workspace.include_records(root.as_str());
+            links = source_intelligence::literal_links(&mut inner, root, uri, text, &index);
         }
-        let executed = links.len();
         for rec in inner
             .workspace
             .companion_records(uri.as_str())
@@ -2140,29 +2112,6 @@ impl Backend {
                 tooltip: Some(format!("{} {basename}", rec.kind.as_str())),
                 data: None,
             });
-        }
-        if let [root] = inner.context_roots(uri).as_slice() {
-            for link in &mut links[..executed] {
-                link.data = Some(json!({"dygnosis_source_include":true,"root_uri":root}));
-            }
-            let literals = source_intelligence::literal_links(&mut inner, root, uri, text, &index);
-            if !literals.is_empty() {
-                // Written links replace the first matching executed range in place.
-                let mut slots = std::collections::BTreeMap::new();
-                for (i, link) in links.iter().enumerate() {
-                    slots.entry((link.range.start, link.range.end)).or_insert(i);
-                }
-                for link in literals {
-                    let i = *slots
-                        .entry((link.range.start, link.range.end))
-                        .or_insert(links.len());
-                    if i == links.len() {
-                        links.push(link);
-                    } else {
-                        links[i] = link;
-                    }
-                }
-            }
         }
         if links.is_empty() { None } else { Some(links) }
     }
@@ -2438,6 +2387,10 @@ impl Backend {
                 }
                 "dynare/modelInfo" => self.model_info_command(arguments),
                 "dynare/analysisContext" => self.analysis_context_command(arguments),
+                "dynare/explainIncludeResolution" => {
+                    analysis_configuration::explain_include(&mut self.lock_inner(), arguments)
+                        .unwrap_or_else(|err| err)
+                }
                 "dynare/sourceCandidates" => {
                     source_intelligence::candidates(&mut self.lock_inner(), arguments)
                 }
@@ -2561,8 +2514,7 @@ impl Backend {
             .source_document(root.as_str(), &document_key)
             .and_then(|source| source.cached_macro_source())
         {
-            metadata["macro_actions"] =
-                json!({"definition":source.has_definition,"branch":source.has_branch});
+            metadata["macro_actions"] = json!({"definition":source.has_definition,"branch":source.has_branch,"include":source.has_include});
         }
         metadata["inactive_ranges"] = json!(inactive_ranges);
         metadata["native_ranges"] = json!(view.native_ranges(root));
@@ -3033,6 +2985,43 @@ impl Backend {
         } else {
             None
         };
+        use crate::engine::preview::source_navigation::{WrittenMatches, excerpt};
+        let anchor = arguments
+            .first()
+            .and_then(|arg| arg.get("written_position"));
+        let mut matches = None;
+        if let Some(anchor) = anchor {
+            let Some((doc, position)) =
+                serde_json::from_value::<Url>(anchor["document_uri"].clone())
+                    .ok()
+                    .zip(serde_json::from_value::<Position>(anchor["position"].clone()).ok())
+            else {
+                return Ok(
+                    json!({"success":false,"message":"Supply a written document URI and position."}),
+                );
+            };
+            if requested != Some("source")
+                || inner
+                    .document(&doc)
+                    .is_none_or(|d| anchor["document_version"] != d.version)
+                || (doc != uri && !inner.context_roots(&doc).contains(&uri))
+            {
+                return Ok(
+                    json!({"success":false,"message":"The written document or its owner changed. Request the source layout from the current editor."}),
+                );
+            }
+            let key = normalize_uri(doc.as_str());
+            if let Some(source) = inner.workspace.source_document(uri.as_str(), &key) {
+                let index = source.source_index();
+                let byte = index.offset_utf16(source.source(), span_pos(position));
+                if index.position_utf16(source.source(), byte) != span_pos(position) {
+                    return Ok(
+                        json!({"success":false,"message":"The written position is outside the document."}),
+                    );
+                }
+                matches = Some(WrittenMatches::new(key, byte, source));
+            }
+        }
         let mut locations = preview_locations::PreviewLocations::new(&inner, &uri);
         let has_heterogeneous = !report.heterogeneous_origins.is_empty();
         let origins = report
@@ -3105,10 +3094,16 @@ impl Backend {
                         &cuts,
                         &include_spans,
                         ordering::check_preview_cancellation,
-                        |span| {
-                            let segments = origins.as_ref()?.map_segments(span);
+                        |region| {
+                            let segments = origins.as_ref()?.map_segments(region.written);
                             match segments.as_slice() {
-                                [segment] => locations.navigation(segment),
+                                [segment] => {
+                                    let location = locations.navigation(segment)?;
+                                    if let Some(query) = &mut matches {
+                                        query.consider(region, segment);
+                                    }
+                                    Some(location)
+                                }
                                 _ => None,
                             }
                         },
@@ -3122,6 +3117,40 @@ impl Backend {
             }
         }
         drop(locations);
+        if anchor.is_some() {
+            result["written_matches"] = if let (Some(query), Some(index)) =
+                (matches, display_index.as_ref())
+            {
+                let mut rows = vec![];
+                for (hit, context) in query.rows() {
+                    ordering::check_preview_cancellation()?;
+                    let mut row = json!({"effective_range":span_range(index,effective_text,hit),"snippet":excerpt(effective_text,hit)});
+                    if let Some(context) = context {
+                        let mut parts = context
+                            .loops
+                            .iter()
+                            .filter_map(|f| {
+                                Some(format!(
+                                    "{} = {}",
+                                    f.variable.as_deref()?,
+                                    f.value.as_deref()?
+                                ))
+                            })
+                            .collect::<Vec<_>>();
+                        if context.parent_include_call.is_some() {
+                            parts.push(format!("Include call {}", context.include_call))
+                        }
+                        if !parts.is_empty() {
+                            row["context"] = json!(parts.join(", "));
+                        }
+                    }
+                    rows.push(row);
+                }
+                json!({"matches":rows,"complete":query.complete,"message":query.message()})
+            } else {
+                json!({"matches":[],"complete":false,"message":"The expansion or its source mapping is incomplete. Showing the start."})
+            };
+        }
         ordering::check_preview_cancellation()?;
         if !complete {
             result["status"] = json!("incomplete");
@@ -4030,6 +4059,7 @@ pub fn initialize_result() -> InitializeResult {
                     "dynare/analysisContext".into(),
                     "dynare/setAnalysisConfiguration".into(),
                     "dynare/sourceCandidates".into(),
+                    "dynare/explainIncludeResolution".into(),
                     "dynare/setDocumentContext".into(),
                     "dynare/documentOwners".into(),
                     "dynare/workspaceStatus".into(),
@@ -4054,10 +4084,11 @@ pub fn initialize_result() -> InitializeResult {
                 "documentContext": {"command":"dynare/setDocumentContext", "schema_version":1},
                 "documentOwners": {"command":"dynare/documentOwners", "schema_version":1},
                 "outlineActivity": {"notification":"dynare/outlineActivityChanged", "schema_version":1},
-                "analysisConfiguration": {"schema_version":1,"context_command":"dynare/analysisContext","set_command":"dynare/setAnalysisConfiguration","source_candidates_command":"dynare/sourceCandidates"},
+                "includeResolution":{"schema_version":1,"command":"dynare/explainIncludeResolution"},
+                "analysisConfiguration": {"schema_version":1,"context_command":"dynare/analysisContext","set_command":"dynare/setAnalysisConfiguration","cross_file_candidates":true,"source_candidates_command":"dynare/sourceCandidates"},
                 "rename": {"command":"dynare/captureRename", "schema_version":1, "max_source_bytes":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_SOURCE_BYTES},
                 "compareModelSnapshots": {"command":"dynare/compareModelSnapshots", "schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_SCHEMA_VERSION, "navigation_schema_version":crate::engine::comparison::compare_snapshots::SNAPSHOT_NAVIGATION_SCHEMA_VERSION, "needs_sources":true, "reuse_manifests":true, "max_manifest_files":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_FILES, "max_source_bytes":crate::engine::comparison::compare_snapshots::MAX_SNAPSHOT_SOURCE_BYTES,"semantic_schema_version":3,"source_changes_schema_version":2,"coverage_schema_version":1},
-                "effectivePreview": {"command":"dynare/showEffectiveModel", "navigation_schema_version":crate::engine::preview::preview_navigation::NAVIGATION_SCHEMA_VERSION, "source_navigation_schema_version":crate::engine::preview::source_navigation::SOURCE_NAVIGATION_SCHEMA_VERSION, "dependency_candidates":true, "readable_layout":true, "source_layout":true, "macro_ranges":true, "macro_messages":true, "document_symbols":true, "hover":true},
+                "effectivePreview": {"command":"dynare/showEffectiveModel", "navigation_schema_version":crate::engine::preview::preview_navigation::NAVIGATION_SCHEMA_VERSION, "source_navigation_schema_version":crate::engine::preview::source_navigation::SOURCE_NAVIGATION_SCHEMA_VERSION, "dependency_candidates":true, "readable_layout":true, "source_layout":true, "written_position":true, "macro_ranges":true, "macro_messages":true, "document_symbols":true, "hover":true},
                 "configuration": {"schema_version": CONFIGURATION_SCHEMA_VERSION}
                 ,"workspaceDiagnostics": {"schema_version":workspace_checks::SCHEMA_VERSION,"status_command":"dynare/workspaceStatus","recheck_command":"dynare/recheckWorkspace","cancel_command":"dynare/cancelWorkspace","check_location_command":workspace_checks::CHECK_LOCATION_COMMAND,"active_model_notification":"dynare/activeModelChanged","status_notification":"dynare/workspaceStatusChanged","dependency_notification":workspace_checks::DEPENDENCY_NOTIFICATION,"typing_pause_ms":250}
             }})),

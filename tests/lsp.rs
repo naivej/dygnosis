@@ -2515,6 +2515,7 @@ fn initialize_capabilities_wave_c() {
             "dynare/compareModelSnapshots",
             "dynare/documentOwners",
             "dynare/explainDiagnostic",
+            "dynare/explainIncludeResolution",
             "dynare/modelInfo",
             "dynare/recheckWorkspace",
             "dynare/setAnalysisConfiguration",

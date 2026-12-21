@@ -10,6 +10,7 @@ import { registerModelNavigation } from "./editor/model_navigation";
 import { registerStatus } from "./editor/status";
 import { registerAnalysisConfigurations } from "./editor/analysis_configuration";
 import { registerSourceCandidates } from "./editor/source_candidates";
+import { registerIncludeResolution } from "./editor/include_resolution";
 import { registerOutlineFilter } from "./editor/outline";
 import * as vscode from "vscode";
 import { DygnosisClient, isAnalysisDocument, isRootUri } from "./client/client";
@@ -32,7 +33,7 @@ export function activate(context: vscode.ExtensionContext): DygnosisClient {
   const previews = registerEffectivePreview(client);
   const changes = registerChanges(client, context.extensionUri, previews);
   context.subscriptions.push(client, registerDiagnosticActions(client), registerWorkspaceStatus(client, context.workspaceState), registerStatus(client, previews), registerModelNavigation(client), registerColors(client), registerMcp(context, client.log), previews, registerOriginJumps(client, previews), changes,
-    registerAnalysisConfigurations(client, previews), registerSourceCandidates(client), registerOutlineFilter(client),
+    registerAnalysisConfigurations(client, previews), registerSourceCandidates(client), registerIncludeResolution(client), registerOutlineFilter(client),
     vscode.commands.registerCommand("dygnosis.restartServer", () => runCommand(client, () => client.restart())),
     vscode.commands.registerCommand("dygnosis.showOutput", () => client.output.show()),
     vscode.commands.registerCommand("dygnosis.openSettings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:CoconutWater.dygnosis")),
@@ -50,7 +51,7 @@ export function activate(context: vscode.ExtensionContext): DygnosisClient {
     const ordinary = document && isAnalysisDocument(document);
     const owners = ordinary ? client.knownOwners(document.uri) : [];
     const facts = ordinary ? client.sourceMenuFacts(document, owners) : undefined;
-    for (const key of ["hasModelOwnerChoice", "canTreatAsRoot", "hasMacroDefinition", "hasMacroBranch", "hasNamedEquation"])
+    for (const key of ["hasModelOwnerChoice", "canTreatAsRoot", "hasMacroDefinition", "hasMacroBranch", "hasMacroInclude", "hasNamedEquation"])
       void vscode.commands.executeCommand("setContext", `dygnosis.${key}`, facts?.[key] === true);
     return owners;
   };

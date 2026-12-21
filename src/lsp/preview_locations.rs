@@ -247,6 +247,37 @@ mod tests {
     use crate::lsp::{model_map::written_range, new_service};
 
     #[tokio::test]
+    async fn written_anchor_preserves_utf16_copy_and_selects_generated_names() {
+        let (service, _socket) = new_service();
+        let server = service.inner();
+        let root = Url::parse("untitled:anchor.mod").unwrap();
+        server.upsert(
+            root.clone(),
+            "// 🍎 copied\r\nvar y;\r\n@#for i in 1:2\r\nvar x_@{i};\r\n@#endfor\r\n".into(),
+            1,
+        );
+        let request = |line, character| {
+            server.execute("dynare/showEffectiveModel",&[json!({"root_uri":root,"layout":"source","written_position":{"document_uri":root,"document_version":1,"position":{"line":line,"character":character}}})]).unwrap()
+        };
+        let copy = request(1, 4);
+        let span = &copy["written_matches"]["matches"][0]["effective_range"];
+        assert_eq!(span["start"], json!({"line":1,"character":4}), "{copy}");
+        assert_eq!(span["start"], span["end"]);
+        let generated = request(3, 5);
+        let rows = generated["written_matches"]["matches"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{generated}");
+        assert!(rows[1]["snippet"].as_str().unwrap().contains("x_2"));
+        assert_eq!(rows[1]["effective_range"]["start"]["character"], 4);
+        assert_eq!(rows[1]["effective_range"]["end"]["character"], 7);
+        assert!(
+            request(2, 2)["written_matches"]["matches"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn source_preview_shares_preparation_and_skips_unrelated_covers() {
         let (service, _socket) = new_service();
         let server = service.inner();

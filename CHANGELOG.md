@@ -3,6 +3,25 @@
 Each entry describes the release at the time. Feature names and interfaces can
 change in later releases; see Dygnosis Help for current guidance.
 
+## v0.13.2
+
+Right-click a name in VS Code and choose **Dygnosis: Show in macro expansion**
+to see what it becomes. When a loop or repeated include produces several
+matches, choose the occurrence to reveal. In MCP, use `written_position`
+with `dynare_expand` to get matching excerpts and reusable ranges.
+
+On an `@#include`, choose **Dygnosis: Explain include resolution** to see
+the filename, macro values and paths tried for each call. Agents can request
+the same information with `include_position` on `dynare_model_info`.
+
+Nested includes now start in the model root folder, as in Dynare 7.2.
+If a model relied on the including file’s folder, put that folder in the
+filename or add it to **Dynare: Search Paths**.
+
+**Dygnosis: Find declarations across macro branches…** and name searches
+in `dynare_symbol_info` with `view: "source"` now find declarations across
+included files, including alternatives in inactive branches.
+
 ## v0.13.1
 
 In VS Code and MCP, missing `end;` messages agree with the suggested edit,

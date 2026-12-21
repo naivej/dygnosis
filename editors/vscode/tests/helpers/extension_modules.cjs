@@ -8,6 +8,7 @@ const moduleFiles = Object.freeze({
   analysis_presentation: "client/analysis_presentation",
   failure: "client/failure",
   source_candidates: "editor/source_candidates",
+  include_resolution: "editor/include_resolution",
   binary: "client/binary",
   captured_text: "comparison/captured_text",
   changes_editor: "comparison/changes_editor",

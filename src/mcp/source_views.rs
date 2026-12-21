@@ -15,9 +15,14 @@ use super::request::{Params, byte_position};
 use super::result::{PageRows, Pages, ToolResult};
 use super::source::SourceSnapshot;
 
+pub(super) enum DeclarationQuery {
+    Name,
+    Target(super::request::Target),
+}
+
 pub(super) struct Inspection {
     pub structure: SourceStructureQuery,
-    pub declaration_target: Option<super::request::Target>,
+    pub declaration_target: Option<DeclarationQuery>,
 }
 
 fn invalid(message: &str) -> ErrorData {
@@ -87,9 +92,12 @@ pub(super) fn inspection(tool: &str, params: &Params) -> Result<Option<Inspectio
                     }
                 }),
         },
-        declaration_target: (source_view && tool == "dynare_symbol_info")
-            .then(|| params.target.clone())
-            .flatten(),
+        declaration_target: (source_view && tool == "dynare_symbol_info").then(|| {
+            params
+                .target
+                .clone()
+                .map_or(DeclarationQuery::Name, DeclarationQuery::Target)
+        }),
     }))
 }
 

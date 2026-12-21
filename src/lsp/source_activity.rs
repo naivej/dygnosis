@@ -238,7 +238,7 @@ mod tests {
         let initial = server.model_info_command(&[json!({"root_uri":uri})]);
         assert_eq!(
             initial["macro_actions"],
-            json!({"definition":false,"branch":true})
+            json!({"definition":false,"branch":true,"include":false})
         );
         let first_ranges = initial["inactive_ranges"].as_array().unwrap();
         assert_eq!(first_ranges.len(), 1, "{initial}");

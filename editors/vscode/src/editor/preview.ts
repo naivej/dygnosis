@@ -113,6 +113,11 @@ export function effectivePreviewArguments(service: Pick<DygnosisClient, "client"
   }
   throw new Error("The selected engine does not advertise the source-preserving macro expansion layout. Use the bundled Dygnosis engine or update dynare.serverPath to a current LSP engine.");
 }
+function supportsWrittenPosition(service: Pick<DygnosisClient, "client">): boolean {
+  const experimental: unknown = service.client?.initializeResult?.capabilities.experimental;
+  return record(experimental) && record(experimental.dygnosis) && record(experimental.dygnosis.effectivePreview) &&
+    experimental.dygnosis.effectivePreview.command === "dynare/showEffectiveModel" && experimental.dygnosis.effectivePreview.written_position === true;
+}
 export function registerEffectivePreview(service: DygnosisClient): EffectivePreviewRegistry {
   const text = new Map<string, string>();
   const sessions = new Map<string, EffectivePreviewSession>();
@@ -205,31 +210,81 @@ export function registerEffectivePreview(service: DygnosisClient): EffectivePrev
       return { isCurrent };
     }, { reuseOpen: true });
   }, () => !disposed));
-  const command = vscode.commands.registerCommand("dygnosis.showEffectiveModel", async () => {
-    const document = vscode.window.activeTextEditor?.document;
+  const command = vscode.commands.registerCommand("dygnosis.showEffectiveModel", async (resource?: vscode.Uri) => {
+    const editor = vscode.window.activeTextEditor, document = editor?.document;
     if (disposed) return;
     let selectionWatcher: vscode.Disposable | undefined;
+    let inputWatcher: vscode.Disposable | undefined;
     const expired = (): never => refuse("The source or model changed. Request macro expansion again from the current Dynare document.");
     try {
-      if (!document) { refuse("Open a Dynare model or include before expanding macros."); }
+      if (!document || !editor) { refuse("Open a Dynare model or include before expanding macros."); }
+      if (resource && !sameSourceUri(resource, document.uri)) refuse("The editor changed. Open the context menu in the file you want to use and try again.");
       const version = document.version;
+      const { line, character } = editor.selection.start ?? editor.selection.active;
+      const position = { line, character };
       const valid = (): boolean => !disposed && !document.isClosed && document.version === version &&
-        vscode.window.activeTextEditor?.document === document;
+        vscode.window.activeTextEditor === editor;
       if (!valid()) { expired(); }
       const root = await service.rootForDocument(document, true);
       if (!root) { refuse("Open a model root or choose a known owner for this include."); }
       await service.ensureStarted();
       const instance = service.currentInstance;
-      let selectionChanged = false;
+      let selectionChanged = false, inputGeneration = 0;
+      const context = service.documentContextIdentity?.(document.uri);
       selectionWatcher = service.onDidChangeAnalysis?.(event => { if (event.root === root.toString()) selectionChanged = true; });
-      const validRoot = async (): Promise<boolean> => !selectionChanged && valid() && service.currentInstance === instance &&
-        (await service.rootForDocument(document))?.toString() === root.toString() && valid() && service.currentInstance === instance;
+      inputWatcher = service.onDidInvalidate?.(event => {
+        if (!event.root || event.root === root.toString()) ++inputGeneration;
+      });
+      const current = (): boolean => !selectionChanged && valid() && service.currentInstance === instance &&
+        service.documentContextIdentity?.(document.uri) === context;
+      const validRoot = async (): Promise<boolean> => current() &&
+        (await service.rootForDocument(document))?.toString() === root.toString() && current();
       if (!await validRoot()) { expired(); }
-      const result = await service.execute("dynare/showEffectiveModel", effectivePreviewArguments(service, root, true));
+      const args = effectivePreviewArguments(service, root, true);
+      const writtenPosition = supportsWrittenPosition(service);
+      if (writtenPosition) Object.assign(args[0] as object, { written_position: {
+        document_uri: document.uri.toString(), document_version: version, position,
+      } });
+      const result = await service.execute("dynare/showEffectiveModel", args);
       if (!await validRoot()) { release(root, result, instance); expired(); }
       if (record(result) && result.success === false && typeof result.message === "string")
         refuse(`Macro expansion is unavailable: ${result.message}`);
       if (!record(result) || typeof result.effective_text !== "string") throw new Error("This engine cannot show macro expansion. Update dynare.serverPath or use the bundled binary.");
+      // A watcher can report an unchanged dependency while opening the
+      // virtual document. Verify model identity before discarding the result.
+      let checkedGeneration = 0;
+      const verifyInputs = async (force = false): Promise<boolean> => {
+        if (!force && checkedGeneration === inputGeneration) return true;
+        const seen = inputGeneration;
+        if (typeof result.revision !== "string" || !await service.revalidate(root, result.revision, instance, document.uri)) return false;
+        checkedGeneration = seen;
+        return await validRoot() && inputGeneration === seen;
+      };
+      let target: Range | undefined;
+      let navigationMessage: string | undefined;
+      const matches = writtenPosition && record(result.written_matches) ? result.written_matches : undefined;
+      if (writtenPosition && (result.status === "incomplete" || result.complete === false)) {
+        navigationMessage = "The expansion is incomplete, so the written position could not be verified. Showing the start.";
+      } else if (matches && Array.isArray(matches.matches) && typeof matches.complete === "boolean") {
+        const rows = matches.matches.filter((row): row is { effective_range: Range; snippet: string; context?: string } =>
+          record(row) && typeof row.snippet === "string" && location({ uri: "", range: row.effective_range }) &&
+          (row.context === undefined || typeof row.context === "string"));
+        if (rows.length !== matches.matches.length) navigationMessage = "The engine returned an invalid expansion location. Showing the start.";
+        else if (matches.complete && rows.length === 1) target = rows[0].effective_range;
+        else if (rows.length > 0) {
+          const choices = rows.map(row => ({ label: row.snippet || "(empty text)", description: `Line ${row.effective_range.start.line + 1}, column ${row.effective_range.start.character + 1}`,
+            detail: row.context, range: row.effective_range }));
+          const choice = await vscode.window.showQuickPick(choices, { title: "Show in macro expansion", placeHolder: matches.complete ? "Choose an occurrence" : "Choose a retained occurrence from the incomplete search" });
+          if (!choice) { release(root, result, instance); return; }
+          target = choice.range;
+          if (!await validRoot() || !await verifyInputs(true)) {
+            release(root, result, instance); expired();
+          }
+        } else navigationMessage = typeof matches.message === "string" ? matches.message : "No verified expansion location is available. Showing the start.";
+        if (!matches.complete && !navigationMessage && typeof matches.message === "string") navigationMessage = matches.message;
+      } else if (writtenPosition) navigationMessage = "The engine did not return a verified source position. Showing the start.";
+      else navigationMessage = "This engine cannot locate written positions in the preview. Showing the start.";
+      if (!await validRoot()) { release(root, result, instance); expired(); }
       appendMacroMessages(service.output, result);
       const uri = vscode.Uri.from({ scheme: "dygnosis-effective", path: `/${++sequence}/${previewName(root, result)}` });
       const rendered = previewText(result)!;
@@ -237,15 +292,24 @@ export function registerEffectivePreview(service: DygnosisClient): EffectivePrev
       const preview = await vscode.workspace.openTextDocument(uri);
       if (!await validRoot()) { text.delete(uri.toString()); release(root, result, instance); expired(); }
       await vscode.languages.setTextDocumentLanguage(preview, "dynare");
-      if (!await validRoot()) { text.delete(uri.toString()); release(root, result, instance); expired(); }
+      if (!await validRoot() || !await verifyInputs()) { text.delete(uri.toString()); release(root, result, instance); expired(); }
       const session: EffectivePreviewSession = { uri, root, document: preview, displayVersion: preview.version,
         hoverTextMatches: hoverTextMatches(preview.getText(), rendered), instance,
         result, text: rendered, generation: 0 };
       sessions.set(uri.toString(), session);
       created.fire(session);
-      await vscode.window.showTextDocument(preview, { viewColumn: vscode.ViewColumn.Beside, preview: false });
+      const offset = rendered.slice(0, rendered.length - result.effective_text.length).split("\n").length - 1;
+      let selection: vscode.Range | undefined;
+      if (target) {
+        const range = new vscode.Range(target.start.line + offset, target.start.character, target.end.line + offset, target.end.character);
+        if (preview.validateRange(range).isEqual(range) && hoverTextMatches(preview.getText(), rendered)) selection = range;
+        else navigationMessage = "The expansion location could not be verified. Showing the start.";
+      }
+      const shown = await vscode.window.showTextDocument(preview, { viewColumn: vscode.ViewColumn.Beside, preview: false, ...(selection ? { selection } : {}) });
+      if (selection) shown.revealRange(selection);
+      if (navigationMessage) void vscode.window.showInformationMessage(navigationMessage);
     } catch (error) { if (!disposed) await explainFailure(service, error); }
-    finally { selectionWatcher?.dispose(); }
+    finally { selectionWatcher?.dispose(); inputWatcher?.dispose(); }
   });
   const close = vscode.workspace.onDidCloseTextDocument(document => {
     if (document.uri.scheme !== "dygnosis-effective") return;

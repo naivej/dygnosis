@@ -167,15 +167,14 @@ fn root_argument(inner: &Inner, arguments: &[Value]) -> std::result::Result<(Url
             "This client did not enable analysis configurations. Update the client and restart the server.",
         ));
     }
+    model_argument(inner, arguments)
+}
+
+fn model_argument(inner: &Inner, arguments: &[Value]) -> std::result::Result<(Url, Url), Value> {
     let argument = arguments
         .first()
         .and_then(Value::as_object)
-        .ok_or_else(|| {
-            refusal(
-                "INVALID_ARGUMENTS",
-                "Analysis configuration requires root_uri.",
-            )
-        })?;
+        .ok_or_else(|| refusal("INVALID_ARGUMENTS", "The model action requires root_uri."))?;
     let root = argument
         .get("root_uri")
         .and_then(Value::as_str)
@@ -206,6 +205,70 @@ fn root_argument(inner: &Inner, arguments: &[Value]) -> std::result::Result<(Url
         }
     }
     Ok((root, document))
+}
+
+pub(super) fn explain_include(
+    inner: &mut Inner,
+    arguments: &[Value],
+) -> std::result::Result<Value, Value> {
+    let (root, document) = model_argument(inner, arguments)?;
+    let arg = &arguments[0];
+    let invalid = || {
+        refusal(
+            "INVALID_POSITION",
+            "Place the cursor or a selection inside one @#include directive.",
+        )
+    };
+    let position =
+        serde_json::from_value::<Position>(arg["position"].clone()).map_err(|_| invalid())?;
+    let range = arg
+        .get("selection")
+        .map(|v| serde_json::from_value::<Range>(v.clone()))
+        .transpose()
+        .map_err(|_| invalid())?
+        .unwrap_or(Range::new(position, position));
+    if position != range.start || !arg["document_version"].is_number() {
+        return Err(invalid());
+    }
+    let revision = inner
+        .root_revision(&root)
+        .ok_or_else(|| refusal("ROOT_REQUIRED", "The selected model root is unavailable."))?;
+    if document != root && !inner.context_roots(&document).contains(&root) {
+        return Err(refusal(
+            "STALE_OWNER",
+            "The include's model owner changed. Choose the current owner and try again.",
+        ));
+    }
+    let key = normalize_uri(document.as_str());
+    let source = inner
+        .workspace
+        .source_document(root.as_str(), &key)
+        .ok_or_else(invalid)?;
+    let index = source.source_index();
+    let byte = |p| {
+        let pos = span_pos(p);
+        let offset = index.offset_utf16(source.source(), pos);
+        (index.position_utf16(source.source(), offset) == pos)
+            .then_some(offset)
+            .ok_or_else(invalid)
+    };
+    let root_key = normalize_uri(root.as_str());
+    let trace=inner.workspace.include_resolution(root.as_str(),&key,byte(range.start)?,byte(range.end)?,|total,_|0..total,|file,span|{
+        let url=if file==key{document.clone()}else if file==root_key{root.clone()}else{client_spelled_file_url(inner,&root,file).or_else(||file_url_from_path_key(file))?};
+        let written=inner.workspace.source_document_at(&root_key,file)?;
+        Some(json!({"uri":url,"range":span_range(&written.source_index(),written.source(),span)}))
+    }).map_err(|message|refusal("INCLUDE_UNAVAILABLE",message))?;
+    let config = inner.workspace.root_analysis_configuration(root.as_str());
+    let name = config.name.as_deref().unwrap_or(
+        if config.defines.is_empty() && config.overrides.is_empty() {
+            "Source"
+        } else {
+            "Custom analysis"
+        },
+    );
+    Ok(
+        json!({"schema_version":1,"root_uri":root,"document_uri":document,"document_version":arg["document_version"],"revision":revision,"configuration":name,"include_resolution":trace}),
+    )
 }
 
 fn site_rows(

@@ -22,7 +22,7 @@ function activateHost(env) {
       isRootUri: uri => /\.(mod|dyn)$/i.test(uri.path),
     },
   };
-  for (const [module, name] of [["workspace_status", "registerWorkspaceStatus"], ["workspace_mcp", "registerWorkspaceMcp"], ["origin_jumps", "registerOriginJumps"], ["quickfix", "registerDiagnosticActions"], ["color", "registerColors"], ["model_navigation", "registerModelNavigation"], ["status", "registerStatus"], ["mcp", "registerMcp"], ["help", "registerHelp"]]) registrations[module] = { [name]: () => new Disposable() };
+  for (const [module, name] of [["include_resolution", "registerIncludeResolution"], ["workspace_status", "registerWorkspaceStatus"], ["workspace_mcp", "registerWorkspaceMcp"], ["origin_jumps", "registerOriginJumps"], ["quickfix", "registerDiagnosticActions"], ["color", "registerColors"], ["model_navigation", "registerModelNavigation"], ["status", "registerStatus"], ["mcp", "registerMcp"], ["help", "registerHelp"]]) registrations[module] = { [name]: () => new Disposable() };
   registrations.preview = { registerEffectivePreview: () => Object.assign(new Disposable(), { get: () => undefined }) };
   const { activate } = load("extension", vscode, registrations), context = { subscriptions: [] };
   assert.equal(activate(context), service); return context;

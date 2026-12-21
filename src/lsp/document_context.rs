@@ -81,7 +81,7 @@ impl Inner {
         let Ok(files) = self.workspace.source_include_sources(&mut lookup) else {
             return false;
         };
-        for (including, source) in files {
+        for (file, source) in files {
             for token in source
                 .tokens
                 .iter()
@@ -92,10 +92,12 @@ impl Inner {
                 ) else {
                     continue;
                 };
-                match self
-                    .workspace
-                    .source_include_target(&mut lookup, &including, &literal)
-                {
+                match self.workspace.source_include_target(
+                    &mut lookup,
+                    &file,
+                    token.span,
+                    Some(&literal),
+                ) {
                     Ok(Some(target)) if target == key => return true,
                     Err(_) => return false,
                     _ => {}

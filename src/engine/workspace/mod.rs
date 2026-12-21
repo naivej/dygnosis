@@ -12,6 +12,7 @@ mod configuration_refresh_tests;
 #[cfg(test)]
 mod configuration_tests;
 pub mod include_resolver;
+mod include_trace;
 mod input_read;
 pub mod model_map;
 mod report;
@@ -515,6 +516,41 @@ pub(crate) struct SourceDocument {
 }
 
 impl SourceDocument {
+    /// Only equal spans have a proven execution ordering in the availability index.
+    pub(crate) fn execution_contexts(
+        &self,
+        byte: u32,
+        count: usize,
+    ) -> Vec<Arc<MacroExecutionContext>> {
+        if !self.complete || count == 0 {
+            return Vec::new();
+        }
+        let span = Span {
+            start: byte,
+            end: byte.saturating_add(1),
+        };
+        let mut regions = self
+            .availability_index
+            .matching(&self.file, span)
+            .filter(|r| r.active);
+        let Some(first) = regions.next() else {
+            return Vec::new();
+        };
+        let mut rows = vec![Arc::clone(&first.context)];
+        for row in regions {
+            if rows.len() >= count || row.span != first.span || crate::engine::control::cancelled()
+            {
+                return Vec::new();
+            }
+            rows.push(Arc::clone(&row.context));
+        }
+        if rows.len() != count {
+            return Vec::new();
+        }
+        rows.reverse();
+        rows
+    }
+
     /// A retained semantic view must use the control of the request reading
     /// its lazy inventories, even after the capturing worker has stopped.
     pub(crate) fn use_current_request(mut self) -> Self {
@@ -636,6 +672,7 @@ struct SplicedSource {
     availability_index: Arc<MacroAvailabilityIndex>,
     availability_cause: Option<String>,
     acquired_include_sites: HashSet<(String, Span)>,
+    include_trace: include_trace::Trace,
     #[cfg(test)]
     work_used: usize,
 }
@@ -838,6 +875,7 @@ struct SitePlan {
 
 #[derive(Default)]
 struct IncludeTargets {
+    trace: include_trace::Trace,
     sites: HashMap<(String, Span), SitePlan>,
     acquired_sites: HashSet<(String, Span)>,
     override_provenance: bool,
@@ -2826,7 +2864,7 @@ impl Workspace {
                 .collect();
             for name in loader_names {
                 // Parameter loaders use only the root's sibling directory.
-                self.record_candidates(&key, &key, &name, &[]);
+                self.record_candidates(&key, &name, &[]);
             }
         }
         if !self.overlay_only && !self.virtual_roots.contains(&key) {
@@ -3179,14 +3217,8 @@ impl Workspace {
         roots
     }
 
-    fn record_candidates(
-        &mut self,
-        root: &str,
-        including_key: &str,
-        filename: &str,
-        paths: &[PathBuf],
-    ) {
-        let candidates = self.source_candidate_keys(root, including_key, filename, paths);
+    fn record_candidates(&mut self, root: &str, filename: &str, paths: &[PathBuf]) {
+        let candidates = self.source_candidate_keys(root, filename, paths);
         self.dependency_candidates
             .entry(root.to_owned())
             .or_default()
@@ -3194,18 +3226,12 @@ impl Workspace {
             .extend(candidates);
     }
 
-    fn source_candidate_keys(
-        &self,
-        root: &str,
-        including_key: &str,
-        filename: &str,
-        paths: &[PathBuf],
-    ) -> Vec<String> {
+    fn source_candidate_keys(&self, root: &str, filename: &str, paths: &[PathBuf]) -> Vec<String> {
         if self.virtual_roots.contains(root) {
             return Vec::new();
         }
         if self.overlay_only {
-            let candidates = self.overlay_candidates(including_key, filename, paths);
+            let candidates = self.overlay_candidates(root, filename, paths);
             let candidates: Vec<_> = candidates
                 .into_iter()
                 .map(|candidate| self.overlay_match_key(&candidate).unwrap_or(candidate))
@@ -3213,7 +3239,7 @@ impl Workspace {
             return candidates;
         }
         let name = PathBuf::from(normalize_separators(filename));
-        include_resolver::source_candidates(including_key, &name, paths)
+        include_resolver::source_candidates(root, &name, paths)
             .map(|path| path_key(&path))
             .collect()
     }
@@ -4111,28 +4137,13 @@ impl Workspace {
             ConfigurationError::new("ROOT_NOT_FOUND", "The model root is unavailable.")
         })?;
         let mut budget = self.macro_budget(&key);
-        let paths = self
-            .spliced
-            .get(&key)
-            .map(|source| source.include_search.as_slice())
-            .unwrap_or_default();
+        // An inactive edge cannot borrow paths added in another branch.
+        let paths = self.root_paths(&key);
         charge(
             &mut budget,
-            paths.iter().fold(1usize, |bytes, path| {
-                bytes
-                    .saturating_add(path.as_os_str().len())
-                    .saturating_add(1)
-            }),
+            paths.iter().map(|p| p.as_os_str().len() + 1).sum(),
         )?;
-        charge(
-            &mut budget,
-            self.root_paths(&key).iter().fold(1usize, |bytes, path| {
-                bytes
-                    .saturating_add(path.as_os_str().len())
-                    .saturating_add(1)
-            }),
-        )?;
-        let paths = self.configured_search(&key, paths);
+        let paths = paths.to_vec();
         let lookup = self.source_lookup(&mut budget).map_err(expression_error)?;
         let candidate_work = paths.iter().fold(1usize, |bytes, path| {
             bytes
@@ -4151,9 +4162,31 @@ impl Workspace {
     pub(crate) fn source_include_target(
         &mut self,
         request: &mut SourceIncludeLookup,
-        including: &str,
-        literal: &str,
+        file: &str,
+        span: Span,
+        literal: Option<&str>,
     ) -> Result<Option<String>, ConfigurationError> {
+        if let Some(model) = self.spliced.get(&request.root) {
+            if model.include_trace.routes_limited {
+                return Ok(None);
+            }
+            let mut targets = model.include_trace.targets(file, span);
+            if let Some(first) = targets.next() {
+                return Ok(first
+                    .filter(|_| targets.all(|v| v == first))
+                    .map(str::to_owned));
+            }
+            if model
+                .availability_index
+                .matching(file, span)
+                .any(|r| r.active)
+            {
+                return Ok(None);
+            }
+        }
+        let Some(literal) = literal else {
+            return Ok(None);
+        };
         let fallback = if self.root_search_paths.contains_key(&request.root) || self.overlay_only {
             0
         } else {
@@ -4164,14 +4197,13 @@ impl Workspace {
             literal
                 .len()
                 .saturating_mul(request.paths.len().saturating_add(2))
-                .saturating_add(including.len())
+                .saturating_add(request.root.len())
                 .saturating_add(request.candidate_work)
                 .saturating_add(fallback)
                 .saturating_add(1),
         )?;
         let result = self.resolve_source_target_with_paths(
             &request.root,
-            including,
             literal,
             &request.paths,
             &request.lookup,
@@ -4247,39 +4279,37 @@ impl Workspace {
     fn resolve_source_target(
         &mut self,
         root: &str,
-        including: &str,
         name: &str,
         extra_paths: &[PathBuf],
         lookup: &SourceLookup,
     ) -> Option<String> {
         let paths = self.configured_search(root, extra_paths);
-        self.resolve_source_target_with_paths(root, including, name, &paths, lookup)
+        self.resolve_source_target_with_paths(root, name, &paths, lookup)
     }
 
     fn resolve_source_target_with_paths(
         &mut self,
         root: &str,
-        including: &str,
         name: &str,
         paths: &[PathBuf],
         lookup: &SourceLookup,
     ) -> Option<String> {
         if self.snapshot_lookup.is_some() {
-            return self.snapshot_include_key(including, name, paths);
+            return self.snapshot_include_key(root, name, paths);
         }
         if self.virtual_roots.contains(root) {
             return None;
         }
         if self.overlay_only {
             return self
-                .overlay_candidates(including, name, paths)
+                .overlay_candidates(root, name, paths)
                 .into_iter()
                 .find_map(|candidate| lookup.aliases.get(&candidate).cloned().flatten());
         }
         let resolved = if self.root_search_paths.contains_key(root) {
-            resolve_scoped_include_path(name, including, paths, Some(&lookup.known))
+            resolve_scoped_include_path(name, root, paths, Some(&lookup.known))
         } else {
-            resolve_include_path(name, including, paths, Some(&lookup.known))
+            resolve_include_path(name, root, paths, Some(&lookup.known))
         };
         resolved.map(|path| self.include_key(&path))
     }
@@ -4287,14 +4317,14 @@ impl Workspace {
     fn resolve_filename(
         &mut self,
         root_key: &str,
-        including_key: &str,
         filename: &str,
         active_search: &[PathBuf],
+        trace: &mut include_trace::Trace,
     ) -> Option<PathBuf> {
         if self.snapshot_lookup.is_some() {
             let paths = self.configured_search(root_key, active_search);
             return self
-                .snapshot_include_key(including_key, filename, &paths)
+                .snapshot_include_key(root_key, filename, &paths)
                 .map(PathBuf::from);
         }
         if self.virtual_roots.contains(root_key) {
@@ -4302,13 +4332,26 @@ impl Workspace {
         }
         if self.overlay_only {
             let paths = self.configured_search(root_key, active_search);
-            self.record_candidates(root_key, including_key, filename, &paths);
-            return self
-                .overlay_include_key(including_key, filename, &paths)
-                .map(PathBuf::from);
+            let mut indices = vec![];
+            let candidates =
+                self.overlay_candidates_indexed(root_key, filename, &paths, |i| indices.push(i));
+            let mut selected = None;
+            for (i, candidate) in indices.into_iter().zip(&candidates) {
+                selected = self.overlay_match_key(candidate);
+                trace.attempt(Path::new(candidate), &paths, i, selected.is_some());
+                if selected.is_some() {
+                    break;
+                }
+            }
+            self.dependency_candidates
+                .entry(root_key.to_owned())
+                .or_default()
+                .keys
+                .extend(candidates);
+            return selected.map(PathBuf::from);
         }
         let paths = self.configured_search(root_key, active_search);
-        self.resolve_host_file(root_key, including_key, filename, &paths, &[])
+        self.resolve_host_file(root_key, filename, &paths, &[], Some(trace))
     }
 
     /// Resolve the ordered names and watch every explicit candidate, even
@@ -4317,11 +4360,12 @@ impl Workspace {
     fn resolve_host_file(
         &mut self,
         root: &str,
-        including: &str,
         name: &str,
         paths: &[PathBuf],
         suffixes: &[&str],
+        mut trace: Option<&mut include_trace::Trace>,
     ) -> Option<PathBuf> {
+        let including = root;
         let scoped = self.root_search_paths.contains_key(root);
         let guards = self
             .dependency_candidates
@@ -4335,11 +4379,14 @@ impl Workspace {
             // Extensionless directory inputs and foreign drives have different
             // search and observation paths in the general resolver.
             if scoped && include_resolver::file_candidates_match(including, &relative) {
-                for path in candidates {
+                for (i, path) in candidates.enumerate() {
                     if selected.is_none() && !filename.is_empty() {
                         selected = include_resolver::resolve_and_record(&path, guards, |key| {
                             self.docs.contains_key(key)
                         });
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.attempt(&path, paths, i, selected.is_some());
+                        }
                     } else {
                         guards.observe(&path);
                     }
@@ -4430,11 +4477,21 @@ impl Workspace {
         filename: &str,
         active_search: &[PathBuf],
     ) -> Vec<String> {
+        self.overlay_candidates_indexed(including_key, filename, active_search, |_| {})
+    }
+    fn overlay_candidates_indexed(
+        &self,
+        including_key: &str,
+        filename: &str,
+        active_search: &[PathBuf],
+        mut retained: impl FnMut(usize),
+    ) -> Vec<String> {
         let name = overlay_key(filename);
         if name.is_empty() {
             return Vec::new();
         }
         let mut candidates = Vec::new();
+        retained(0);
         if overlay_absolute(&name) {
             candidates.push(name);
         } else {
@@ -4442,9 +4499,10 @@ impl Workspace {
                 Some(parent) => candidates.push(overlay_join(&parent, &name)),
                 None => candidates.push(name.clone()),
             }
-            for dir in active_search {
+            for (i, dir) in active_search.iter().enumerate() {
                 let candidate = overlay_join(&overlay_path_key(dir), &name);
                 if !candidates.contains(&candidate) {
+                    retained(i + 1);
                     candidates.push(candidate);
                 }
             }
@@ -4476,7 +4534,7 @@ impl Workspace {
         let joined = self.spliced_source(root_key);
         if self.overlay_only {
             let paths = self.configured_search(root_key, &joined.include_search);
-            self.record_candidates(root_key, root_key, name, &paths);
+            self.record_candidates(root_key, name, &paths);
             if let Some(key) = self.overlay_include_key(root_key, name, &paths) {
                 return Some(PathBuf::from(key));
             }
@@ -4484,7 +4542,7 @@ impl Workspace {
                 return None;
             }
             for suffix in extra_suffixes {
-                self.record_candidates(root_key, root_key, &format!("{name}{suffix}"), &paths);
+                self.record_candidates(root_key, &format!("{name}{suffix}"), &paths);
                 if let Some(key) =
                     self.overlay_include_key(root_key, &format!("{name}{suffix}"), &paths)
                 {
@@ -4501,7 +4559,7 @@ impl Workspace {
             .cloned()
             .collect();
         paths = append_unique(&paths, &directories);
-        self.resolve_host_file(root_key, root_key, name, &paths, extra_suffixes)
+        self.resolve_host_file(root_key, name, &paths, extra_suffixes, None)
     }
 
     fn standalone_model_for_splice(
@@ -4625,12 +4683,18 @@ impl Workspace {
             &source,
             budget,
             analysis,
-            |event| {
+            |mut event| {
+                if event.failure.is_some() {
+                    targets.trace.route(&event, None);
+                    targets.trace.begin(&mut event, "", 0);
+                    return None;
+                }
                 if !event.certain {
                     if matches!(
                         event.directive,
                         crate::engine::language::macro_expand::MacroFileDirective::Include(_)
                     ) {
+                        targets.trace.route(&event, None);
                         note_unresolved(&mut targets, (event.file.to_string(), event.span));
                     }
                     return None;
@@ -4681,8 +4745,8 @@ impl Workspace {
                     if !valid {
                         return None;
                     }
-                    let added = vec![added];
-                    active_search = append_unique(&active_search, &added);
+                    targets.trace.path(&added, event.file, event.span);
+                    active_search = append_unique(&active_search, &[added]);
                     return Some(crate::engine::language::macro_expand::MacroFileLoad::Path);
                 }
                 let crate::engine::language::macro_expand::MacroFileDirective::Include(filename) =
@@ -4697,14 +4761,18 @@ impl Workspace {
                     .first()
                     .map(|(_, span)| *span)
                     .unwrap_or(event.span);
+                targets
+                    .trace
+                    .begin(&mut event, &filename, self.root_paths(root_key).len());
                 let Some(path) =
-                    self.resolve_filename(root_key, event.file, &filename, &active_search)
+                    self.resolve_filename(root_key, &filename, &active_search, &mut targets.trace)
                 else {
+                    targets.trace.route(&event, None);
                     note_resolved(&mut targets, site.clone(), filename.clone(), &event, false);
                     note_unresolved(&mut targets, site);
                     if seen_sites.insert((event.file.to_string(), event.span)) {
                         let mut searched = Vec::new();
-                        if let Some(parent) = Path::new(event.file).parent() {
+                        if let Some(parent) = Path::new(root_key).parent() {
                             searched.push(parent.display().to_string());
                         }
                         for path in self.configured_search(root_key, &active_search) {
@@ -4736,6 +4804,7 @@ impl Workspace {
                     return None;
                 };
                 let target = self.include_key(&path);
+                targets.trace.selected(&target);
                 note_resolved(&mut targets, site.clone(), target.clone(), &event, true);
                 if !records.resolved.iter().any(|record| record.path == path) {
                     records.resolved.push(ResolvedInclude {
@@ -4744,7 +4813,11 @@ impl Workspace {
                         path,
                     });
                 }
-                let _source = match self.source_for_key(&target, event.budget) {
+                let read = self.source_for_key(&target, event.budget);
+                targets
+                    .trace
+                    .route(&event, matches!(&read, Ok(Some(_))).then_some(&target));
+                let _source = match read {
                     Ok(Some(source)) => source,
                     Ok(None) => return None,
                     Err(MacroEvalError::Limit(limit)) => {
@@ -4758,6 +4831,7 @@ impl Workspace {
                         ));
                     }
                 };
+                targets.trace.acquired();
                 targets.acquired_sites.insert(site);
                 let source = match self
                     .docs
@@ -5024,6 +5098,7 @@ impl Workspace {
             availability_index,
             availability_cause,
             acquired_include_sites,
+            include_trace: targets.trace,
         });
         self.records.insert(key.to_string(), records);
         self.spliced.insert(key.to_string(), Arc::clone(&source));
@@ -6831,6 +6906,74 @@ mod report_parse_reuse_tests {
     }
 
     #[test]
+    fn written_lookup_reuses_the_current_execution_and_layout() {
+        use crate::engine::language::macro_expand::{CONFIGURED_REPORT_RUNS, MODEL_EXPANSIONS};
+        use crate::engine::preview::{
+            preview_source::source_with_evaluations,
+            source_navigation::{MATCH_LIMIT, WrittenMatches},
+        };
+        // A selector must not repeat macro execution, lookup or acquisition.
+        for count in [1, 100, MATCH_LIMIT, MATCH_LIMIT + 1] {
+            let root = "main.mod";
+            let mut ws = Workspace::overlay_documents(&BTreeMap::from([
+                (
+                    root.to_owned(),
+                    format!(
+                        "var y; model;\n@#for i in 1:{count}\n@#include \"a.inc\"\n@#endfor\nend;"
+                    ),
+                ),
+                ("a.inc".into(), "y=1;\n".into()),
+            ]));
+            let report = ws.expand_report_snapshot(root).unwrap();
+            let model = ws.effective_model_snapshot(root).unwrap();
+            let preview = source_with_evaluations(
+                &report,
+                &model,
+                &ws.source_layout_gaps(root),
+                &ws.source_line_segments(root),
+                &ws.source_evaluations(root),
+                ws.root_macro_work_limit(root),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            let origins = ws.effective_origins(root).unwrap();
+            let cuts = ws.source_file_cuts(root);
+            let mut query = WrittenMatches::new(
+                "a.inc".into(),
+                0,
+                ws.source_document(root, "a.inc").unwrap(),
+            );
+            let work = || {
+                (
+                    MODEL_EXPANSIONS.get(),
+                    CONFIGURED_REPORT_RUNS.get(),
+                    include_resolver::CANDIDATE_LOOKUPS.get(),
+                    INPUT_FILE_READS.get(),
+                    SOURCE_LOOKUP_BUILDS.get(),
+                )
+            };
+            let before = work();
+            query.collect(&preview, &cuts, &origins).unwrap();
+            assert_eq!(query.rows().count(), count.min(MATCH_LIMIT));
+            assert_eq!(query.complete, count <= MATCH_LIMIT);
+            let at = ws.get_source(root).unwrap().find("@#include").unwrap() as u32;
+            let trace = ws
+                .include_resolution(
+                    root,
+                    root,
+                    at,
+                    at,
+                    |n, _| 0..n.min(1),
+                    |_, _| Some(serde_json::json!({})),
+                )
+                .unwrap();
+            assert_eq!(trace["executions"][0]["filename"], "a.inc");
+            assert_eq!(work(), before);
+        }
+    }
+
+    #[test]
     fn pending_macro_trace_expires_with_include_bytes_and_work_limit() {
         // A pending trace cannot publish an old include or hide a budget stop.
         let root = "/trace/main.mod";
@@ -7499,7 +7642,7 @@ mod workspace_snapshot_tests {
                 let guards: HashSet<_> = candidates[..n].iter().map(|p| path_key(p)).collect();
                 CANDIDATE_LOOKUPS.set(0);
                 let result = if include {
-                    ws.resolve_filename(&root, &root, &name, &[])
+                    ws.resolve_filename(&root, &name, &[], &mut Default::default())
                 } else {
                     ws.resolve_companion_from_root(&root, &name, &[".m"])
                 };

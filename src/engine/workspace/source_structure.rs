@@ -877,9 +877,9 @@ impl Workspace {
                     continue;
                 }
                 let target = if failed.is_none() {
-                    literal.as_deref().and_then(|name| {
-                        self.resolve_source_target(&key, file_key, name, &search, &lookup)
-                    })
+                    literal
+                        .as_deref()
+                        .and_then(|name| self.resolve_source_target(&key, name, &search, &lookup))
                 } else {
                     None
                 };

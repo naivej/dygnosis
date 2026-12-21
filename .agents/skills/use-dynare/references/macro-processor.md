@@ -370,6 +370,21 @@ These complement the command-line options `exclude_eqs` / `include_eqs` (`refere
 
 ## Command-line macro definitions and include paths
 
+Nested includes use the model root's directory as the invocation directory.
+Relative filenames are searched there, then in configured search paths, then
+in paths added by executed `@#includepath` directives. Relative paths added
+by a nested directive also use the invocation directory. A child file's
+directory is not searched automatically.
+
+Use `dynare_model_info` with `include_position: {"file":"parts/block.inc","line":4,"column":1}`
+to inspect the resolution of a written directive. Keep the same source and
+analysis choices as the model request. Read the ordered attempts and execution
+coverage when a directive runs more than once or its target is unavailable.
+Use `dynare_expand` with `written_position` to find generated occurrences of
+written text. A loop can produce several matches. For declarations in inactive
+includes or branches, use `dynare_symbol_info` with `view: "source"` and a
+name selector. See [the Dygnosis workflow](dygnosis-workflow.md).
+
 `-DA=true`, `'-DB="a string"'`, `-DC=[1,2,3]` define macro variables; `-I<path>` adds an `@#include`
 search path that is searched before the `@#includepath` paths. `savemacro` shows the expanded result
 (manual, "Running Dynare").

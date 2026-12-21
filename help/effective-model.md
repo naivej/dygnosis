@@ -1,7 +1,9 @@
 # Inspect macro expansion
 
-Run **Dygnosis: Expand macros** with a model or included file active. The
-read-only preview expands `@#include` files, `@#for` loops, `@#if` branches
+Run **Dygnosis: Show in macro expansion** with a model or included file active. The
+source context menu opens the preview at the written position. Choose an
+occurrence when the position expands several times. Unmapped or incomplete
+expansion opens at the start with an explanation. The read-only preview expands `@#include` files, `@#for` loops, `@#if` branches
 and `@{...}` substitutions before Dynare's internal equation transformations.
 
 | Action | Shortcut | Result |
@@ -91,3 +93,16 @@ filtering.
   **Configuration…** to diff two configurations ([Review model
   changes](structural-diff.md)). For navigating inactive macro branches, see
   [Inactive source](navigate-code.md#inactive-source).
+
+## Explain include resolution
+
+Place the cursor inside an `@#include` directive and run **Dygnosis: Explain
+include resolution** from the editor context menu or Command Palette. The
+read-only report shows the selected model and configuration, evaluated filename,
+search attempts and their origins. Repeated calls appear in execution order.
+Follow links to the selected file or written definitions and search paths when
+available. The report explains inactive directives and incomplete evidence.
+
+Relative includes are searched from the model root folder, then configured
+search paths and paths added by `@#includepath`. See the [Dynare macro
+manual](https://www.dynare.org/manual/the-model-file.html#macro-directives).

@@ -666,7 +666,7 @@ fn resolve_source_inspection_reusing(
     control: &RequestControl,
     analysis: Option<&AnalysisConfiguration>,
     inspection: Option<&SourceStructureQuery>,
-    declaration_target: Option<&super::request::Target>,
+    declaration_target: Option<&super::source_views::DeclarationQuery>,
     previous: Option<ReuseView<'_>>,
 ) -> Result<SourceSnapshot, SourceError> {
     let Acquisition::Input(input, _) = &acquisition else {
@@ -834,7 +834,7 @@ fn resolve_source_configured_inner(
     control: &RequestControl,
     analysis: Option<&AnalysisConfiguration>,
     inspection: Option<&SourceStructureQuery>,
-    declaration_target: Option<&super::request::Target>,
+    declaration_target: Option<&super::source_views::DeclarationQuery>,
     reuse: SourceReuse<'_>,
 ) -> Result<SourceSnapshot, SourceError> {
     let previous = reuse.previous;
@@ -1232,7 +1232,12 @@ fn resolve_source_configured_inner(
             "Source inspection refreshed the analyzed input identity. No earlier model facts were returned. Repeat the request.",
         ));
     }
-    let source_declaration = if let (Some(target), Some(structure)) =
+    use super::source_views::DeclarationQuery;
+    let source_declaration = if let (Some(DeclarationQuery::Name), Some(structure)) =
+        (declaration_target, source_structure.as_mut())
+    {
+        Some(workspace.declaration_routes(&root, structure).0)
+    } else if let (Some(DeclarationQuery::Target(target)), Some(structure)) =
         (declaration_target, source_structure.as_ref())
     {
         let file = structure
@@ -1309,10 +1314,12 @@ fn resolve_source_configured_inner(
             }
             structure.coverage.unresolved_targets.retain(|target| {
                 !lookup.checked_includes.iter().any(|(file, span)| {
-                    target.file.as_deref() == Some(file) && target.span == *span
+                    target.file.as_deref().unwrap_or(&root) == file
+                        && target.span.start == span.start
                 })
             });
-            structure.coverage.complete = structure.coverage.unresolved_targets.is_empty()
+            structure.coverage.complete = lookup.cause.is_none()
+                && structure.coverage.unresolved_targets.is_empty()
                 && structure
                     .coverage
                     .indexed_files

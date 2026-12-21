@@ -796,6 +796,7 @@ export class DygnosisClient implements vscode.Disposable {
       canTreatAsRoot: !!parent && isRootUri(document.uri),
       hasMacroDefinition: this.analysisSupported && facts?.macro_actions?.definition === true,
       hasMacroBranch: this.analysisSupported && facts?.macro_actions?.branch === true,
+      hasMacroInclude: this.analysisSupported && facts?.macro_actions?.include === true,
       hasNamedEquation: this.analysisSupported && facts?.has_named_equation === true,
     };
   }

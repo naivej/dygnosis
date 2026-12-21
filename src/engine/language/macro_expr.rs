@@ -67,6 +67,13 @@ pub(crate) struct MacroBudget {
     /// Nested `@#for` bodies and `@#include` files on this root.
     pub(crate) exec_depth: usize,
     provenance: Option<Box<MacroProvenance>>,
+    pub(crate) filename_reads: Option<FilenameReads>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FilenameReads {
+    pub names: Vec<String>,
+    pub truncated: bool,
 }
 
 /// One replay's value dependencies. IDs refer to immutable definition frames
@@ -93,6 +100,7 @@ impl MacroBudget {
             cancellation: cancellation.or_else(crate::engine::control::current),
             exec_depth: 0,
             provenance: None,
+            filename_reads: None,
         }
     }
 
@@ -170,6 +178,15 @@ impl MacroBudget {
     }
 
     fn read_global(&mut self, name: &str) -> Result<(), MacroEvalError> {
+        if let Some(reads) = &mut self.filename_reads
+            && !reads.names.iter().any(|s| s == name)
+        {
+            if reads.names.len() >= 16 || name.len() > 256 {
+                reads.truncated = true
+            } else {
+                reads.names.push(name.to_owned())
+            }
+        }
         let Some(origins) = self
             .provenance
             .as_ref()

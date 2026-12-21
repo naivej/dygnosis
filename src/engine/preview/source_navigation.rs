@@ -26,10 +26,10 @@ impl RegionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Region {
+pub(crate) struct Region {
     display: Span,
     /// Span in include-spliced expander source.
-    written: Span,
+    pub(crate) written: Span,
     kind: RegionKind,
 }
 
@@ -74,6 +74,166 @@ pub(crate) fn take_work() -> ProjectionWork {
     WORK.with(std::cell::RefCell::take)
 }
 
+/// The preview and agent share these hits, expressed in source-layout bytes.
+/// Keep only the requested occurrence list. Ordinary reverse navigation is unaffected.
+pub(crate) struct WrittenMatches {
+    file: String,
+    byte: u32,
+    source: crate::engine::workspace::SourceDocument,
+    hits: Vec<Span>,
+    pub(crate) complete: bool,
+}
+pub(crate) const MATCH_LIMIT: usize = 1024;
+impl WrittenMatches {
+    pub(crate) fn new(
+        file: String,
+        byte: u32,
+        source: crate::engine::workspace::SourceDocument,
+    ) -> Self {
+        Self {
+            file,
+            byte,
+            source,
+            hits: vec![],
+            complete: true,
+        }
+    }
+
+    pub(crate) fn consider(
+        &mut self,
+        region: &Region,
+        segment: &crate::engine::workspace::model_map::WrittenSegment,
+    ) {
+        if !self.complete
+            || segment.file.as_ref() != Some(&self.file)
+            || !(segment.span.start..segment.span.end).contains(&self.byte)
+        {
+            return;
+        }
+        if self.hits.len() >= MATCH_LIMIT {
+            self.complete = false;
+            return;
+        }
+        let mut hit = region.display;
+        if region.kind == RegionKind::Copy {
+            let Some(prefix) = self
+                .source
+                .source()
+                .get(segment.span.start as usize..self.byte as usize)
+            else {
+                self.complete = false;
+                return;
+            };
+            // A copy may span normalized CRLFs. Only the display drops the CR.
+            let offset = prefix.len() - prefix.matches("\r\n").count();
+            hit.start += offset as u32;
+            if hit.start >= hit.end {
+                self.complete = false;
+                return;
+            }
+            hit.end = hit.start;
+        }
+        if self.hits.last() != Some(&hit) {
+            self.hits.push(hit)
+        }
+    }
+
+    pub(crate) fn collect(
+        &mut self,
+        preview: &super::preview_source::SourcePreview,
+        cuts: &[u32],
+        origins: &crate::engine::workspace::EffectiveOrigins,
+    ) -> Result<(), ()> {
+        let check = || {
+            if crate::engine::control::cancelled() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        let prepared = PreparedSource::new(&preview.text, &preview.fragments, cuts, &check)?;
+        for region in build_regions(&preview.text, prepared, cuts, &check)? {
+            check()?;
+            if let [segment] = origins.map_segments(region.written).as_slice() {
+                self.consider(&region, segment)
+            }
+            if !self.complete {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn message(&self) -> Option<&'static str> {
+        if !self.complete {
+            Some("The written position search was limited. Only verified matches are shown.")
+        } else if self.hits.is_empty() {
+            Some("No expanded text maps to this position. It may be inactive or on a directive.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn rows(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            Span,
+            Option<std::sync::Arc<crate::engine::analysis_configuration::MacroExecutionContext>>,
+        ),
+    > + '_ {
+        let contexts = self.source.execution_contexts(self.byte, self.hits.len());
+        self.hits.iter().copied().zip(
+            contexts
+                .into_iter()
+                .map(Some)
+                .chain(std::iter::repeat(None)),
+        )
+    }
+}
+
+/// Bound excerpts even for a single generated line several megabytes long.
+pub(crate) fn excerpt(text: &str, hit: Span) -> String {
+    let at = hit.start as usize;
+    let window = &text[text.ceil_char_boundary(at.saturating_sub(96))
+        ..text.floor_char_boundary((at + 224).min(text.len()))];
+    let split = at - text.ceil_char_boundary(at.saturating_sub(96));
+    let start = window[..split].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let end = window[split..]
+        .find(['\n', '\r'])
+        .map_or(window.len(), |i| split + i);
+    let result = window[start..end].trim();
+    if result.is_empty() {
+        "(blank line)".into()
+    } else {
+        result.into()
+    }
+}
+
+impl super::preview_source::SourcePreview {
+    /// Pair coordinates through the proven token stream. A complete model row
+    /// is a better follow-up selection because it preserves equation navigation.
+    pub(crate) fn compact_match(
+        &self,
+        report: &crate::engine::language::expand::ExpandReport,
+        hit: Span,
+    ) -> Option<(Span, Option<usize>)> {
+        let row = self.ranges.partition_point(|s| s.end <= hit.start);
+        if let Some(span) = self.ranges.get(row)
+            && span.start <= hit.start
+            && hit.end <= span.end
+        {
+            return Some((report.navigation.get(row)?.effective_span, Some(row)));
+        }
+        let i = self.emitted.partition_point(|(_, index)| {
+            self.token_spans[*index].is_some_and(|s| s.end <= hit.start)
+        });
+        let (compact, index) = *self.emitted.get(i)?;
+        let display = self.token_spans[index]?;
+        (display.start <= hit.start && hit.end <= display.end).then_some((compact, None))
+    }
+}
+
 /// Build navigation regions and tint ranges from the same prepared fragments.
 ///
 /// `location` maps a spliced written span to one verified written_location JSON
@@ -84,7 +244,7 @@ pub(crate) fn source_projection_json<E>(
     file_cuts: &[u32],
     include_spans: &[Span],
     check_cancellation: impl Fn() -> Result<(), E>,
-    mut location: impl FnMut(Span) -> Option<Value>,
+    mut location: impl FnMut(&Region) -> Option<Value>,
     mut effective_range: impl FnMut(Span) -> Value,
 ) -> Result<(Value, Value), E> {
     let prepared = PreparedSource::new(display, fragments, file_cuts, &check_cancellation)?;
@@ -93,7 +253,7 @@ pub(crate) fn source_projection_json<E>(
     let mut rows = Vec::new();
     for (index, region) in regions.into_iter().enumerate() {
         check_cancellation()?;
-        if let Some(written_location) = location(region.written) {
+        if let Some(written_location) = location(&region) {
             rows.push(json!({
                 "id": format!("r{index}"),
                 "effective_range": effective_range(region.display),
@@ -583,7 +743,7 @@ mod tests {
                 cuts,
                 &[],
                 active,
-                |span| (Some(span) != rejected).then(|| coordinates(span)),
+                |region| (Some(region.written) != rejected).then(|| coordinates(region.written)),
                 coordinates,
             )
             .unwrap()

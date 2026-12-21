@@ -121,38 +121,21 @@ impl Workspace {
                 ..DeclarationLookup::default()
             };
         }
-        let limit = self.work_limit_for_key(&root_key);
-        let mut search = Search {
-            lookup: file.lookup.as_ref().cloned().unwrap_or_else(|| {
-                Arc::new(SourceLookup {
-                    known: HashSet::new(),
-                    aliases: HashMap::new(),
-                })
-            }),
-            budget: self.macro_budget(&root_key),
-            limit,
-            name: file.text[selection.start as usize..selection.end as usize]
-                .trim_matches(['\'', '"'])
-                .to_owned(),
-            role,
-            local_scope: (item.kind == SourceItemKind::Equation)
-                .then(|| item.source_namespace.clone())
-                .flatten(),
-            files: HashMap::new(),
-            stack: vec![document.clone()],
-            bytes: 0,
-            guards: Vec::new(),
-            edges: Vec::new(),
-            candidate: None,
-            written_search_path: false,
-            inspected: HashMap::new(),
-            checked_includes: Vec::new(),
-            resolutions: Vec::new(),
-            incoming_site: None,
-            subsample_epoch: false,
-            workspace: self,
-            root: &root_key,
-        };
+        let lookup = file.lookup.as_ref().cloned().unwrap_or_else(|| {
+            Arc::new(SourceLookup {
+                known: HashSet::new(),
+                aliases: HashMap::new(),
+            })
+        });
+        let mut search = Search::new(self, &root_key, lookup);
+        search.stack.push(document.clone());
+        search.name = file.text[selection.start as usize..selection.end as usize]
+            .trim_matches(['\'', '"'])
+            .to_owned();
+        search.role = role;
+        search.local_scope = (item.kind == SourceItemKind::Equation)
+            .then(|| item.source_namespace.clone())
+            .flatten();
         let mut parent_cause = None;
         let parent = if document != root_key {
             match search.acquire(&root_key) {
@@ -254,10 +237,11 @@ impl Workspace {
         } else if search
             .resolutions
             .iter()
-            .any(|(including, literal, target)| search.resolve(including, literal) != *target)
-            || search.edges.iter().any(|(including, literal, target)| {
-                search.resolve(including, literal).as_deref() != Some(target)
-            })
+            .any(|(_, literal, target)| search.resolve(literal) != *target)
+            || search
+                .edges
+                .iter()
+                .any(|(_, literal, target)| search.resolve(literal).as_deref() != Some(target))
         {
             failure =
                 Some("An include target changed while checking declarations. Try again.".into());
@@ -281,7 +265,300 @@ impl Workspace {
     }
 }
 
+// Each path comparison is local to the file which owns its opener. Identical
+// byte offsets in a parent and a child do not identify the same conditional.
+type Route = Vec<(usize, Vec<SourcePathStep>)>;
+#[derive(Default)]
+pub(crate) struct DeclarationRoutes {
+    paths: HashMap<usize, Vec<Route>>,
+    entries: usize,
+}
+impl DeclarationRoutes {
+    pub(crate) fn compatible(
+        &self,
+        cursor: usize,
+        path: &[SourcePathStep],
+        target: usize,
+        item: &SourceItem,
+    ) -> bool {
+        if cursor == target {
+            return compatible(&item.path, path);
+        }
+        let Some(origins) = self.paths.get(&cursor) else {
+            return false;
+        };
+        let Some(routes) = self.paths.get(&target) else {
+            return false;
+        };
+        origins.iter().any(|origin| {
+            routes.iter().any(|route| {
+                route.iter().all(|(file, steps)| {
+                    (*file != cursor || compatible(steps, path))
+                        && origin
+                            .iter()
+                            .all(|(other, current)| file != other || compatible(steps, current))
+                }) && origin
+                    .iter()
+                    .all(|(file, steps)| *file != target || compatible(&item.path, steps))
+            })
+        })
+    }
+}
+
+impl Workspace {
+    /// Extend a projected file set only for an explicit declaration search.
+    /// Dormant sources remain owned by the bounded inspection cache.
+    pub(crate) fn declaration_routes(
+        &mut self,
+        root: &str,
+        structure: &mut SourceStructure,
+    ) -> (DeclarationLookup, DeclarationRoutes) {
+        let key = self.document_key(root);
+        let mut routes = DeclarationRoutes::default();
+        let mut result = DeclarationLookup::default();
+        let Some(start) = structure
+            .files
+            .iter()
+            .position(|f| f.file.as_deref().unwrap_or(&key) == key)
+        else {
+            result.cause = Some("The root's written source is unavailable.".into());
+            return (result, routes);
+        };
+        let Some(lookup) = structure.files[start].lookup.clone() else {
+            result.cause = Some("Include lookup is unavailable for this source.".into());
+            return (result, routes);
+        };
+        if self
+            .spliced
+            .get(&key)
+            .is_some_and(|s| s.include_trace.routes_limited)
+        {
+            result.cause = Some(
+                "The include route limit was reached. Only verified declaration routes are shown."
+                    .into(),
+            );
+        }
+        let mut search = Search::new(self, &key, lookup);
+        if let Err(cause) = search.browse(
+            structure,
+            start,
+            &[0],
+            &mut routes,
+            &mut vec![],
+            &mut result.cause,
+        ) {
+            result.cause = Some(cause);
+        }
+        if search.workspace.cancelled()
+            || !search.workspace.source_guards_are_current(&search.guards)
+        {
+            result.cause = Some(
+                "An inspected file changed or lookup was cancelled. Request declarations again."
+                    .into(),
+            );
+            routes.paths.clear();
+        }
+        result.guards = search.guards;
+        result.sources = search.inspected.into_values().collect();
+        result.sources.sort_by(|a, b| a.file.cmp(&b.file));
+        result.checked_includes = search.checked_includes;
+        result.resolutions = search.resolutions;
+        (result, routes)
+    }
+}
+
 impl Search<'_> {
+    fn browse(
+        &mut self,
+        structure: &mut SourceStructure,
+        index: usize,
+        parents: &[usize],
+        routes: &mut DeclarationRoutes,
+        route: &mut Route,
+        cause: &mut Option<String>,
+    ) -> Result<(), String> {
+        if routes.entries >= 256 {
+            return Err("Declaration lookup reached its 256-route limit.".into());
+        }
+        let paths = routes.paths.entry(index).or_default();
+        if parents.is_empty() && paths.contains(route) {
+            return Ok(());
+        }
+        self.spend(
+            route
+                .iter()
+                .map(|(_, steps)| steps.len() * std::mem::size_of::<SourcePathStep>() + 32)
+                .sum(),
+        )?;
+        paths.push(route.clone());
+        routes.entries += 1;
+        let source = &structure.files[index];
+        let file = source.file.clone().unwrap_or_else(|| self.root.to_owned());
+        let inventory = Arc::clone(&source.inventory);
+        let text = Arc::clone(&source.text);
+        self.stack.push(file.clone());
+        for item in &inventory.items {
+            self.spend(1)?;
+            if item.kind != SourceItemKind::MacroDirective
+                || item.written_kind.as_deref() != Some("include")
+            {
+                continue;
+            }
+            let span = item.selection;
+            let mut children: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            let trace = self.workspace.spliced.get(self.root);
+            let mut executed = false;
+            if let Some(model) = trace {
+                for (call, target) in model.include_trace.children(&file, span, parents) {
+                    executed = true;
+                    if let Some(target) = target {
+                        children.entry(target.to_owned()).or_default().push(call);
+                    } else {
+                        cause.get_or_insert_with(|| "An executed include was not acquired.".into());
+                    }
+                }
+            }
+            if children.is_empty() {
+                let active = executed
+                    || trace.is_some_and(|m| {
+                        m.availability_index.matching(&file, span).any(|r| {
+                            r.active
+                                && parents
+                                    .binary_search(&(r.context.include_call as usize))
+                                    .is_ok()
+                        })
+                    });
+                if active {
+                    cause.get_or_insert_with(|| {
+                        "An executed include has no verified target.".into()
+                    });
+                    continue;
+                }
+                let raw = &text[span.start as usize..span.end as usize];
+                let Some(name) = crate::engine::language::parser::literal_include_filename(raw)
+                else {
+                    cause.get_or_insert_with(|| {
+                        "A computed include has no verified target in this configuration.".into()
+                    });
+                    continue;
+                };
+                self.spend(
+                    file.len()
+                        + name.len()
+                        + self
+                            .workspace
+                            .root_paths(self.root)
+                            .iter()
+                            .map(|p| p.as_os_str().len())
+                            .sum::<usize>(),
+                )?;
+                let Some(child) = self.resolve_recorded(&file, &name) else {
+                    cause.get_or_insert_with(|| {
+                        format!(
+                            "Could not find {name} in the model folder or configured search paths."
+                        )
+                    });
+                    continue;
+                };
+                children.insert(child, vec![]);
+            }
+            for (target, calls) in children {
+                if self.stack.contains(&target) {
+                    cause.get_or_insert_with(|| {
+                        "An include cycle stopped declaration lookup on this route.".into()
+                    });
+                    continue;
+                }
+                if self.stack.len() >= MAX_DEPTH {
+                    cause.get_or_insert_with(|| {
+                        format!("Declaration lookup reached its {MAX_DEPTH}-level include limit.")
+                    });
+                    continue;
+                }
+                let next = if let Some(i) = structure
+                    .files
+                    .iter()
+                    .position(|f| f.file.as_deref() == Some(&target))
+                {
+                    i
+                } else {
+                    let (doc, inventory) = match self.acquire(&target) {
+                        Ok(pair) => pair,
+                        Err(message) => {
+                            cause.get_or_insert(message);
+                            continue;
+                        }
+                    };
+                    let state = if self
+                        .workspace
+                        .spliced
+                        .get(self.root)
+                        .is_some_and(|m| m.macro_complete && m.availability_cause.is_none())
+                    {
+                        SourceAvailability::Inactive
+                    } else {
+                        SourceAvailability::Unknown
+                    };
+                    self.spend(inventory.items.len().saturating_mul(128))?;
+                    let availability = inventory
+                        .items
+                        .iter()
+                        .map(|row| SourceItemAvailability {
+                            source_id: row.source_id.render(),
+                            availability: state,
+                            control_availability: state,
+                            control_cause: None,
+                            cause: None,
+                            occurrences: vec![],
+                        })
+                        .collect();
+                    structure.files.push(SourceFileStructure {
+                        file: Some(target.clone()),
+                        source_revision: doc.source_digest(),
+                        text: Arc::clone(&doc.source),
+                        inventory,
+                        sites: Arc::from([]),
+                        availability,
+                        lookup: None,
+                    });
+                    structure.files.len() - 1
+                };
+                self.checked_includes.push((file.clone(), span));
+                route.push((index, item.path.clone()));
+                self.browse(structure, next, &calls, routes, route, cause)?;
+                route.pop();
+            }
+        }
+        self.stack.pop();
+        Ok(())
+    }
+}
+
+impl<'a> Search<'a> {
+    fn new(workspace: &'a mut Workspace, root: &'a str, lookup: Arc<SourceLookup>) -> Self {
+        Self {
+            lookup,
+            budget: workspace.macro_budget(root),
+            limit: workspace.work_limit_for_key(root),
+            name: String::new(),
+            role: None,
+            local_scope: None,
+            files: HashMap::new(),
+            stack: vec![],
+            bytes: 0,
+            guards: Vec::new(),
+            edges: Vec::new(),
+            candidate: None,
+            written_search_path: false,
+            inspected: HashMap::new(),
+            checked_includes: Vec::new(),
+            resolutions: Vec::new(),
+            incoming_site: None,
+            subsample_epoch: false,
+            workspace,
+            root,
+        }
+    }
     fn spend(&mut self, work: usize) -> Result<(), String> {
         if self.workspace.cancelled() {
             return Err("Declaration lookup was cancelled.".into());
@@ -291,17 +568,16 @@ impl Search<'_> {
             .map_err(|_| "Declaration lookup reached the macro work allowance.".into())
     }
 
-    fn resolve(&self, including: &str, literal: &str) -> Option<String> {
+    fn resolve(&self, literal: &str) -> Option<String> {
         // A dormant branch cannot borrow @#includepath from selected execution.
         let paths = self.workspace.root_paths(self.root);
-        self.resolve_with_paths(including, literal, paths)
+        self.resolve_with_paths(literal, paths)
     }
 
     fn resolve_recorded(&mut self, including: &str, literal: &str) -> Option<String> {
-        let target = self.resolve(including, literal);
+        let target = self.resolve(literal);
         for key in self.workspace.source_candidate_keys(
             self.root,
-            including,
             literal,
             self.workspace.root_paths(self.root),
         ) {
@@ -326,16 +602,11 @@ impl Search<'_> {
         target
     }
 
-    fn resolve_with_paths(
-        &self,
-        including: &str,
-        literal: &str,
-        paths: &[PathBuf],
-    ) -> Option<String> {
+    fn resolve_with_paths(&self, literal: &str, paths: &[PathBuf]) -> Option<String> {
         if self.workspace.overlay_only {
             return self
                 .workspace
-                .overlay_candidates(including, literal, paths)
+                .overlay_candidates(self.root, literal, paths)
                 .into_iter()
                 .find_map(|candidate| self.lookup.aliases.get(&candidate).cloned().flatten());
         }
@@ -343,7 +614,7 @@ impl Search<'_> {
             return None;
         }
         let resolved =
-            resolve_scoped_include_path(literal, including, paths, Some(&self.lookup.known));
+            resolve_scoped_include_path(literal, self.root, paths, Some(&self.lookup.known));
         resolved.map(|path| self.workspace.include_key(&path))
     }
 
@@ -729,7 +1000,7 @@ impl Search<'_> {
             )?;
             let target = self.resolve_recorded(file,&literal).ok_or_else(|| format!("Could not check include {literal}: the file is unavailable in the configured include paths."))?;
             if self.written_search_path
-                && self.resolve_with_paths(file, &literal, &[]).as_deref() != Some(target.as_str())
+                && self.resolve_with_paths(&literal, &[]).as_deref() != Some(target.as_str())
             {
                 return Err(format!(
                     "Could not check include {literal}: written include search paths require macro execution."

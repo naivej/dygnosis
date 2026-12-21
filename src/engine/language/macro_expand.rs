@@ -600,6 +600,8 @@ struct ExpandState<'src, 'w> {
 }
 
 struct MacroIncludeExecution<'a> {
+    reads: crate::engine::language::macro_expr::FilenameReads,
+    failure: Option<String>,
     span: Span,
     filename: &'a str,
     certain: bool,
@@ -617,6 +619,7 @@ pub(crate) struct MacroReplay {
 }
 
 trait MacroFileVisitor {
+    fn assigned(&mut self, name: &str, span: Span, kind: &'static str);
     fn applied(&mut self, index: usize);
     fn failed_application(&mut self, index: usize, cause: String);
     fn region(
@@ -679,8 +682,28 @@ pub(crate) enum MacroFileLoad {
     Limit(&'static str),
 }
 
+pub(crate) struct FilenameValue {
+    pub name: String,
+    pub value: String,
+    pub origin: &'static str,
+    pub site: Option<(String, Span)>,
+}
+
+fn filename_value(value: &MacroVal) -> Option<String> {
+    match value {
+        MacroVal::Text(v) if v.len() <= 512 => Some(format!("\"{v}\"")),
+        MacroVal::Real(v) => Some(crate::engine::language::macro_expr::format_real(*v)),
+        MacroVal::Bool(v) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
 /// Executed directive with the caller chain needed for written error locations.
 pub(crate) struct MacroFileEvent<'a> {
+    pub values: Vec<FilenameValue>,
+    pub values_limited: bool,
+    pub failure: Option<String>,
+    pub context: String,
     pub budget: &'a mut MacroBudget,
     pub file: &'a str,
     pub span: Span,
@@ -698,6 +721,7 @@ pub(crate) struct MacroFileEvent<'a> {
 type MacroFileLoader<'a> = dyn FnMut(MacroFileEvent<'_>) -> Option<MacroFileLoad> + 'a;
 
 struct MacroFiles<'a> {
+    definitions: HashMap<String, (String, Span, &'static str)>,
     load: &'a mut MacroFileLoader<'a>,
     files: Vec<String>,
     parents: Vec<(String, Span)>,
@@ -769,6 +793,28 @@ impl MacroFiles<'_> {
 }
 
 impl MacroFileVisitor for MacroFiles<'_> {
+    fn assigned(&mut self, name: &str, span: Span, kind: &'static str) {
+        let file = self.files.last().expect("macro root");
+        if name.len() <= 256
+            && file.len() <= 1024
+            && (self.definitions.len() < 512 || self.definitions.contains_key(name))
+        {
+            let kind = if self
+                .analysis
+                .as_ref()
+                .and_then(|a| a.by_file.get(file))
+                .is_some_and(|s| s.contains_key(&span))
+            {
+                "Configuration override"
+            } else {
+                kind
+            };
+            self.definitions
+                .insert(name.to_owned(), (file.clone(), span, kind));
+        } else {
+            self.definitions.remove(name);
+        }
+    }
     fn applied(&mut self, index: usize) {
         self.applications[index] = self.applications[index].saturating_add(1);
     }
@@ -866,6 +912,8 @@ impl MacroFileVisitor for MacroFiles<'_> {
         budget: &mut MacroBudget,
     ) -> MacroFileVisit {
         let MacroIncludeExecution {
+            reads,
+            failure,
             span,
             filename,
             certain,
@@ -874,20 +922,81 @@ impl MacroFileVisitor for MacroFiles<'_> {
             arena,
         } = execution;
         let file = self.files.last().expect("macro root").clone();
-        if let Err(MacroEvalError::Limit(name)) = budget.spend_work(
-            iterations
-                .len()
-                .saturating_add(self.parents.len())
-                .saturating_add(self.calls.len())
-                .saturating_add(1),
-        ) {
+        if failure.is_none()
+            && let Err(MacroEvalError::Limit(name)) = budget.spend_work(
+                iterations
+                    .len()
+                    .saturating_add(self.parents.len())
+                    .saturating_add(self.calls.len())
+                    .saturating_add(1),
+            )
+        {
             self.note_limit(file, span, name);
             return MacroFileVisit::Aborted;
         }
         let call = self.next_call;
         self.next_call += 1;
-        self.sites.insert((file.clone(), span));
+        if failure.is_none() {
+            self.sites.insert((file.clone(), span));
+        }
+        let mut values_limited = reads.truncated;
+        let mut values = vec![];
+        for name in reads.names {
+            let Some(value) = defines.get(&name).and_then(filename_value) else {
+                values_limited = true;
+                continue;
+            };
+            let (site, origin) = if let Some((path, span, kind)) = self.definitions.get(&name) {
+                (Some((path.clone(), *span)), *kind)
+            } else if self
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a.initial.contains_key(&name))
+                && self.definitions.len() < 512
+            {
+                (None, "Analysis configuration")
+            } else {
+                values_limited = true;
+                (None, "Macro environment")
+            };
+            values.push(FilenameValue {
+                name,
+                value,
+                origin,
+                site,
+            });
+        }
+        let mut context = String::new();
+        for (name, value) in self
+            .caller_loops
+            .iter()
+            .map(|f| (&f.variable, &f.value))
+            .chain(
+                frames
+                    .iter()
+                    .filter_map(|i| arena.get(*i))
+                    .filter(|f| f.kind == "for")
+                    .map(|f| (&f.variable, &f.value)),
+            )
+        {
+            if let (Some(name), Some(value)) = (name, value) {
+                if context.len() + name.len() + value.len() + 5 > 512 {
+                    values_limited = true;
+                    break;
+                }
+                if !context.is_empty() {
+                    context.push_str(", ")
+                }
+                context.push_str(name);
+                context.push_str(" = ");
+                context.push_str(value);
+            }
+        }
         let loaded = (self.load)(MacroFileEvent {
+            values,
+            values_limited,
+            context,
+            failure,
             budget,
             file: &file,
             span,
@@ -982,6 +1091,10 @@ impl MacroFileVisitor for MacroFiles<'_> {
             span,
             parents: &self.parents,
             directive: MacroFileDirective::IncludePath(path),
+            values: vec![],
+            values_limited: false,
+            failure: None,
+            context: String::new(),
             certain,
             iterations: &[],
             call: 0,
@@ -1124,6 +1237,7 @@ pub(crate) fn walk_macro_source_with_budget(
         Err(error) => return failed_macro_file_proof(root, error, budget),
     };
     let mut includes = MacroFiles {
+        definitions: HashMap::new(),
         load: &mut load,
         files: vec![root.to_string()],
         parents: Vec::new(),
@@ -1910,6 +2024,11 @@ fn expand_macros_traced_full_configured(
 /// outside a directive, including inside comments and quotes. A directive's
 /// trailing newline belongs to the directive so it is not copied twice.
 pub(crate) fn scan_macro_tokens(src: &str) -> Vec<Token> {
+    scan_macro_source(src).0
+}
+
+pub(crate) fn scan_macro_source(src: &str) -> (Vec<Token>, bool) {
+    let mut has_include = false;
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
     let mut copied = 0;
@@ -1933,6 +2052,7 @@ pub(crate) fn scan_macro_tokens(src: &str) -> Vec<Token> {
                     tokens.push(Token::new(TokenKind::Ident, Span::new(copied, start)));
                 }
                 search = push_directive(&mut tokens, src, at);
+                has_include |= directive_name(&src[at..search]).eq_ignore_ascii_case("include");
             }
             Some(b'{') => {
                 if copied < at {
@@ -1949,7 +2069,7 @@ pub(crate) fn scan_macro_tokens(src: &str) -> Vec<Token> {
         tokens.push(Token::new(TokenKind::Ident, Span::new(copied, src.len())));
     }
     tokens.push(Token::new(TokenKind::Eof, Span::new(src.len(), src.len())));
-    tokens
+    (tokens, has_include)
 }
 
 fn scan_macro_tokens_and_evaluations_cached(
@@ -3114,6 +3234,9 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                     if em {
                         match execute_definition(state, tok) {
                             Ok(Some((name, val))) => {
+                                if let Some(visitor) = state.file_visitor.as_deref_mut() {
+                                    visitor.assigned(&name, tok.span, "Written definition");
+                                }
                                 state.defines.insert(name, val);
                             }
                             Ok(None) => {}
@@ -3314,7 +3437,11 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                             }
                         }
                     } else if name == "include" && em {
-                        match eval_include_argument(state, tok) {
+                        state.budget.filename_reads =
+                            state.file_visitor.is_some().then(Default::default);
+                        let evaluated = eval_include_argument(state, tok);
+                        let reads = state.budget.filename_reads.take().unwrap_or_default();
+                        match evaluated {
                             Ok(path) => {
                                 let certain = state.incomplete.is_none();
                                 let has_visitor = state.file_visitor.is_some();
@@ -3351,6 +3478,8 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                                     state.budget.exec_depth += 1;
                                     let loaded = visitor.visit(
                                         MacroIncludeExecution {
+                                            reads,
+                                            failure: None,
                                             span: tok.span,
                                             filename: &path,
                                             certain,
@@ -3384,6 +3513,29 @@ fn expand_seq(state: &mut ExpandState<'_, '_>, tokens: &[Token]) -> (Vec<Token>,
                                 }
                             }
                             Err(error) => {
+                                if let Some(visitor) = state.file_visitor.as_deref_mut() {
+                                    let cause = error
+                                        .diagnostic()
+                                        .map(|(_, message)| message)
+                                        .unwrap_or_else(|| {
+                                            "The include filename could not be evaluated."
+                                                .to_owned()
+                                        });
+                                    visitor.visit(
+                                        MacroIncludeExecution {
+                                            reads,
+                                            failure: Some(cause),
+                                            span: tok.span,
+                                            filename: "",
+                                            certain: false,
+                                            iterations: &[],
+                                            frames: &state.origin_stack,
+                                            arena: state.arena,
+                                        },
+                                        state.defines,
+                                        state.budget,
+                                    );
+                                }
                                 let suppress = state.include_seen
                                     && matches!(
                                         error,
@@ -4037,6 +4189,9 @@ fn unroll_for(
             if let Err(error) = state.budget.bind_origins(name, value_origins.clone()) {
                 note_eval_failure(state, for_tok.span, error, "");
                 break;
+            }
+            if let Some(visitor) = state.file_visitor.as_deref_mut() {
+                visitor.assigned(name, for_tok.span, "Loop variable");
             }
             state.defines.insert(name.clone(), member);
         }

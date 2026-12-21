@@ -192,7 +192,7 @@ async function traceLargeMenu(service, workspaceRoot, evidence, { waitFor, curre
 async function checkMenu(service, workspaceRoot, evidence, { waitFor, currentSnapshot, writeObservedInput }) {
   assert.ok(process.env.DYGNOSIS_HOST_CDP_PORT, "menu acceptance requires the isolated native host CDP port");
   const filename = path.join(workspaceRoot, "menu-acceptance.mod");
-  const source = "@#define FLAG = 1\n@#if FLAG\nvar y;\nmodel;\n[name='policy'] y=1;\nend;\n@#endif\n";
+  const source = "@#define FLAG = 1\n@#if FLAG\nvar y;\nmodel;\n[name='policy'] y=1;\nend;\n@#else\n@#include \"inactive.inc\"\n@#endif\n";
   await writeObservedInput(service, filename, source);
   const document = await vscode.workspace.openTextDocument(filename);
   const editor = await vscode.window.showTextDocument(document);
@@ -222,11 +222,11 @@ async function checkMenu(service, workspaceRoot, evidence, { waitFor, currentSna
     await closeMenu(); menuOpen = false;
     await waitFor(async () => {
       rows = await openMenu("policy", waitFor); menuOpen = true;
-      const ready = ["Override macro definition for analysis", "Skip macro definition for analysis", "Preview macro branch", "Filter analysis by equation"].every(label => rows.some(row => row.text.includes(label)));
+      const ready = ["Override macro definition for analysis", "Skip macro definition for analysis", "Preview macro branch", "Filter analysis by equation", "Show in macro expansion", "Explain include resolution"].every(label => rows.some(row => row.text.includes(label)));
       await closeMenu(); menuOpen = false;
       return ready;
     }, "file facts expose macro and equation actions away from their exact target");
-    evidence.checks.push("macro definition, branch and named-equation rows use current file facts on the first text menu");
+    evidence.checks.push("macro definition, branch, include, expansion and named-equation rows use current file facts on the first text menu");
     await vscode.commands.executeCommand("notifications.clearAll");
     editor.selection = new vscode.Selection(4, 0, 4, 0);
     rows = await openMenu("@#define", waitFor); menuOpen = true;
@@ -238,8 +238,20 @@ async function checkMenu(service, workspaceRoot, evidence, { waitFor, currentSna
     });
     await closeMenu();
     evidence.checks.push("right-clicking a different line then invoking Override with the document URI opens the FLAG input");
+    editor.selection = new vscode.Selection(7, 3, 7, 3);
+    await vscode.commands.executeCommand("dygnosis.explainIncludeResolution", document.uri);
+    await waitFor(() => vscode.window.activeTextEditor?.document.uri.scheme === "dygnosis-include-resolution", "include report opens for the inactive directive");
+    assert.match(vscode.window.activeTextEditor.document.getText(), /directive is inactive/i);
+    evidence.checks.push("a written inactive include opens a report with no attempted lookup");
+    await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    await vscode.window.showTextDocument(document, editor.viewColumn);
+    const column = document.lineAt(4).text.indexOf("y=1");
+    editor.selection = new vscode.Selection(4, column, 4, column);
     await vscode.commands.executeCommand("dygnosis.showEffectiveModel");
     await waitFor(() => vscode.window.activeTextEditor?.document.uri.scheme === "dygnosis-effective", "macro expansion preview opens");
+    const preview = vscode.window.activeTextEditor;
+    await waitFor(() => preview.document.lineAt(preview.selection.active.line).text.slice(preview.selection.active.character).startsWith("y=1"), "preview reveals the selected written equation");
+    evidence.checks.push("Show in macro expansion preserves the written position within copied equation text");
     await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
     await waitFor(async () => {
       rows = await openMenu("y=1", waitFor); menuOpen = true;

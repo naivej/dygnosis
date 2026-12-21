@@ -11,7 +11,7 @@ Dygnosis** from **Getting Started** in VS Code.
 | Trace declarations, parameters and equations across files | **Go to Definition**, **Find All References**, **Rename symbol**, **Outline**, **Show Call Hierarchy** | [Follow equations and names](navigate-code.md) |
 | Write declarations, equations, steady states and shocks | Completion, hover, option hints, `shocks` templates, bulk `long_name` and equation tagging | [Write equations and commands](edit-models.md) |
 | Read `long_name` and TeX labels, parameter values and block roles | Inlay hints, block shading, semantic token colors | [Read labels, hints and colors](appearance.md) |
-| Preview `@#for`, `@#if` and `@#include`, or test `-D` and `exclude_eqs` | **Expand macros**, **Select analysis configuration** | [Inspect macro expansion](effective-model.md) |
+| Preview `@#for`, `@#if` and `@#include`, or test `-D` and `exclude_eqs` | **Show in macro expansion**, **Select analysis configuration** | [Inspect macro expansion](effective-model.md) |
 | Catch preprocessor errors and modeling mistakes before MATLAB | **Problems** panel, related locations, **Quick Fix** | [Check the model](diagnostics.md) |
 | Compare model revisions, variants or analysis configurations | **Dygnosis Changes** (**Show model changes**) | [Review model changes](structural-diff.md) |
 | Check all saved `.mod` and `.dyn` models in a project | **Dynare Workspace** in Explorer | [Check workspace models](workspace-checks.md) |

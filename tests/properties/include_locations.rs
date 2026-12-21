@@ -24,7 +24,7 @@ pub(super) fn cases() -> Vec<MissingInclude> {
                     format!("@#include \"{}\"\nvar y; model; y=0; end;\n", path(0)),
                 )]);
                 for n in 1..depth {
-                    files.insert(path(n - 1), format!("@#include \"level{n}.inc\"\n"));
+                    files.insert(path(n - 1), format!("@#include \"{}\"\n", path(n)));
                 }
                 let line = depth - 1;
                 let owner = path(line);
