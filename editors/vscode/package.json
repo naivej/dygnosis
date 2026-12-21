@@ -1252,7 +1252,7 @@
               "enumItemLabels": [
                 "Added",
                 "Removed",
-                "Replaced"
+                "Changed"
               ]
             },
             "default": [
@@ -1619,7 +1619,7 @@
     "colors": [
       {
         "id": "dynare.diff.changedForeground",
-        "description": "Blue cue for a paired Replaced model row in Changes. Before and After fields keep removal and addition cues.",
+        "description": "Blue cue for a paired Changed model row in Changes. Before and After fields keep removal and addition cues.",
         "defaults": {
           "dark": "#3794FF",
           "light": "#005FB8",
