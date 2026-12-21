@@ -1471,9 +1471,15 @@ mod tests {
         // A lookup scans all open files. Never pay for it on files without a
         // literal include, or once per repeated active and dormant directive.
         use crate::engine::workspace::SOURCE_LOOKUP_BUILDS;
+        let files = IncludeFiles::new();
+        // Use the native spelling for this overlay-only folder, including
+        // Windows case folding and any symlinks in the temporary path.
+        let folder = std::path::PathBuf::from(
+            crate::engine::workspace::include_resolver::path_key(&files.0),
+        );
         for copies in [0, 1, 5, 64] {
-            let root = Url::parse("file:///C:/dygnosis-link-batch/main.mod").unwrap();
-            let child = Url::parse("file:///C:/dygnosis-link-batch/part.inc").unwrap();
+            let root = Url::from_file_path(folder.join("main.mod")).unwrap();
+            let child = Url::from_file_path(folder.join("part.inc")).unwrap();
             let mut text = String::from("var y;model;y=0;end;\n// @#include \"skipped.inc\"\n");
             let mut expected = Vec::new();
             for active in [1, 0] {

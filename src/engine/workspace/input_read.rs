@@ -211,7 +211,10 @@ mod tests {
         // overlay its own key. When the file appears the first path now
         // resolves to the second key. Both snapshots can exist at once.
         use include_resolver::PATH_LOOKUPS;
-        let dir = std::env::temp_dir().join(format!("dygnosis-stored-root-{}", std::process::id()));
+        // Resolve the existing parent first. A short Windows temp path or
+        // a macOS symlink must not introduce a third spelling on creation.
+        let dir = include_resolver::make_absolute(&std::env::temp_dir())
+            .join(format!("dygnosis-stored-root-{}", std::process::id()));
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
         for name in ["one.mod", "β #2 %.mod"] {
