@@ -3,6 +3,16 @@
 Each entry describes the release at the time. Feature names and interfaces can
 change in later releases; see Dygnosis Help for current guidance.
 
+## v0.13.0
+
+In VS Code, diagnostics and hover update faster as you edit large models.
+**Dynare Workspace** can check up to three models at once, starting with
+the active model.
+
+MCP tools respond faster when you inspect the same model across several
+requests or page through changes with `dynare_compare_models`. The Windows
+x64 extension and standalone package also take up less disk space.
+
 ## v0.12.8
 
 **Dygnosis: Open Help** displays the first topic sooner. Open Help from the
