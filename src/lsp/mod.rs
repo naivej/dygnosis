@@ -318,6 +318,9 @@ fn diagnostic_presentation_key(item: &Diagnostic) -> DiagnosticPresentationKey {
 
 struct Inner {
     docs: HashMap<Url, OpenDoc>,
+    // A moved tab can lose its overlay when the new target opens first.
+    // Keep only its URI until the client edits, reopens or closes that tab.
+    displaced_aliases: HashSet<Url>,
     published: HashMap<Url, Publication>,
     workspace: Workspace,
     semantic_views: HashMap<Url, Arc<crate::engine::analysis::symbols::SemanticModel>>,
@@ -347,6 +350,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             docs: HashMap::new(),
+            displaced_aliases: HashSet::new(),
             published: HashMap::new(),
             workspace: Workspace::new(),
             semantic_views: HashMap::new(),
@@ -409,9 +413,11 @@ impl Inner {
         sources: &mut HashMap<Url, SourceDocument>,
         closing: bool,
     ) {
-        // If a junction was moved since the last edit, closing that tab must
-        // not close another tab that happens to own the new target.
-        let moved = closing && self.docs.get(uri).is_some_and(|doc| doc.overlay_key != key);
+        // If a link moved since the last edit, the original tab may already
+        // have been displaced. Its close still belongs to the former target.
+        let displaced_tab = self.displaced_aliases.remove(uri);
+        let moved = closing
+            && (displaced_tab || self.docs.get(uri).is_some_and(|doc| doc.overlay_key != key));
         let matches = |candidate: &Url| {
             candidate == uri || (!moved && normalize_uri(candidate.as_str()) == key)
         };
@@ -428,6 +434,9 @@ impl Inner {
             }
             sources.remove(candidate);
             if doc.overlay_key != key {
+                if candidate != uri {
+                    self.displaced_aliases.insert(candidate.clone());
+                }
                 displaced.push(doc.overlay_key.clone());
             }
             false

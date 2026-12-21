@@ -2203,7 +2203,12 @@ async fn committed_dependency_candidates_wait_for_the_next_report() {
 async fn moving_an_open_alias_does_not_leave_its_overlay_on_the_old_file() {
     // A path may resolve elsewhere before either a close or the next edit.
     // The previous physical root must show its own disk bytes again.
-    for (close, open_target) in [(false, false), (true, false), (true, true)] {
+    for (close, open_target) in [
+        (false, None),
+        (true, None),
+        (true, Some("before")),
+        (true, Some("after")),
+    ] {
         let files = Files::new();
         files.write("first/root.mod", MODEL);
         files.write("second/root.mod", MODEL);
@@ -2218,15 +2223,22 @@ async fn moving_an_open_alias_does_not_leave_its_overlay_on_the_old_file() {
             .command_args("dynare/modelInfo", json!({"root_uri":old}))
             .await;
         assert_eq!(info["n_equations"], 2, "{info}");
-        if open_target {
-            wire.open(
-                &files.uri("second/root.mod"),
-                "var x y z; model; x=1; y=2; z=3; end;\n",
-                7,
-            );
+        // A notification can reach the server on either side of a filesystem
+        // change. Confirm the target is open in each order before closing.
+        let target = files.uri("second/root.mod");
+        for phase in ["before", "after"] {
+            if phase == "after" {
+                fs::rename(files.0.join("alias"), files.0.join("previous")).unwrap();
+                files.link_dir("alias", "second");
+            }
+            if open_target == Some(phase) {
+                wire.open(&target, "var x y z; model; x=1; y=2; z=3; end;\n", 7);
+                let opened = wire
+                    .command_args("dynare/modelInfo", json!({"root_uri":target}))
+                    .await;
+                assert_eq!(opened["document_version"], 7, "{phase} move");
+            }
         }
-        fs::rename(files.0.join("alias"), files.0.join("previous")).unwrap();
-        files.link_dir("alias", "second");
         if close {
             wire.close(&alias);
         } else {
@@ -2243,8 +2255,8 @@ async fn moving_an_open_alias_does_not_leave_its_overlay_on_the_old_file() {
                 json!({"root_uri":files.uri("second/root.mod")}),
             )
             .await;
-        if open_target {
-            assert_eq!(other["document_version"], 7, "{other}");
+        if let Some(phase) = open_target {
+            assert_eq!(other["document_version"], 7, "target opened {phase} move");
             assert_eq!(other["n_equations"], 3, "{other}");
         } else {
             assert_eq!(other["n_equations"], if close { 1 } else { 2 }, "{other}");
