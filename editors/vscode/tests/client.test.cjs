@@ -112,6 +112,67 @@ function service(options = {}) {
   });
 }
 
+test("source menu combines current document facts with each action's engine support", async () => {
+  // A written site alone cannot make an unsupported engine command usable.
+  reset();
+  const client = service({ analysis: true, request: () => ({ ...model(), has_named_equation: true,
+    macro_actions: { definition: true, branch: true, include: true } }) });
+  const document = { uri: Uri.parse("file:///workspace/root.mod"), languageId: "dynare", version: 1 };
+  host.documents.push(document);
+  try {
+    await client.modelInfo(document.uri);
+    const facts = () => client.sourceMenuFacts(document, []);
+    const capabilities = client.client.initializeResult.capabilities;
+    const engine = capabilities.experimental.dygnosis;
+    const keys = ["canRename", "canFindDeclarations", "hasSourceLayout", "hasMacroDefinition", "hasMacroBranch", "hasNamedEquation", "hasMacroInclude"];
+    const unsupported = facts();
+    for (const key of keys) assert.equal(unsupported[key], false, key);
+    capabilities.executeCommandProvider.commands.push("dynare/captureRename", "dynare/sourceCandidates", "dynare/analysisContext",
+      "dynare/setAnalysisConfiguration", "dynare/explainIncludeResolution");
+    assert.equal(facts().hasMacroInclude, false, "the include report also requires a compatible schema");
+    assert.equal(facts().canRename, false, "capture alone cannot prepare a rename");
+    capabilities.renameProvider = { prepareProvider: true };
+    engine.includeResolution = { command: "dynare/explainIncludeResolution", schema_version: 1 };
+    engine.effectivePreview = { command: "dynare/showEffectiveModel", source_layout: true };
+    const supported = facts();
+    for (const key of keys) assert.equal(supported[key], true, key);
+    document.version++;
+    assert.equal(facts().hasMacroInclude, false, "an edit invalidates the cached directive");
+    const include = { ...document, uri: Uri.parse("file:///workspace/part.inc") };
+    assert.equal(client.sourceMenuFacts(include, []).canFindDeclarations, true, "local search works without an owner");
+    engine.analysisConfiguration.cross_file_candidates = true;
+    assert.equal(client.sourceMenuFacts(include, []).canFindDeclarations, false);
+    assert.equal(client.sourceMenuFacts(include, []).modelContext, false);
+    assert.equal(client.sourceMenuFacts(include, [document.uri]).modelContext, true);
+    assert.equal(client.sourceMenuFacts(include, [document.uri]).canFindDeclarations, true);
+  } finally { await client.shutdown(); }
+});
+
+test("a remembered menu owner needs current inclusion or retained browsing evidence", async () => {
+  // Removing the sole include must hide model actions even before the selection is cleared.
+  reset();
+  const root = Uri.parse("file:///workspace/root.mod");
+  const child = { uri: Uri.parse("file:///workspace/part.inc"), languageId: "dynare", version: 1 };
+  host.documents.push({ ...child, uri: root }, child);
+  let info = model(root.toString(), [{ kind: "include", filename: "part.inc", path: child.uri.fsPath, resolved: true }]);
+  const client = service({ request: () => info });
+  const facts = () => client.sourceMenuFacts(child, client.knownOwners(child.uri));
+  try {
+    await client.modelInfo(root);
+    client.selectOwner(child.uri, root);
+    assert.equal(facts().modelContext, true);
+    info = model(root.toString());
+    client.invalidate(root.toString());
+    assert.equal(facts().hasModel, false);
+    await client.modelInfo(root);
+    assert.equal(facts().modelContext, false);
+    info = { ...info, browsing_documents: [child.uri.toString()] };
+    client.invalidate(root.toString());
+    await client.modelInfo(root);
+    assert.equal(facts().modelContext, true);
+  } finally { await client.shutdown(); }
+});
+
 test("Outline presentation changes retain model snapshots and still refresh symbols", async () => {
   // Guards a filter click discarding checked model information and starting analysis requests.
   reset(); const client = service(); await client.ensureStarted();

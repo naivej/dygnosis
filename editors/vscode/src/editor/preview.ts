@@ -2,7 +2,7 @@ import { refuse, explainFailure, runCommand } from "../client/refusal";
 import * as vscode from "vscode";
 import { Buffer } from "node:buffer";
 import { DygnosisClient } from "../client/client";
-import { location, position as isPosition, Position, Range, record } from "../client/protocol";
+import { dygnosisCapabilities, location, position as isPosition, Position, Range, record, sourcePreviewCapability } from "../client/protocol";
 import { sameSourceUri } from "../client/source_uri";
 import { analysisLabel, resultAnalysis } from "./analysis_configuration";
 import { reasonText } from "../client/failure";
@@ -103,20 +103,14 @@ function previewSymbols(result: unknown, text: string): vscode.DocumentSymbol[] 
   return convert(result.document_symbols) ?? [];
 }
 /** Open, Refresh, and jump proofs must use the same advertised display layout. */
-export function effectivePreviewArguments(service: Pick<DygnosisClient, "client">, root: vscode.Uri, hover = false): unknown[] {
-  const experimental: unknown = service.client?.initializeResult?.capabilities.experimental;
-  const preview = record(experimental) && record(experimental.dygnosis) && record(experimental.dygnosis.effectivePreview) &&
-    experimental.dygnosis.effectivePreview.command === "dynare/showEffectiveModel"
-    ? experimental.dygnosis.effectivePreview : undefined;
-  if (preview?.source_layout === true) {
-    return [{ root_uri: root.toString(), layout: "source", ...(hover && preview.hover === true ? { hover: true } : {}) }];
+export function effectivePreviewArguments(service: Pick<DygnosisClient, "client">, root: vscode.Uri, hover = false,
+  written?: { document_uri: string; document_version: number; position: Position }) {
+  const preview = sourcePreviewCapability(dygnosisCapabilities(service.client?.initializeResult?.capabilities));
+  if (preview) {
+    return [{ root_uri: root.toString(), layout: "source", ...(hover && preview.hover === true ? { hover: true } : {}),
+      ...(written && preview.written_position === true ? { written_position: written } : {}) }];
   }
   throw new Error("The selected engine does not advertise the source-preserving macro expansion layout. Use the bundled Dygnosis engine or update dynare.serverPath to a current LSP engine.");
-}
-function supportsWrittenPosition(service: Pick<DygnosisClient, "client">): boolean {
-  const experimental: unknown = service.client?.initializeResult?.capabilities.experimental;
-  return record(experimental) && record(experimental.dygnosis) && record(experimental.dygnosis.effectivePreview) &&
-    experimental.dygnosis.effectivePreview.command === "dynare/showEffectiveModel" && experimental.dygnosis.effectivePreview.written_position === true;
 }
 export function registerEffectivePreview(service: DygnosisClient): EffectivePreviewRegistry {
   const text = new Map<string, string>();
@@ -240,11 +234,10 @@ export function registerEffectivePreview(service: DygnosisClient): EffectivePrev
       const validRoot = async (): Promise<boolean> => current() &&
         (await service.rootForDocument(document))?.toString() === root.toString() && current();
       if (!await validRoot()) { expired(); }
-      const args = effectivePreviewArguments(service, root, true);
-      const writtenPosition = supportsWrittenPosition(service);
-      if (writtenPosition) Object.assign(args[0] as object, { written_position: {
+      const args = effectivePreviewArguments(service, root, true, {
         document_uri: document.uri.toString(), document_version: version, position,
-      } });
+      });
+      const writtenPosition = args[0].written_position !== undefined;
       const result = await service.execute("dynare/showEffectiveModel", args);
       if (!await validRoot()) { release(root, result, instance); expired(); }
       if (record(result) && result.success === false && typeof result.message === "string")

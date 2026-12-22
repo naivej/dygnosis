@@ -228,8 +228,19 @@ async function checkMenu(service, workspaceRoot, evidence, { waitFor, currentSna
     }, "file facts expose macro and equation actions away from their exact target");
     evidence.checks.push("macro definition, branch, include, expansion and named-equation rows use current file facts on the first text menu");
     await vscode.commands.executeCommand("notifications.clearAll");
-    editor.selection = new vscode.Selection(4, 0, 4, 0);
+    // A right-click inside a selection preserves both ranges. A click outside
+    // them must restore single-target actions on that very first menu.
+    editor.selections = [new vscode.Selection(4, 0, 4, document.lineAt(4).text.length), new vscode.Selection(2, 0, 2, 3)];
+    rows = await openMenu("policy", waitFor); menuOpen = true;
+    assert.equal(editor.selections.length, 2);
+    assert.ok(rows.some(row => row.text.includes("Show in macro expansion")));
+    assert.ok(!rows.some(row => row.text.startsWith("Rename symbol") ||
+      (row.text.startsWith("Dygnosis:") && !row.text.includes("Show in macro expansion"))));
+    await closeMenu(); menuOpen = false;
     rows = await openMenu("@#define", waitFor); menuOpen = true;
+    assert.ok(rows.some(row => row.text.includes("Override macro definition for analysis")));
+    assert.ok(rows.some(row => row.text.startsWith("Rename symbol")));
+    evidence.checks.push("multiple selections hide single-target actions and a first click outside restores them");
     await closeMenu(); menuOpen = false;
     void vscode.commands.executeCommand("dygnosis.overrideMacroDefinition", document.uri).then(undefined, () => {});
     await waitFor(async () => evaluate(`(() => { const roots = [document, ...[...document.querySelectorAll('.shadow-root-host')].map(e => e.shadowRoot).filter(Boolean)]; const widget = roots.flatMap(root => [...root.querySelectorAll('.quick-input-widget')]).find(e => e.getClientRects().length && getComputedStyle(e).display !== 'none'); return !!widget && widget.textContent.includes('Override FLAG') && widget.textContent.includes('menu-acceptance.mod'); })()`), "clicked macro action opens input for the clicked document and definition").catch(async error => {

@@ -92,6 +92,23 @@ export interface ModelInfo {
 export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+/** Menu visibility and command handlers must interpret the same engine capabilities. */
+export function dygnosisCapabilities(capabilities?: { experimental?: unknown }): Record<string, unknown> | undefined {
+  const experimental = capabilities?.experimental;
+  return record(experimental) && record(experimental.dygnosis) ? experimental.dygnosis : undefined;
+}
+export function supportsCrossFileCandidates(engine?: Record<string, unknown>): boolean {
+  return record(engine?.analysisConfiguration) && engine.analysisConfiguration.cross_file_candidates === true;
+}
+export const includeResolutionCommand = "dynare/explainIncludeResolution";
+export function supportsIncludeResolution(engine?: Record<string, unknown>): boolean {
+  const report = engine?.includeResolution;
+  return record(report) && report.command === includeResolutionCommand && report.schema_version === 1;
+}
+export function sourcePreviewCapability(engine?: Record<string, unknown>): Record<string, unknown> | undefined {
+  const preview = engine?.effectivePreview;
+  return record(preview) && preview.command === "dynare/showEffectiveModel" && preview.source_layout === true ? preview : undefined;
+}
 function natural(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }

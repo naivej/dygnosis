@@ -991,6 +991,23 @@ test("snapshot capture refuses Working changes, cancellation, engine restart and
   }
 });
 
+test("menu updates reuse known model eligibility without rediscovering owners or clearing a valid context", async t => {
+  const env = createHost(), { host, service } = env;
+  let discoveries = 0;
+  host.rootFor = () => { ++discoveries; return anchorUri; };
+  service.sourceMenuFacts = () => ({ hasModel: true, modelContext: true });
+  const context = activateHost(env);
+  t.after(() => context.subscriptions.forEach(item => item.dispose?.()));
+  host.modelUpdated.fire();
+  host.tabsChanged.fire();
+  await flush();
+  assert.equal(discoveries, 0);
+  for (const name of ["dygnosis.modelContext", "dygnosis.changesContext"]) {
+    const updates = host.calls.filter(call => call.id === "setContext" && call.args[0] === name);
+    assert.ok(updates.length && updates.every(call => call.args[1] === true), name);
+  }
+});
+
 test("extension activation registers Changes and updates context when its tab is focused", async () => {
   const env = createHost(), { host, vscode } = env, context = activateHost(env); assert.equal(host.registeredChanges, 1); await flush();
   host.activeTab = { input: new vscode.TabInputCustom(Uri.from({ scheme: "dygnosis-changes", path: "/saved.dygnosis-changes", query: resourceQuery(comparison()) }), changesViewType) };
@@ -1038,7 +1055,12 @@ test("fresh owner facts enable plaintext historical include context without anot
 test("SCM contribution enables explicit resource selection independently of the active editor and includes proven paths", () => {
   const { contributes } = require("../package.json"), command = contributes.commands.find(item => item.command === "dygnosis.openChanges"), scm = contributes.menus["scm/resourceState/context"].find(item => item.command === command.command);
   assert.equal(command.enablement, undefined, "global command enablement cannot use the unrelated active editor context");
-  assert.match(scm.when, /scmProvider == git/); assert.match(scm.when, /resourceExtname/); assert.match(scm.when, /resourcePath in dygnosis\.knownIncludedPaths/);
+  assert.match(scm.when, /scmProvider == git/); assert.match(scm.when, /resourcePath in dygnosis\.knownIncludedPaths/);
+  // The SCM menu must accept the same model extensions as the comparison handler.
+  const [, pattern, flags] = scm.when.match(/resourceExtname =~ \/([^/]+)\/([a-z]*)/);
+  const model = new RegExp(pattern, flags);
+  for (const ext of [".mod", ".MOD", ".Dyn", ".DYN"]) assert.ok(model.test(ext), ext);
+  for (const ext of [".inc", ".modx", ".txt"]) assert.ok(!model.test(ext), ext);
   assert.equal(scm.when.includes("dygnosis.changesContext"), false); assert.equal(scm.when.includes("inc"), false, "include eligibility comes from proven paths rather than an extension list");
 });
 

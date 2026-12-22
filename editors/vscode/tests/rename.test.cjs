@@ -40,7 +40,7 @@ function setup() {
     sources: [root, child].map(uri => ({ uri, text: "p", version: host.documents.get(uri)?.version ?? null })) });
   const service = { currentInstance: 1, onDidInvalidate: events.invalidate.event,
     execute: async (command, args) => { assert.equal(command, "dynare/captureRename"); assert.equal(args[0].newName, "rho"); ++host.requests; return await host.capture?.(host.requests) ?? envelope(); },
-    client: { initializeResult: { capabilities: { executeCommandProvider: { commands: ["dynare/captureRename"] } } },
+    client: { initializeResult: { capabilities: { renameProvider: { prepareProvider: true }, executeCommandProvider: { commands: ["dynare/captureRename"] } } },
       protocol2CodeConverter: { asWorkspaceEdit: async edit => { host.converted.push(edit); await host.convert?.(); return { converted: edit, guards: [], insert(uri, position, text) { this.guards.push({ uri: uri.toString(), position, text }); } }; } } },
   };
   return { service, document, envelope, run: consume => withCheckedRenameEdit(service, document, { line: 0, character: 0 }, "rho", token, consume ?? (edit => edit)) };

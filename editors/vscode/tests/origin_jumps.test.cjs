@@ -544,8 +544,18 @@ test("menus and native keys are preview-scoped and toolbar placements have separ
   assert.match(originJumpContributions.menus["editor/context"][0].when, /previewHasOrigins/);
 });
 
+test("preview rows without any written destinations hide Go to written source", async () => {
+  // A legacy navigation row alone cannot supply a jump target.
+  const env = setup();
+  env.service.value = payload({ navigation: [row({ written_locations: [] })] });
+  await env.show();
+  assert.equal(env.host.contexts.get("dygnosis.previewHasOrigins"), false);
+  env.registration.dispose(); env.previews.dispose();
+});
+
 test("one verified source reuses an open editor with its stored root", async () => {
   const env = setup(), session = await env.show();
+  assert.equal(env.host.contexts.get("dygnosis.previewHasOrigins"), true);
   assert.equal(env.host.contexts.get("dygnosis.previewWrittenSource"), true);
   await env.run("goToWrittenSource");
   assert.equal(env.service.jumps.length, 1);

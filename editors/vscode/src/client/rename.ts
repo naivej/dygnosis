@@ -42,12 +42,18 @@ function capture(value: unknown): Capture | undefined {
   return owners.length ? { edit: value.edit as unknown as ProtocolEdit, sources, owners: owners.sort() } : undefined;
 }
 
+export function supportsSafeRename(client: DygnosisClient["client"]): boolean {
+  const capabilities = client?.initializeResult?.capabilities;
+  return record(capabilities?.renameProvider) && capabilities.renameProvider.prepareProvider === true &&
+    capabilities.executeCommandProvider?.commands.includes("dynare/captureRename") === true;
+}
+
 /** Keep guards alive through the public applyEdit serialization/application. */
 export async function withCheckedRenameEdit<T>(service: DygnosisClient, document: vscode.TextDocument, position: vscode.Position,
   newName: string, token: vscode.CancellationToken, consume: (edit: vscode.WorkspaceEdit) => T | PromiseLike<T>, guard: () => boolean = () => true): Promise<T | undefined> {
     if (token.isCancellationRequested) return undefined;
     const client = service.client;
-    if (!client?.initializeResult?.capabilities.executeCommandProvider?.commands.includes("dynare/captureRename")) refuse("This engine does not support safe Rename. Use the bundled binary or update dynare.serverPath.");
+    if (!client || !supportsSafeRename(client)) refuse("This engine does not support safe Rename. Use the bundled binary or update dynare.serverPath.");
     const instance = service.currentInstance, version = document.version;
     let stale: string | undefined;
     function stopped(cause: string): never { return refuse(`Rename to ${newName} in ${fileLabel(document.uri.toString())} stopped: ${cause} No edits were applied. Request Rename again.`); }
@@ -122,7 +128,7 @@ export async function renameSymbol(service: DygnosisClient, resource?: unknown):
     service.documentContextIdentity(document.uri) === owner;
   await service.ensureStarted();
   const client = service.client, instance = service.currentInstance;
-  if (!client?.initializeResult?.capabilities.executeCommandProvider?.commands.includes("dynare/captureRename")) {
+  if (!client || !supportsSafeRename(client)) {
     refuse("This engine does not support safe Rename. Use the bundled binary or update dynare.serverPath.");
   }
   const cancellation = new vscode.CancellationTokenSource();

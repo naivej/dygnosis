@@ -124,7 +124,7 @@ test("the palette exposes user actions in their context and hides aliases and ta
     ["dygnosis.analysisDocument && !editorReadonly", ["renameSymbol"]],
     ["dygnosis.modelContext", ["showEffectiveModel"]],
     ["dygnosis.analysisDocument && resourceExtname =~ /\\.(mod|dyn)$/i", ["treatAsRoot"]],
-    ["resourceScheme == dygnosis-effective && dygnosis.effectivePreview && dygnosis.previewWrittenSource", ["goToWrittenSource"]],
+    ["resourceScheme == dygnosis-effective && dygnosis.effectivePreview && dygnosis.previewHasOrigins", ["goToWrittenSource"]],
     ["resourceScheme == dygnosis-effective && dygnosis.effectivePreview", ["refreshEffectiveModel"]],
     ["dygnosis.changesContext", ["openChanges", "diffWith"]],
     ["activeCustomEditorId == dygnosis.changes", ["refreshComparison", "swapComparisonSides", "comparisonTextDiff", "findChanges"]],
@@ -152,20 +152,21 @@ test("editor context commands form one ordered prefixed block with file and prev
   assert.equal(contributes.submenus, undefined);
   assert.equal(contributes.menus["dygnosis.editorContext"], undefined);
   const sourceMenu = "dygnosis.analysisDocument && dygnosis.contextActions";
+  const single = condition => `${condition} && !editorHasMultipleSelections`;
   const [rename, ...context] = contributes.menus["editor/context"];
-  assert.deepEqual(rename, { command: "dygnosis.renameSymbol", when: "dygnosis.analysisDocument && !editorReadonly", group: "1_modification@1" });
+  assert.deepEqual(rename, { command: "dygnosis.renameSymbol", when: single("dygnosis.analysisDocument && !editorReadonly && dygnosis.canRename"), group: "1_modification@1" });
   assert.equal(commands.find(command => command.command === rename.command)?.title, "Rename symbol");
   const expected = [
-    ["goToSourceCandidate", sourceMenu],
-    ["goToWrittenSource", "resourceScheme == dygnosis-effective && dygnosis.previewContextActions && dygnosis.previewHasOrigins"],
-    ["overrideMacroDefinition", `${sourceMenu} && dygnosis.hasMacroDefinition`],
-    ["skipMacroDefinition", `${sourceMenu} && dygnosis.hasMacroDefinition`],
-    ["previewMacroBranch", `${sourceMenu} && dygnosis.hasMacroBranch`],
-    ["filterAnalysisByEquation", `${sourceMenu} && dygnosis.hasNamedEquation`],
+    ["goToSourceCandidate", single(`${sourceMenu} && dygnosis.canFindDeclarations`)],
+    ["goToWrittenSource", single("resourceScheme == dygnosis-effective && dygnosis.previewContextActions && dygnosis.previewHasOrigins")],
+    ["overrideMacroDefinition", single(`${sourceMenu} && dygnosis.hasMacroDefinition`)],
+    ["skipMacroDefinition", single(`${sourceMenu} && dygnosis.hasMacroDefinition`)],
+    ["previewMacroBranch", single(`${sourceMenu} && dygnosis.hasMacroBranch`)],
+    ["filterAnalysisByEquation", single(`${sourceMenu} && dygnosis.hasNamedEquation`)],
     ["chooseModelOwner", `${sourceMenu} && dygnosis.hasModelOwnerChoice`],
     ["treatAsRoot", `${sourceMenu} && dygnosis.canTreatAsRoot`],
-    ["showEffectiveModel", "dygnosis.modelContext && dygnosis.contextActions"],
-    ["explainIncludeResolution", `${sourceMenu} && dygnosis.hasMacroInclude`],
+    ["showEffectiveModel", "dygnosis.modelContext && dygnosis.contextActions && dygnosis.hasSourceLayout"],
+    ["explainIncludeResolution", single(`${sourceMenu} && dygnosis.hasMacroInclude`)],
   ];
   assert.deepEqual(context, expected.map(([command, when], index) => ({ command: `dygnosis.${command}`, when, group: `0_navigation_dygnosis@${index + 1}` })));
   for (const row of context) assert.match(commands.find(command => command.command === row.command)?.title, /^Dygnosis: \S/);

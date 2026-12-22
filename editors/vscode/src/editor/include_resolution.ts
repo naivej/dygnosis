@@ -1,11 +1,10 @@
 import * as vscode from "vscode";
 import { DygnosisClient, isAnalysisDocument } from "../client/client";
 import { captureSelection, commandEditor } from "../client/editor_target";
-import { location, Location, record, Range } from "../client/protocol";
+import { dygnosisCapabilities, includeResolutionCommand as command, location, Location, record, Range, supportsIncludeResolution } from "../client/protocol";
 import { refuse, runCommand } from "../client/refusal";
 
 const scheme = "dygnosis-include-resolution";
-const command = "dynare/explainIncludeResolution";
 const follow = "dygnosis.openIncludeResolutionLocation";
 
 interface Resolution {
@@ -118,9 +117,7 @@ export function registerIncludeResolution(service: DygnosisClient): vscode.Dispo
     if (!root) refuse("Choose a model owner for this include first.");
     await service.ensureStarted();
     const instance = service.currentInstance;
-    const capabilities: unknown = service.client?.initializeResult?.capabilities.experimental;
-    if (!record(capabilities) || !record(capabilities.dygnosis) || !record(capabilities.dygnosis.includeResolution) ||
-        capabilities.dygnosis.includeResolution.command !== command || capabilities.dygnosis.includeResolution.schema_version !== 1)
+    if (!supportsIncludeResolution(dygnosisCapabilities(service.client?.initializeResult?.capabilities)))
       refuse("This engine cannot explain include resolution. Use the bundled engine or update Server Path.");
     let changed = false;
     let session: Session | undefined;

@@ -10,9 +10,12 @@ import { Binary, resolveBinary } from "./binary";
 import { ClientLifecycle, ManagedClient } from "./lifecycle";
 import { analysisSettingsChanged, configurationSnapshot, outlineActivitySetting, serverSettingsChanged, workspaceDiagnosticsSetting } from "./settings";
 import type { OutlineActivity } from "./settings";
-import { AnalysisConfiguration, AnalysisContext, PresetBinding, ModelInfo, parseAnalysisContext, parseModelInfo, record, timingModifiers, tokenRoles } from "./protocol";
+import {
+  AnalysisConfiguration, AnalysisContext, PresetBinding, ModelInfo, parseAnalysisContext, parseModelInfo, record, timingModifiers, tokenRoles,
+  dygnosisCapabilities, includeResolutionCommand, sourcePreviewCapability, supportsCrossFileCandidates, supportsIncludeResolution,
+} from "./protocol";
 import type { Range } from "./protocol";
-import { renameSymbol } from "./rename";
+import { renameSymbol, supportsSafeRename } from "./rename";
 import { displayPath, sameSourceUri as sameUri, sourceUriKey } from "./source_uri";
 import { ModelActivity, RequestActivity } from "./activity";
 
@@ -782,22 +785,36 @@ export class DygnosisClient implements vscode.Disposable {
     if (coverage === "complete") return "Workspace checks found no model that includes this file in the current analysis.";
     return "Workspace checks are unavailable. Enable workspace checks or open a model that includes this file.";
   }
-  /** Document-scoped facts from an existing model information response. */
+  /** Menu eligibility uses only current capabilities and retained document and owner facts. */
   sourceMenuFacts(document: vscode.TextDocument, owners: vscode.Uri[]): Record<string, boolean> {
     const uri = document.uri.toString(), selected = this.selectedOwners.get(uri);
     const selectedRoot = selected === undefined ? undefined : vscode.Uri.parse(selected);
+    const selectedInfo = selected && this.infos.get(selected);
+    // A remembered choice can outlive its include. Only retained browsing
+    // evidence can keep it available outside the current executing owners.
     const parent = selectedRoot && !this.standaloneDocuments.has(uri) &&
-      owners.some(owner => sameUri(owner, selectedRoot)) ? selectedRoot : undefined;
+      (owners.some(owner => sameUri(owner, selectedRoot)) || selectedInfo && this.browsesDocument(selectedInfo, document.uri))
+      ? selectedRoot : undefined;
     const root = parent || (!this.standaloneDocuments.has(uri) && owners.length === 1 ? owners[0] : document.uri);
     const request = this.cache.get(`${root.toString()}\n${uri}`);
     const facts = request?.version === document.version && !request.cancellation.token.isCancellationRequested ? request.menuFacts : undefined;
+    const capabilities = this.client?.initializeResult?.capabilities;
+    const commands = capabilities?.executeCommandProvider?.commands ?? [];
+    const engine = dygnosisCapabilities(capabilities);
+    const hasModel = isRootUri(document.uri) || owners.length > 0 || !!parent;
+    const canConfigure = this.analysisSupported && commands.includes("dynare/analysisContext") && commands.includes("dynare/setAnalysisConfiguration");
     return {
+      hasModel,
+      modelContext: hasModel && commands.includes("dynare/showEffectiveModel"),
+      canRename: supportsSafeRename(this.client),
+      canFindDeclarations: commands.includes("dynare/sourceCandidates") && (hasModel || !supportsCrossFileCandidates(engine)),
+      hasSourceLayout: !!sourcePreviewCapability(engine),
       hasModelOwnerChoice: owners.length > 1,
       canTreatAsRoot: !!parent && isRootUri(document.uri),
-      hasMacroDefinition: this.analysisSupported && facts?.macro_actions?.definition === true,
-      hasMacroBranch: this.analysisSupported && facts?.macro_actions?.branch === true,
-      hasMacroInclude: this.analysisSupported && facts?.macro_actions?.include === true,
-      hasNamedEquation: this.analysisSupported && facts?.has_named_equation === true,
+      hasMacroDefinition: canConfigure && facts?.macro_actions?.definition === true,
+      hasMacroBranch: canConfigure && facts?.macro_actions?.branch === true,
+      hasMacroInclude: facts?.macro_actions?.include === true && commands.includes(includeResolutionCommand) && supportsIncludeResolution(engine),
+      hasNamedEquation: canConfigure && facts?.has_named_equation === true,
     };
   }
   documentContextIdentity(document: vscode.Uri): string {
@@ -883,10 +900,12 @@ export class DygnosisClient implements vscode.Disposable {
     await this.reportDocumentContextOutcome();
     return pick.root;
   }
-  private ownsDocument(info: ModelInfo, document: vscode.Uri): boolean {
+  private browsesDocument(info: ModelInfo, document: vscode.Uri): boolean {
     const equal = (value: string): boolean => sameUri(vscode.Uri.parse(value), document);
-    return equal(info.root_uri) || info.browsing_documents?.some(equal) === true ||
-      info.source_browsing === true && equal(info.document_uri) || this.executesDocument(info, document);
+    return info.browsing_documents?.some(equal) === true || info.source_browsing === true && equal(info.document_uri);
+  }
+  private ownsDocument(info: ModelInfo, document: vscode.Uri): boolean {
+    return this.browsesDocument(info, document) || this.executesDocument(info, document);
   }
   private executesDocument(info: ModelInfo, document: vscode.Uri): boolean {
     const equal = (value: string): boolean => sameUri(vscode.Uri.parse(value), document);

@@ -45,18 +45,8 @@ export function activate(context: vscode.ExtensionContext): DygnosisClient {
       else await vscode.window.showInformationMessage("Open a Dynare model file before treating it as a root.");
     })),
   );
-  let contextGeneration = 0;
   let walkthroughModelOpened = false;
-  const updateSourceMenu = (document = vscode.window.activeTextEditor?.document): vscode.Uri[] => {
-    const ordinary = document && isAnalysisDocument(document);
-    const owners = ordinary ? client.knownOwners(document.uri) : [];
-    const facts = ordinary ? client.sourceMenuFacts(document, owners) : undefined;
-    for (const key of ["hasModelOwnerChoice", "canTreatAsRoot", "hasMacroDefinition", "hasMacroBranch", "hasMacroInclude", "hasNamedEquation"])
-      void vscode.commands.executeCommand("setContext", `dygnosis.${key}`, facts?.[key] === true);
-    return owners;
-  };
   const updateContext = (): void => {
-    const generation = ++contextGeneration;
     const document = vscode.window.activeTextEditor?.document;
     const ordinary = document ? isAnalysisDocument(document) : false;
     if (!walkthroughModelOpened && ordinary && document?.uri.scheme === "file" && isRootUri(document.uri)) {
@@ -78,21 +68,16 @@ export function activate(context: vscode.ExtensionContext): DygnosisClient {
     const historical = !!document && (document.uri.scheme === historyScheme || !ordinary && !document.uri.scheme.startsWith("dygnosis-") &&
       (document.languageId === "dynare" || gitPath !== undefined &&
         (/\.(mod|dyn)$/i.test(gitPath) || client.knownOwners(vscode.Uri.file(gitPath)).length > 0)));
-    void vscode.commands.executeCommand("setContext", "dygnosis.changesContext", custom || historical || !!expanded);
+    const facts = ordinary && document ? client.sourceMenuFacts(document, client.knownOwners(document.uri)) : undefined;
+    for (const key of ["modelContext", "canRename", "canFindDeclarations", "hasSourceLayout", "hasModelOwnerChoice", "canTreatAsRoot",
+      "hasMacroDefinition", "hasMacroBranch", "hasMacroInclude", "hasNamedEquation"])
+      void vscode.commands.executeCommand("setContext", `dygnosis.${key}`, facts?.[key] === true);
+    void vscode.commands.executeCommand("setContext", "dygnosis.changesContext", custom || historical || !!expanded || facts?.hasModel === true);
     void vscode.commands.executeCommand("setContext", "dygnosis.knownIncludedPaths", client.knownIncludedFiles());
     const actions = listSetting("editorActions", custom ? tab.uri : document?.uri, ["toolbar", "contextMenu"], ["toolbar", "contextMenu"], client.log);
     void vscode.commands.executeCommand("setContext", "dygnosis.analysisDocument", ordinary);
-    void vscode.commands.executeCommand("setContext", "dygnosis.modelContext", false);
     void vscode.commands.executeCommand("setContext", "dygnosis.toolbarActions", actions.includes("toolbar"));
     void vscode.commands.executeCommand("setContext", "dygnosis.contextActions", actions.includes("contextMenu"));
-    const owners = updateSourceMenu(document);
-    if (ordinary && document) void client.rootForDocument(document).then(root => {
-      if (generation !== contextGeneration) return;
-      const hasOwner = !!root || owners.length > 0;
-      if (!custom) void vscode.commands.executeCommand("setContext", "dygnosis.changesContext", hasOwner);
-      const supported = client.client?.initializeResult?.capabilities.executeCommandProvider?.commands.includes("dynare/showEffectiveModel") ?? false;
-      void vscode.commands.executeCommand("setContext", "dygnosis.modelContext", hasOwner && supported);
-    }).catch(error => client.log(String(error)));
   };
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(updateContext),
     vscode.window.tabGroups.onDidChangeTabs(updateContext), vscode.window.tabGroups.onDidChangeTabGroups(updateContext),

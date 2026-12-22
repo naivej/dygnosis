@@ -3,6 +3,17 @@
 Each entry describes the release at the time. Feature names and interfaces can
 change in later releases; see Dygnosis Help for current guidance.
 
+## v0.13.3
+
+**Editor context menu.** With multiple cursors or selections, VS Code now
+hides actions that require a single target. Dygnosis also hides commands
+the selected engine cannot run. **Go to written source** appears only when
+the macro expansion has a source location to jump to. You can find it
+in the Command Palette even when the cursor is on an unmapped line.
+
+**Source Control.** **Show model changes** now recognizes `.mod` and `.dyn`
+files regardless of how the extension is capitalized.
+
 ## v0.13.2
 
 Right-click a name in VS Code and choose **Dygnosis: Show in macro expansion**

@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { DygnosisClient } from "../client/client";
-import { location, record } from "../client/protocol";
+import { dygnosisCapabilities, location, record, supportsCrossFileCandidates } from "../client/protocol";
 import type { Location } from "../client/protocol";
 import { CommandCancelled, refuse, runCommand } from "../client/refusal";
 import { captureSelection, commandEditor, comparePositions } from "../client/editor_target";
@@ -76,9 +76,7 @@ export function registerSourceCandidates(service: Pick<DygnosisClient, "ensureSt
     const selection = captureSelection(editor, "name");
     await service.ensureStarted();
     const instance = service.currentInstance;
-    const experimental: unknown = service.client?.initializeResult?.capabilities.experimental;
-    const crossFile = record(experimental) && record(experimental.dygnosis) &&
-      record(experimental.dygnosis.analysisConfiguration) && experimental.dygnosis.analysisConfiguration.cross_file_candidates === true;
+    const crossFile = supportsCrossFileCandidates(dygnosisCapabilities(service.client?.initializeResult?.capabilities));
     const root = crossFile ? await service.rootForDocument(document, true) : undefined;
     if (crossFile && !root) refuse("Choose a model owner before finding declarations across macro branches.");
     const context = crossFile ? service.documentContextIdentity(document.uri) : undefined;

@@ -31,6 +31,7 @@ export interface SourceRegion {
   kind: "copy" | "substitution" | "identifier";
 }
 export interface PreviewNavigation {
+  hasOrigins: boolean;
   effective_text: string; navigation_schema_version: 1; root_uri: string; revision: string;
   document_version: number | null; complete: boolean; navigation: PreviewRow[]; dependency_candidates: string[];
   source_navigation_schema_version?: 1; source_navigation?: readonly SourceRegion[];
@@ -98,6 +99,7 @@ export function parsePreviewNavigation(value: unknown, root: vscode.Uri): Previe
       typeof value.complete !== "boolean" || !Array.isArray(value.dependency_candidates) || !value.dependency_candidates.every(nativeUri) ||
       !Array.isArray(value.navigation)) return bad();
   const lines = value.effective_text.split(/\r\n|\r|\n/), ids = new Set<string>();
+  let hasOrigins = false;
   for (const row of value.navigation) {
     if (!record(row) || typeof row.id !== "string" || !row.id || ids.has(row.id) || typeof row.statement_id !== "string" || !row.statement_id ||
         !boundedRange(row.effective_range, lines) || !sources(row.written_locations) || !["equation", "local", "static"].includes(String(row.kind)) ||
@@ -105,6 +107,7 @@ export function parsePreviewNavigation(value: unknown, root: vscode.Uri): Previe
         !["aggregate", "heterogeneous"].includes(String(row.scope)) || !nullableString(row.dimension) || !Array.isArray(row.macro_frames) ||
         !row.macro_frames.every(frame => record(frame) && typeof frame.kind === "string" && !!frame.kind && nullableString(frame.variable) &&
           nullableString(frame.value) && sources(frame.directive_locations) && sources(frame.body_locations))) return bad();
+    hasOrigins ||= row.written_locations.length > 0;
     ids.add(row.id);
   }
   if (!value.complete && value.navigation.length) return bad();
@@ -117,9 +120,9 @@ export function parsePreviewNavigation(value: unknown, root: vscode.Uri): Previe
     if (value.source_navigation_schema_version !== 1) return bad();
     const regions = parseSourceRegions(value.source_navigation, lines);
     if (!regions || (!value.complete && regions.length)) return bad();
-    return { ...(value as unknown as PreviewNavigation), source_navigation_schema_version: 1, source_navigation: regions, macro_ranges };
+    return { ...(value as unknown as PreviewNavigation), source_navigation_schema_version: 1, source_navigation: regions, macro_ranges, hasOrigins: regions.length > 0 };
   }
-  return { ...(value as unknown as PreviewNavigation), macro_ranges };
+  return { ...(value as unknown as PreviewNavigation), macro_ranges, hasOrigins };
 }
 /** A selection crossing several mapped rows has no unambiguous source action. */
 export function previewRowAt(rows: PreviewRow[], selection: Range): PreviewRow | undefined {
@@ -261,7 +264,7 @@ export function registerOriginJumps(service: OriginJumpClient, previews: Effecti
       ? { state, version: editor.document.version, hasSource: hasSource(state.payload!, editor.selection) } : undefined;
     const payload = activePreview?.state.payload;
     for (const [key, value] of Object.entries({ effectivePreview: !!state, previewWrittenSource: activePreview?.hasSource ?? false,
-      previewHasOrigins: !!payload && (payload.source_navigation?.length ?? payload.navigation.length) > 0,
+      previewHasOrigins: payload?.hasOrigins === true,
       previewToolbarActions: actions.includes("toolbar"), previewContextActions: actions.includes("contextMenu") }))
       void vscode.commands.executeCommand("setContext", `dygnosis.${key}`, value);
     for (const candidate of states.values()) applyMacroTint(candidate);
